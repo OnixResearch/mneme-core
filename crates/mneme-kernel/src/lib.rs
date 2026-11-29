@@ -25,7 +25,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 // One module per decision family keeps each proof file beside one source file.
-#![allow(unknown_lints, module_file_count)]
+#![allow(unknown_lints, module_file_count, type_accumulation)]
+// one module per decision family keeps each proof file beside one source file
 // The extraction subset has no closures, range methods or saturating helpers,
 // so these idioms are spelled out by hand.
 #![allow(
@@ -43,6 +44,7 @@ pub mod claim;
 pub mod cleanup;
 pub mod completeness;
 pub mod contraction;
+pub mod egraph;
 pub mod epistemic;
 pub mod extent;
 pub mod hashing;

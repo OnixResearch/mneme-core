@@ -1208,3 +1208,208 @@ fn merkle_crdt_lattice_join_projection_and_merge_resolution() {
         mneme_kernel::lattice::MergeResolutionVerdict::RefusedSuppressed
     );
 }
+
+#[test]
+fn egraph_canonical_rep_and_stratified_provenance_laws() {
+    let keys = [0u64, 1, 7, 42, u64::MAX];
+    for a in keys {
+        assert_eq!(mneme_kernel::egraph::canonical_pair_rep(a, a), a);
+        for b in keys {
+            let ab = mneme_kernel::egraph::canonical_pair_rep(a, b);
+            assert_eq!(ab, mneme_kernel::egraph::canonical_pair_rep(b, a));
+            assert!(ab <= a);
+            assert!(ab <= b);
+            for c in keys {
+                assert_eq!(
+                    mneme_kernel::egraph::canonical_pair_rep(ab, c),
+                    mneme_kernel::egraph::canonical_pair_rep(
+                        a,
+                        mneme_kernel::egraph::canonical_pair_rep(b, c)
+                    )
+                );
+            }
+        }
+    }
+
+    assert_eq!(
+        mneme_kernel::egraph::union_stratum(mneme_kernel::epistemic::EpistemicStatus::Accepted),
+        mneme_kernel::egraph::EGraphStratum::AcceptedOnly
+    );
+    assert_eq!(
+        mneme_kernel::egraph::union_stratum(mneme_kernel::epistemic::EpistemicStatus::Proposed),
+        mneme_kernel::egraph::EGraphStratum::ProposedOverlay
+    );
+    assert_eq!(
+        mneme_kernel::egraph::union_stratum(mneme_kernel::epistemic::EpistemicStatus::Rejected),
+        mneme_kernel::egraph::EGraphStratum::Inactive
+    );
+
+    let statuses = [
+        mneme_kernel::epistemic::EpistemicStatus::Rejected,
+        mneme_kernel::epistemic::EpistemicStatus::Proposed,
+        mneme_kernel::epistemic::EpistemicStatus::Accepted,
+    ];
+    for base in statuses {
+        assert_eq!(
+            mneme_kernel::egraph::classify_canonicalization_status(base, 5, 5),
+            base
+        );
+        let diff_status = mneme_kernel::egraph::classify_canonicalization_status(base, 5, 2);
+        assert_ne!(
+            diff_status,
+            mneme_kernel::epistemic::EpistemicStatus::Accepted
+        );
+    }
+    assert_eq!(
+        mneme_kernel::egraph::classify_canonicalization_status(
+            mneme_kernel::epistemic::EpistemicStatus::Rejected,
+            5,
+            2
+        ),
+        mneme_kernel::epistemic::EpistemicStatus::Rejected
+    );
+    assert_eq!(
+        mneme_kernel::egraph::classify_canonicalization_status(
+            mneme_kernel::epistemic::EpistemicStatus::Accepted,
+            5,
+            2
+        ),
+        mneme_kernel::epistemic::EpistemicStatus::Proposed
+    );
+
+    let tiers = [
+        mneme_kernel::egraph::ArgEdgeTier::AcceptedOnly,
+        mneme_kernel::egraph::ArgEdgeTier::ProposedOverlay,
+    ];
+    for left in statuses {
+        for right in statuses {
+            for tier in tiers {
+                let res = mneme_kernel::egraph::enode_congruence_status(left, right, tier);
+                assert_eq!(
+                    res,
+                    mneme_kernel::egraph::enode_congruence_status(right, left, tier)
+                );
+                if left == mneme_kernel::epistemic::EpistemicStatus::Rejected
+                    || right == mneme_kernel::epistemic::EpistemicStatus::Rejected
+                {
+                    assert_eq!(res, mneme_kernel::epistemic::EpistemicStatus::Rejected);
+                }
+                if tier == mneme_kernel::egraph::ArgEdgeTier::ProposedOverlay
+                    || left == mneme_kernel::epistemic::EpistemicStatus::Proposed
+                    || right == mneme_kernel::epistemic::EpistemicStatus::Proposed
+                {
+                    assert_ne!(res, mneme_kernel::epistemic::EpistemicStatus::Accepted);
+                }
+                let is_all_accepted = left == mneme_kernel::epistemic::EpistemicStatus::Accepted
+                    && right == mneme_kernel::epistemic::EpistemicStatus::Accepted
+                    && tier == mneme_kernel::egraph::ArgEdgeTier::AcceptedOnly;
+                assert_eq!(
+                    res == mneme_kernel::epistemic::EpistemicStatus::Accepted,
+                    is_all_accepted
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn egraph_lattice_joins_extraction_order_and_budget_bounds() {
+    let vals = [0u64, 1, 3, 10, 0x0f0f, 0xf0f0, u64::MAX];
+    for a in vals {
+        assert_eq!(
+            mneme_kernel::egraph::lattice_join_u64(
+                mneme_kernel::egraph::KernelLatticeOp::Max,
+                a,
+                a
+            ),
+            a
+        );
+        assert_eq!(
+            mneme_kernel::egraph::lattice_join_u64(
+                mneme_kernel::egraph::KernelLatticeOp::Min,
+                a,
+                a
+            ),
+            a
+        );
+        assert_eq!(mneme_kernel::egraph::lattice_join_mask(a, a), a);
+        for b in vals {
+            let mx = mneme_kernel::egraph::lattice_join_u64(
+                mneme_kernel::egraph::KernelLatticeOp::Max,
+                a,
+                b,
+            );
+            let mn = mneme_kernel::egraph::lattice_join_u64(
+                mneme_kernel::egraph::KernelLatticeOp::Min,
+                a,
+                b,
+            );
+            let mk = mneme_kernel::egraph::lattice_join_mask(a, b);
+            assert_eq!(
+                mx,
+                mneme_kernel::egraph::lattice_join_u64(
+                    mneme_kernel::egraph::KernelLatticeOp::Max,
+                    b,
+                    a
+                )
+            );
+            assert_eq!(
+                mn,
+                mneme_kernel::egraph::lattice_join_u64(
+                    mneme_kernel::egraph::KernelLatticeOp::Min,
+                    b,
+                    a
+                )
+            );
+            assert_eq!(mk, mneme_kernel::egraph::lattice_join_mask(b, a));
+            assert!(mx >= a);
+            assert!(mx >= b);
+            assert!(mn <= a);
+            assert!(mn <= b);
+            assert_eq!(a & mk, a);
+            assert_eq!(b & mk, b);
+        }
+    }
+
+    let pairs = [
+        (0u64, 0u64),
+        (0, 1),
+        (1, 0),
+        (1, 5),
+        (2, 0),
+        (u64::MAX, u64::MAX),
+    ];
+    for (c1, t1) in pairs {
+        assert!(!mneme_kernel::egraph::is_strictly_better_extraction(
+            c1, t1, c1, t1
+        ));
+        for (c2, t2) in pairs {
+            let is_1_better = mneme_kernel::egraph::is_strictly_better_extraction(c1, t1, c2, t2);
+            let is_2_better = mneme_kernel::egraph::is_strictly_better_extraction(c2, t2, c1, t1);
+            if is_1_better {
+                assert!(!is_2_better);
+            }
+            if !is_1_better && !is_2_better {
+                assert_eq!(c1, c2);
+                assert_eq!(t1, t2);
+            }
+            for (c3, t3) in pairs {
+                if is_1_better
+                    && mneme_kernel::egraph::is_strictly_better_extraction(c2, t2, c3, t3)
+                {
+                    assert!(mneme_kernel::egraph::is_strictly_better_extraction(
+                        c1, t1, c3, t3
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(mneme_kernel::egraph::can_apply_egraph_step(0, 1, 0, 1));
+    assert!(mneme_kernel::egraph::can_apply_egraph_step(4, 5, 9, 10));
+    assert!(!mneme_kernel::egraph::can_apply_egraph_step(5, 5, 0, 10));
+    assert!(!mneme_kernel::egraph::can_apply_egraph_step(6, 5, 0, 10));
+    assert!(!mneme_kernel::egraph::can_apply_egraph_step(0, 5, 10, 10));
+    assert!(!mneme_kernel::egraph::can_apply_egraph_step(0, 5, 11, 10));
+    assert!(!mneme_kernel::egraph::can_apply_egraph_step(0, 0, 0, 0));
+}

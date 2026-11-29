@@ -3076,6 +3076,342 @@
         "lattice::decide_frontier_merge"
       ],
       "statement": "(facts : MergeResolutionFacts) (hsup : facts.suppression ≠ calm.SuppressionLevel.None) : decide_frontier_merge facts = ok MergeResolutionVerdict.RefusedSuppressed"
+    },
+    {
+      "name": "mneme_kernel.egraph.canonical_pair_rep_total",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::canonical_pair_rep"
+      ],
+      "statement": "(left right : U64) : ∃ r, canonical_pair_rep left right = ok r"
+    },
+    {
+      "name": "mneme_kernel.egraph.canonical_pair_rep_comm",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::canonical_pair_rep"
+      ],
+      "statement": "(left right : U64) : ∃ r, canonical_pair_rep left right = ok r ∧ canonical_pair_rep right left = ok r"
+    },
+    {
+      "name": "mneme_kernel.egraph.canonical_pair_rep_assoc",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::canonical_pair_rep"
+      ],
+      "statement": "(a b c : U64) : ∃ ab bc r, canonical_pair_rep a b = ok ab ∧ canonical_pair_rep b c = ok bc ∧ canonical_pair_rep ab c = ok r ∧ canonical_pair_rep a bc = ok r"
+    },
+    {
+      "name": "mneme_kernel.egraph.canonical_pair_rep_idem",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::canonical_pair_rep"
+      ],
+      "statement": "(a : U64) : canonical_pair_rep a a = ok a"
+    },
+    {
+      "name": "mneme_kernel.egraph.canonical_pair_rep_lower_bound",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::canonical_pair_rep"
+      ],
+      "statement": "(left right : U64) : ∃ r, canonical_pair_rep left right = ok r ∧ r.val ≤ left.val ∧ r.val ≤ right.val ∧ (r = left ∨ r = right)"
+    },
+    {
+      "name": "mneme_kernel.egraph.canonical_pair_rep_perm_invariant",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::canonical_pair_rep"
+      ],
+      "statement": "(a b c : U64) : ∃ ab ac ba bc ca cb r, canonical_pair_rep a b = ok ab ∧ canonical_pair_rep ab c = ok r ∧ canonical_pair_rep a c = ok ac ∧ canonical_pair_rep ac b = ok r ∧ canonical_pair_rep b a = ok ba ∧ canonical_pair_rep ba c = ok r ∧ canonical_pair_rep b c = ok bc ∧ canonical_pair_rep bc a = ok r ∧ canonical_pair_rep c a = ok ca ∧ canonical_pair_rep ca b = ok r ∧ canonical_pair_rep c b = ok cb ∧ canonical_pair_rep cb a = ok r"
+    },
+    {
+      "name": "mneme_kernel.egraph.union_stratum_total",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::union_stratum"
+      ],
+      "statement": "(rule_status : epistemic.EpistemicStatus) : ∃ s, union_stratum rule_status = ok s"
+    },
+    {
+      "name": "mneme_kernel.egraph.union_stratum_accepted",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::union_stratum"
+      ],
+      "statement": ": union_stratum epistemic.EpistemicStatus.Accepted = ok EGraphStratum.AcceptedOnly"
+    },
+    {
+      "name": "mneme_kernel.egraph.union_stratum_proposed_never_accepted",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::union_stratum"
+      ],
+      "statement": ": union_stratum epistemic.EpistemicStatus.Proposed = ok EGraphStratum.ProposedOverlay ∧ union_stratum epistemic.EpistemicStatus.Proposed ≠ ok EGraphStratum.AcceptedOnly"
+    },
+    {
+      "name": "mneme_kernel.egraph.union_stratum_rejected_inactive",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::union_stratum"
+      ],
+      "statement": ": union_stratum epistemic.EpistemicStatus.Rejected = ok EGraphStratum.Inactive"
+    },
+    {
+      "name": "mneme_kernel.egraph.union_stratum_accepted_only_iff",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::union_stratum"
+      ],
+      "statement": "(rule_status : epistemic.EpistemicStatus) : union_stratum rule_status = ok EGraphStratum.AcceptedOnly ↔ rule_status = epistemic.EpistemicStatus.Accepted"
+    },
+    {
+      "name": "mneme_kernel.egraph.classify_canonicalization_status_total",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::classify_canonicalization_status"
+      ],
+      "statement": "(base : epistemic.EpistemicStatus) (accepted_rep proposed_rep : U64) : ∃ s, classify_canonicalization_status base accepted_rep proposed_rep = ok s"
+    },
+    {
+      "name": "mneme_kernel.egraph.classify_canonicalization_status_non_promoting",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::classify_canonicalization_status"
+      ],
+      "statement": "(base : epistemic.EpistemicStatus) (accepted_rep proposed_rep : U64) (hdiff : accepted_rep ≠ proposed_rep) : ∃ s, classify_canonicalization_status base accepted_rep proposed_rep = ok s ∧ s ≠ epistemic.EpistemicStatus.Accepted"
+    },
+    {
+      "name": "mneme_kernel.egraph.classify_canonicalization_status_accepted_downgrades_on_proposed_edge",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::classify_canonicalization_status"
+      ],
+      "statement": "(accepted_rep proposed_rep : U64) (hdiff : accepted_rep ≠ proposed_rep) : classify_canonicalization_status epistemic.EpistemicStatus.Accepted accepted_rep proposed_rep = ok epistemic.EpistemicStatus.Proposed"
+    },
+    {
+      "name": "mneme_kernel.egraph.classify_canonicalization_status_preserves_accepted",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::classify_canonicalization_status"
+      ],
+      "statement": "(rep : U64) : classify_canonicalization_status epistemic.EpistemicStatus.Accepted rep rep = ok epistemic.EpistemicStatus.Accepted"
+    },
+    {
+      "name": "mneme_kernel.egraph.classify_canonicalization_status_rejected_absorbs",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::classify_canonicalization_status"
+      ],
+      "statement": "(accepted_rep proposed_rep : U64) : classify_canonicalization_status epistemic.EpistemicStatus.Rejected accepted_rep proposed_rep = ok epistemic.EpistemicStatus.Rejected"
+    },
+    {
+      "name": "mneme_kernel.egraph.enode_congruence_status_total",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::enode_congruence_status"
+      ],
+      "statement": "(left_status right_status : epistemic.EpistemicStatus) (arg_edge_tier : ArgEdgeTier) : ∃ s, enode_congruence_status left_status right_status arg_edge_tier = ok s"
+    },
+    {
+      "name": "mneme_kernel.egraph.enode_congruence_status_comm",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::enode_congruence_status"
+      ],
+      "statement": "(left_status right_status : epistemic.EpistemicStatus) (arg_edge_tier : ArgEdgeTier) : ∃ s, enode_congruence_status left_status right_status arg_edge_tier = ok s ∧ enode_congruence_status right_status left_status arg_edge_tier = ok s"
+    },
+    {
+      "name": "mneme_kernel.egraph.enode_congruence_status_rejected_absorbs",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::enode_congruence_status"
+      ],
+      "statement": "(left_status right_status : epistemic.EpistemicStatus) (arg_edge_tier : ArgEdgeTier) (hrej : left_status = epistemic.EpistemicStatus.Rejected ∨ right_status = epistemic.EpistemicStatus.Rejected) : enode_congruence_status left_status right_status arg_edge_tier = ok epistemic.EpistemicStatus.Rejected"
+    },
+    {
+      "name": "mneme_kernel.egraph.enode_congruence_status_non_promoting_proposed_edge",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::enode_congruence_status"
+      ],
+      "statement": "(left_status right_status : epistemic.EpistemicStatus) : ∃ s, enode_congruence_status left_status right_status ArgEdgeTier.ProposedOverlay = ok s ∧ s ≠ epistemic.EpistemicStatus.Accepted"
+    },
+    {
+      "name": "mneme_kernel.egraph.enode_congruence_status_non_promoting_proposed_input",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::enode_congruence_status"
+      ],
+      "statement": "(left_status right_status : epistemic.EpistemicStatus) (arg_edge_tier : ArgEdgeTier) (hprop : left_status = epistemic.EpistemicStatus.Proposed ∨ right_status = epistemic.EpistemicStatus.Proposed) : ∃ s, enode_congruence_status left_status right_status arg_edge_tier = ok s ∧ s ≠ epistemic.EpistemicStatus.Accepted"
+    },
+    {
+      "name": "mneme_kernel.egraph.enode_congruence_status_accepted_iff",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::enode_congruence_status"
+      ],
+      "statement": "(left_status right_status : epistemic.EpistemicStatus) (arg_edge_tier : ArgEdgeTier) : enode_congruence_status left_status right_status arg_edge_tier = ok epistemic.EpistemicStatus.Accepted ↔ left_status = epistemic.EpistemicStatus.Accepted ∧ right_status = epistemic.EpistemicStatus.Accepted ∧ arg_edge_tier = ArgEdgeTier.AcceptedOnly"
+    },
+    {
+      "name": "mneme_kernel.egraph.lattice_join_u64_total",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::lattice_join_u64"
+      ],
+      "statement": "(op : KernelLatticeOp) (left right : U64) : ∃ r, lattice_join_u64 op left right = ok r"
+    },
+    {
+      "name": "mneme_kernel.egraph.lattice_join_u64_comm",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::lattice_join_u64"
+      ],
+      "statement": "(op : KernelLatticeOp) (left right : U64) : ∃ r, lattice_join_u64 op left right = ok r ∧ lattice_join_u64 op right left = ok r"
+    },
+    {
+      "name": "mneme_kernel.egraph.lattice_join_u64_assoc",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::lattice_join_u64"
+      ],
+      "statement": "(op : KernelLatticeOp) (a b c : U64) : ∃ ab bc r, lattice_join_u64 op a b = ok ab ∧ lattice_join_u64 op b c = ok bc ∧ lattice_join_u64 op ab c = ok r ∧ lattice_join_u64 op a bc = ok r"
+    },
+    {
+      "name": "mneme_kernel.egraph.lattice_join_u64_idem",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::lattice_join_u64"
+      ],
+      "statement": "(op : KernelLatticeOp) (a : U64) : lattice_join_u64 op a a = ok a"
+    },
+    {
+      "name": "mneme_kernel.egraph.lattice_join_u64_max_monotone",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::lattice_join_u64"
+      ],
+      "statement": "(left right : U64) : ∃ r, lattice_join_u64 KernelLatticeOp.Max left right = ok r ∧ left.val ≤ r.val ∧ right.val ≤ r.val"
+    },
+    {
+      "name": "mneme_kernel.egraph.lattice_join_u64_min_monotone",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::lattice_join_u64"
+      ],
+      "statement": "(left right : U64) : ∃ r, lattice_join_u64 KernelLatticeOp.Min left right = ok r ∧ r.val ≤ left.val ∧ r.val ≤ right.val"
+    },
+    {
+      "name": "mneme_kernel.egraph.lattice_join_mask_total",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::lattice_join_mask"
+      ],
+      "statement": "(left right : U64) : ∃ r, lattice_join_mask left right = ok r"
+    },
+    {
+      "name": "mneme_kernel.egraph.lattice_join_mask_comm",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::lattice_join_mask"
+      ],
+      "statement": "(left right : U64) : ∃ r, lattice_join_mask left right = ok r ∧ lattice_join_mask right left = ok r"
+    },
+    {
+      "name": "mneme_kernel.egraph.lattice_join_mask_assoc",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::lattice_join_mask"
+      ],
+      "statement": "(a b c : U64) : ∃ ab bc r, lattice_join_mask a b = ok ab ∧ lattice_join_mask b c = ok bc ∧ lattice_join_mask ab c = ok r ∧ lattice_join_mask a bc = ok r"
+    },
+    {
+      "name": "mneme_kernel.egraph.lattice_join_mask_idem",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::lattice_join_mask"
+      ],
+      "statement": "(a : U64) : lattice_join_mask a a = ok a"
+    },
+    {
+      "name": "mneme_kernel.egraph.lattice_join_mask_subsumes",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::lattice_join_mask"
+      ],
+      "statement": "(left right : U64) : ∃ r, lattice_join_mask left right = ok r ∧ (left &&& r) = left ∧ (right &&& r) = right"
+    },
+    {
+      "name": "mneme_kernel.egraph.is_strictly_better_extraction_total",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::is_strictly_better_extraction"
+      ],
+      "statement": "(cand_cost cand_tie best_cost best_tie : U64) : ∃ b, is_strictly_better_extraction cand_cost cand_tie best_cost best_tie = ok b"
+    },
+    {
+      "name": "mneme_kernel.egraph.is_strictly_better_extraction_irrefl",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::is_strictly_better_extraction"
+      ],
+      "statement": "(cost tie : U64) : is_strictly_better_extraction cost tie cost tie = ok false"
+    },
+    {
+      "name": "mneme_kernel.egraph.is_strictly_better_extraction_asymm",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::is_strictly_better_extraction"
+      ],
+      "statement": "(c1 t1 c2 t2 : U64) (h : is_strictly_better_extraction c1 t1 c2 t2 = ok true) : is_strictly_better_extraction c2 t2 c1 t1 = ok false"
+    },
+    {
+      "name": "mneme_kernel.egraph.is_strictly_better_extraction_trans",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::is_strictly_better_extraction"
+      ],
+      "statement": "(c1 t1 c2 t2 c3 t3 : U64) (h12 : is_strictly_better_extraction c1 t1 c2 t2 = ok true) (h23 : is_strictly_better_extraction c2 t2 c3 t3 = ok true) : is_strictly_better_extraction c1 t1 c3 t3 = ok true"
+    },
+    {
+      "name": "mneme_kernel.egraph.is_strictly_better_extraction_deterministic",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::is_strictly_better_extraction"
+      ],
+      "statement": "(c1 t1 c2 t2 : U64) (h12 : is_strictly_better_extraction c1 t1 c2 t2 = ok false) (h21 : is_strictly_better_extraction c2 t2 c1 t1 = ok false) : c1 = c2 ∧ t1 = t2"
+    },
+    {
+      "name": "mneme_kernel.egraph.can_apply_egraph_step_total",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::can_apply_egraph_step"
+      ],
+      "statement": "(current_rounds max_rounds current_unions max_unions : U64) : ∃ b, can_apply_egraph_step current_rounds max_rounds current_unions max_unions = ok b"
+    },
+    {
+      "name": "mneme_kernel.egraph.can_apply_egraph_step_iff",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::can_apply_egraph_step"
+      ],
+      "statement": "(current_rounds max_rounds current_unions max_unions : U64) : can_apply_egraph_step current_rounds max_rounds current_unions max_unions = ok true ↔ current_rounds.val < max_rounds.val ∧ current_unions.val < max_unions.val"
+    },
+    {
+      "name": "mneme_kernel.egraph.can_apply_egraph_step_stops_at_round_limit",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::can_apply_egraph_step"
+      ],
+      "statement": "(current_rounds max_rounds current_unions max_unions : U64) (h : max_rounds.val ≤ current_rounds.val) : can_apply_egraph_step current_rounds max_rounds current_unions max_unions = ok false"
+    },
+    {
+      "name": "mneme_kernel.egraph.can_apply_egraph_step_stops_at_union_limit",
+      "file": "MnemeKernelProofs/EGraph.lean",
+      "subjects": [
+        "egraph::can_apply_egraph_step"
+      ],
+      "statement": "(current_rounds max_rounds current_unions max_unions : U64) (h : max_unions.val ≤ current_unions.val) : can_apply_egraph_step current_rounds max_rounds current_unions max_unions = ok false"
     }
   ]
 }
