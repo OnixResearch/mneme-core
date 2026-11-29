@@ -87,6 +87,32 @@ struct IncrementalStepContext {
     start: std::time::Instant,
 }
 
+enum RuleChangeKind {
+    Added(String),
+    Retracted { is_egraph_rule: bool },
+}
+
+struct CommitEGraphRuleArgs {
+    candidate_program: crate::RuleProgram,
+    affected: std::collections::BTreeSet<String>,
+    reused_predicates: Vec<String>,
+    evaluated: crate::engine::BuildFacts,
+    step_ctx: IncrementalStepContext,
+    is_egraph: bool,
+}
+
+struct IndependentDerivedQuery<'a> {
+    prev_program: &'a crate::RuleProgram,
+    next_program: &'a crate::RuleProgram,
+    base_facts: &'a std::collections::BTreeMap<String, crate::engine::FactStore>,
+    current_facts: &'a std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<Vec<mneme_core::Value>, crate::FactData>,
+    >,
+    old_eclasses: &'a crate::EClassTable,
+    affected: &'a std::collections::BTreeSet<String>,
+}
+
 impl ReplSession {
     /// Open a new REPL session pinned to one workspace revision and scope.
     pub fn open(
@@ -128,7 +154,7 @@ impl ReplSession {
             facts: unwrap_fact_stores(&base.facts),
             justifications: ivm.justifications.clone(),
             negation_semantics,
-            eclasses: crate::egraph::EClassTable::new(),
+            eclasses: ivm.eclasses.clone(),
             arities: program.arities.clone(),
             bundle: program.bundle.clone(),
             vault_barriers: Vec::new(),
@@ -179,6 +205,7 @@ impl ReplSession {
             )));
         }
 
+        let rule_id = rule.id.clone();
         let head_predicate = rule.head.predicate.clone();
         debug_assert!(!head_predicate.is_empty());
         debug_assert!(next_count <= self.repl_limits.max_rules);
@@ -192,7 +219,7 @@ impl ReplSession {
             .map_err(crate::Error::InvalidBundle)?;
 
         let affected = affected_predicates(&candidate_program.bundle, &head_predicate);
-        self.apply_incremental(candidate_program, affected)
+        self.apply_incremental(candidate_program, affected, RuleChangeKind::Added(rule_id))
     }
 
     /// Retract one exploratory rule by id, keeping unaffected derived relations cached.
@@ -208,18 +235,21 @@ impl ReplSession {
                 "rule id is not present in the REPL session",
             ));
         };
-        let head_predicate = self.build.bundle.rules[index].head.predicate.clone();
+        let retracted_rule = &self.build.bundle.rules[index];
+        let is_egraph_rule =
+            !retracted_rule.actions.is_empty() || retracted_rule.lattice_merge.is_some();
+        let head_predicate = retracted_rule.head.predicate.clone();
         debug_assert!(!head_predicate.is_empty());
         debug_assert!(index < self.build.bundle.rules.len());
         let affected = affected_predicates(&self.build.bundle, &head_predicate);
 
         let mut candidate_bundle = self.build.bundle.clone();
         candidate_bundle.rules.remove(index);
-        let still_derived = candidate_bundle
+        let is_still_derived = candidate_bundle
             .rules
             .iter()
             .any(|rule| rule.head.predicate == head_predicate);
-        if !still_derived
+        if !is_still_derived
             && !candidate_bundle
                 .base_predicates
                 .contains_key(&head_predicate)
@@ -230,7 +260,11 @@ impl ReplSession {
             .validate()
             .map_err(crate::Error::InvalidBundle)?;
 
-        self.apply_incremental(candidate_program, affected)
+        self.apply_incremental(
+            candidate_program,
+            affected,
+            RuleChangeKind::Retracted { is_egraph_rule },
+        )
     }
 
     /// Query one relation (base or derived) from the current session state.
@@ -286,6 +320,22 @@ impl ReplSession {
     /// Bounded content-addressed justification hypergraph for the current session state.
     pub fn justifications(&self) -> &crate::JustificationGraph {
         &self.build.justifications
+    }
+
+    /// Projection-local, epistemic-stratified equivalence class table for the current session state.
+    pub const fn eclasses(&self) -> &crate::EClassTable {
+        &self.build.eclasses
+    }
+
+    /// Extract the lowest-cost algebraic term representing `target` from this session's
+    /// e-graph within the requested epistemic `stratum`.
+    pub fn extract_term(
+        &self,
+        target: &mneme_core::Value,
+        stratum: crate::EpistemicStatus,
+        cost_model: &dyn crate::CostModel,
+    ) -> Option<crate::ExtractedTerm> {
+        self.build.extract_term(target, stratum, cost_model)
     }
 
     /// Pinned evaluation context for this session.
@@ -365,6 +415,7 @@ impl ReplSession {
         &mut self,
         candidate_program: crate::RuleProgram,
         affected: std::collections::BTreeSet<String>,
+        change_kind: RuleChangeKind,
     ) -> Result<ReplStepSummary, crate::Error> {
         let remaining_work = self
             .repl_limits
@@ -382,12 +433,21 @@ impl ReplSession {
         debug_assert!(step_limits.max_work > 0);
         debug_assert!(step_limits.max_work <= remaining_work);
 
-        if has_temporal_rules(&candidate_program.bundle)
-            || crate::egraph::bundle_has_rules(&candidate_program.bundle)
-        {
+        if has_temporal_rules(&candidate_program.bundle) {
             return self.apply_incremental_temporal_fallback(
                 candidate_program,
                 affected,
+                IncrementalStepContext { step_limits, start },
+            );
+        }
+
+        let was_egraph = crate::egraph::bundle_has_rules(&self.program.bundle);
+        let is_egraph = crate::egraph::bundle_has_rules(&candidate_program.bundle);
+        if was_egraph || is_egraph {
+            return self.apply_incremental_egraph_rule_change(
+                candidate_program,
+                affected,
+                change_kind,
                 IncrementalStepContext { step_limits, start },
             );
         }
@@ -420,6 +480,263 @@ impl ReplSession {
         self.commit_unified_rule_change(candidate_program, ivm_result, next_context)
     }
 
+    fn apply_incremental_egraph_rule_change(
+        &mut self,
+        candidate_program: crate::RuleProgram,
+        affected: std::collections::BTreeSet<String>,
+        change_kind: RuleChangeKind,
+        step_ctx: IncrementalStepContext,
+    ) -> Result<ReplStepSummary, crate::Error> {
+        let is_egraph = crate::egraph::bundle_has_rules(&candidate_program.bundle);
+        if let RuleChangeKind::Added(ref rule_id) = change_kind
+            && is_monotone_rule_addition(&candidate_program.bundle, &affected)
+            && self.build.eclasses.proposed_unions() == 0
+        {
+            let kept_facts = wrap_session_facts(&self.build.facts, &self.base.facts);
+            let seed_rule_ids = std::collections::BTreeSet::from([rule_id.clone()]);
+            let inc = crate::egraph::evaluate_incremental_rule_change(
+                &self.base,
+                crate::egraph::IncrementalEGraphRuleRequest {
+                    bundle: &candidate_program.bundle,
+                    program: &candidate_program,
+                    context: &self.build.context,
+                    limits: &step_ctx.step_limits,
+                    kept_facts,
+                    initial_eclasses: self.build.eclasses.clone(),
+                    seed_rule_ids: &seed_rule_ids,
+                    negation_semantics: self.ivm.negation_semantics,
+                    at: self.at,
+                    start: step_ctx.start,
+                },
+            );
+            if !inc.is_proposed_upgraded || inc.build_facts.limit_reached {
+                let reused = compute_reused_derived(
+                    &self.program,
+                    &candidate_program,
+                    &inc.touched_predicates,
+                );
+                return self.commit_egraph_rule_change(CommitEGraphRuleArgs {
+                    candidate_program,
+                    affected: inc.touched_predicates,
+                    reused_predicates: reused,
+                    evaluated: inc.build_facts,
+                    step_ctx,
+                    is_egraph,
+                });
+            }
+        }
+        let is_retracted_egraph = matches!(
+            change_kind,
+            RuleChangeKind::Retracted {
+                is_egraph_rule: true
+            }
+        );
+        let is_egraph_untouched = !is_retracted_egraph && is_egraph;
+        let is_feeding_egraph = affected_feeds_egraph_rule(&self.program.bundle, &affected)
+            || affected_feeds_egraph_rule(&candidate_program.bundle, &affected);
+        if is_egraph_untouched && !is_feeding_egraph {
+            return self.recompute_non_egraph_affected_preserving_eclasses(
+                candidate_program,
+                affected,
+                step_ctx,
+            );
+        }
+        self.recompute_egraph_from_base(candidate_program, &affected, step_ctx, is_egraph)
+    }
+
+    fn recompute_non_egraph_affected_preserving_eclasses(
+        &mut self,
+        candidate_program: crate::RuleProgram,
+        affected: std::collections::BTreeSet<String>,
+        step_ctx: IncrementalStepContext,
+    ) -> Result<ReplStepSummary, crate::Error> {
+        let kept_facts = self.kept_facts(&candidate_program, &affected);
+        let reused_predicates: Vec<String> = kept_facts
+            .keys()
+            .filter(|predicate| {
+                !candidate_program
+                    .bundle
+                    .base_predicates
+                    .contains_key(*predicate)
+                    && *predicate != crate::UNION_HEAD_PREDICATE
+            })
+            .cloned()
+            .collect();
+        let seed_rule_ids: std::collections::BTreeSet<String> = candidate_program
+            .bundle
+            .rules
+            .iter()
+            .filter(|rule| affected.contains(&rule.head.predicate))
+            .map(|rule| rule.id.clone())
+            .collect();
+        let inc = crate::egraph::evaluate_incremental_rule_change(
+            &self.base,
+            crate::egraph::IncrementalEGraphRuleRequest {
+                bundle: &candidate_program.bundle,
+                program: &candidate_program,
+                context: &self.build.context,
+                limits: &step_ctx.step_limits,
+                kept_facts,
+                initial_eclasses: self.build.eclasses.clone(),
+                seed_rule_ids: &seed_rule_ids,
+                negation_semantics: self.ivm.negation_semantics,
+                at: self.at,
+                start: step_ctx.start,
+            },
+        );
+        self.commit_egraph_rule_change(CommitEGraphRuleArgs {
+            candidate_program,
+            affected,
+            reused_predicates,
+            evaluated: inc.build_facts,
+            step_ctx,
+            is_egraph: true,
+        })
+    }
+
+    fn recompute_egraph_from_base(
+        &mut self,
+        candidate_program: crate::RuleProgram,
+        affected: &std::collections::BTreeSet<String>,
+        step_ctx: IncrementalStepContext,
+        is_egraph: bool,
+    ) -> Result<ReplStepSummary, crate::Error> {
+        let reusable = find_independent_derived_predicates(IndependentDerivedQuery {
+            prev_program: &self.program,
+            next_program: &candidate_program,
+            base_facts: &self.base.facts,
+            current_facts: &self.build.facts,
+            old_eclasses: &self.build.eclasses,
+            affected,
+        });
+        let mut kept_facts = self.base.facts.clone();
+        for pred in &reusable {
+            if let Some(rows) = self.build.facts.get(pred) {
+                kept_facts.insert(
+                    pred.clone(),
+                    crate::engine::FactStore::from_rows(rows.clone()),
+                );
+            }
+        }
+        let recompute_predicates: std::collections::BTreeSet<String> = candidate_program
+            .bundle
+            .rules
+            .iter()
+            .map(|rule| rule.head.predicate.clone())
+            .filter(|pred| !reusable.contains(pred))
+            .collect();
+        let evaluated = crate::egraph::evaluate_incremental_recompute(
+            &self.base,
+            crate::egraph::EGraphRecomputeRequest {
+                bundle: &candidate_program.bundle,
+                program: &candidate_program,
+                context: &self.build.context,
+                limits: &step_ctx.step_limits,
+                kept_facts,
+                recompute_predicates: &recompute_predicates,
+                negation_semantics: self.ivm.negation_semantics,
+                initial_work: 0,
+                at: self.at,
+                start: step_ctx.start,
+            },
+        );
+        let reused_vec: Vec<String> = reusable.into_iter().collect();
+        let mut affected_all = affected.clone();
+        affected_all.extend(recompute_predicates);
+        self.commit_egraph_rule_change(CommitEGraphRuleArgs {
+            candidate_program,
+            affected: affected_all,
+            reused_predicates: reused_vec,
+            evaluated,
+            step_ctx,
+            is_egraph,
+        })
+    }
+
+    fn next_rule_change_context(&self, bundle: &crate::RuleBundle) -> crate::BuildContext {
+        let next_build_id = crate::rules::build_id(crate::rules::BuildIdContext {
+            revision: self.build.context.requested_revision,
+            scope: &self.build.context.scope,
+            generation: self.build.context.eligibility_generation,
+            bundle,
+            limits: &self.repl_limits.per_step,
+            incomplete_extents: &self.incomplete_extents,
+            at: self.at,
+        });
+        let mut next_context = self.build.context.clone();
+        next_context.projection_build_id = next_build_id;
+        next_context
+    }
+
+    fn commit_egraph_rule_change(
+        &mut self,
+        args: CommitEGraphRuleArgs,
+    ) -> Result<ReplStepSummary, crate::Error> {
+        let CommitEGraphRuleArgs {
+            candidate_program,
+            affected,
+            reused_predicates,
+            evaluated,
+            step_ctx,
+            is_egraph,
+        } = args;
+        self.total_work = self.total_work.saturating_add(evaluated.work);
+        if evaluated.limit_reached {
+            return Err(crate::Error::LimitExceeded(format!(
+                "step limit reached ({})",
+                evaluated.status.name()
+            )));
+        }
+        let next_total_rows = count_store_rows(&evaluated.facts)?;
+        if next_total_rows > self.repl_limits.max_total_rows {
+            return Err(crate::Error::LimitExceeded(format!(
+                "session total row limit ({}) exceeded",
+                self.repl_limits.max_total_rows
+            )));
+        }
+        let next_context = self.next_rule_change_context(&candidate_program.bundle);
+        let next_facts = unwrap_fact_stores(&evaluated.facts);
+        let sync_work = if !is_egraph {
+            self.sync_ivm_after_rule_change(
+                &candidate_program,
+                &next_facts,
+                &evaluated,
+                &affected,
+                &step_ctx,
+            )?
+        } else {
+            self.ivm.justifications = evaluated.justifications.clone();
+            0
+        };
+        self.ivm.eclasses = evaluated.eclasses.clone();
+        let step_work = evaluated.work.saturating_add(sync_work);
+        self.build = crate::Build {
+            context: next_context.clone(),
+            status: evaluated.status,
+            coverage: evaluated.coverage,
+            limits: self.repl_limits.per_step.clone(),
+            work: step_work,
+            support_truncated: evaluated.support_truncated,
+            limit_reached: evaluated.limit_reached,
+            declaration_valid: evaluated.declaration_valid,
+            facts: next_facts,
+            justifications: evaluated.justifications,
+            negation_semantics: evaluated.negation_semantics,
+            eclasses: evaluated.eclasses,
+            arities: candidate_program.arities.clone(),
+            bundle: candidate_program.bundle.clone(),
+            vault_barriers: Vec::new(),
+        };
+        self.program = candidate_program;
+        self.build_step_summary(
+            next_context,
+            step_work,
+            next_total_rows,
+            affected.into_iter().collect(),
+            reused_predicates,
+        )
+    }
+
     fn commit_unified_rule_change(
         &mut self,
         candidate_program: crate::RuleProgram,
@@ -442,6 +759,7 @@ impl ReplSession {
         }
         let negation_semantics = ivm_result.next_view.negation_semantics;
         let justifications = ivm_result.next_view.justifications.clone();
+        let eclasses = ivm_result.next_view.eclasses.clone();
         self.ivm = ivm_result.next_view;
         self.build = crate::Build {
             context: next_context.clone(),
@@ -455,7 +773,7 @@ impl ReplSession {
             facts: ivm_result.next_facts,
             justifications,
             negation_semantics,
-            eclasses: crate::egraph::EClassTable::new(),
+            eclasses,
             arities: candidate_program.arities.clone(),
             bundle: candidate_program.bundle.clone(),
             vault_barriers: Vec::new(),
@@ -595,6 +913,7 @@ impl ReplSession {
             &affected,
             &step_ctx,
         )?;
+        self.ivm.eclasses = evaluated.eclasses.clone();
         let step_work = evaluated.work.saturating_add(sync_work);
 
         self.build = crate::Build {
@@ -722,8 +1041,177 @@ impl ReplSession {
             )));
         }
 
+        if crate::egraph::bundle_has_rules(&self.program.bundle)
+            && !has_temporal_rules(&self.program.bundle)
+        {
+            return self.advance_egraph_session(base_advance, prepared, start);
+        }
+
         let ivm_result = self.run_advance_ivm(&base_advance, &prepared, start)?;
         self.commit_advance_state(base_advance.next_base, ivm_result, prepared.next_context)
+    }
+
+    fn advance_egraph_session(
+        &mut self,
+        base_advance: crate::engine::BaseAdvanceResult,
+        prepared: PreparedAdvance,
+        start: std::time::Instant,
+    ) -> Result<ReplStepSummary, crate::Error> {
+        let is_monotone = is_monotone_egraph_advance(
+            &base_advance.base_deltas,
+            &base_advance.dirty_provenance,
+            &self.program.bundle,
+        );
+        if is_monotone {
+            let current_facts =
+                wrap_session_facts(&self.build.facts, &base_advance.next_base.facts);
+            let inc = crate::egraph::evaluate_incremental_advance(
+                &base_advance.next_base,
+                crate::egraph::IncrementalEGraphAdvanceRequest {
+                    bundle: &self.program.bundle,
+                    program: &self.program,
+                    context: &prepared.next_context,
+                    limits: &prepared.step_limits,
+                    current_facts,
+                    initial_eclasses: self.build.eclasses.clone(),
+                    base_deltas: &base_advance.base_deltas,
+                    negation_semantics: self.ivm.negation_semantics,
+                    initial_work: base_advance.work,
+                    at: self.at,
+                    start,
+                },
+            );
+            if !inc.is_proposed_upgraded || inc.build_facts.limit_reached {
+                let reused =
+                    compute_reused_derived(&self.program, &self.program, &inc.touched_predicates);
+                return self.commit_egraph_advance_state(
+                    base_advance.next_base,
+                    inc.build_facts,
+                    inc.touched_predicates.into_iter().collect(),
+                    reused,
+                    prepared.next_context,
+                );
+            }
+        }
+        self.recompute_egraph_advance(base_advance, prepared, start)
+    }
+
+    fn recompute_egraph_advance(
+        &mut self,
+        base_advance: crate::engine::BaseAdvanceResult,
+        prepared: PreparedAdvance,
+        start: std::time::Instant,
+    ) -> Result<ReplStepSummary, crate::Error> {
+        let dirty_bases = collect_dirty_base_predicates(
+            &base_advance.base_deltas,
+            &base_advance.dirty_provenance,
+        );
+        let mut affected = dirty_bases.clone();
+        for base_pred in &dirty_bases {
+            affected.extend(affected_predicates(&self.program.bundle, base_pred));
+        }
+        let reusable = find_independent_derived_predicates(IndependentDerivedQuery {
+            prev_program: &self.program,
+            next_program: &self.program,
+            base_facts: &base_advance.next_base.facts,
+            current_facts: &self.build.facts,
+            old_eclasses: &self.build.eclasses,
+            affected: &affected,
+        });
+        let mut kept_facts = base_advance.next_base.facts.clone();
+        for pred in &reusable {
+            if let Some(rows) = self.build.facts.get(pred) {
+                kept_facts.insert(
+                    pred.clone(),
+                    crate::engine::FactStore::from_rows(rows.clone()),
+                );
+            }
+        }
+        let recompute_predicates: std::collections::BTreeSet<String> = self
+            .program
+            .bundle
+            .rules
+            .iter()
+            .map(|rule| rule.head.predicate.clone())
+            .filter(|pred| !reusable.contains(pred))
+            .collect();
+        let evaluated = crate::egraph::evaluate_incremental_recompute(
+            &base_advance.next_base,
+            crate::egraph::EGraphRecomputeRequest {
+                bundle: &self.program.bundle,
+                program: &self.program,
+                context: &prepared.next_context,
+                limits: &prepared.step_limits,
+                kept_facts,
+                recompute_predicates: &recompute_predicates,
+                negation_semantics: self.ivm.negation_semantics,
+                initial_work: base_advance.work,
+                at: self.at,
+                start,
+            },
+        );
+        let reused_vec: Vec<String> = reusable.into_iter().collect();
+        let mut affected_all = affected;
+        affected_all.extend(recompute_predicates);
+        self.commit_egraph_advance_state(
+            base_advance.next_base,
+            evaluated,
+            affected_all.into_iter().collect(),
+            reused_vec,
+            prepared.next_context,
+        )
+    }
+
+    fn commit_egraph_advance_state(
+        &mut self,
+        next_base: crate::engine::BaseSnapshot,
+        evaluated: crate::engine::BuildFacts,
+        affected_predicates: Vec<String>,
+        reused_predicates: Vec<String>,
+        next_context: crate::BuildContext,
+    ) -> Result<ReplStepSummary, crate::Error> {
+        self.total_work = self.total_work.saturating_add(evaluated.work);
+        if evaluated.limit_reached {
+            return Err(crate::Error::LimitExceeded(format!(
+                "advance incremental limit reached ({})",
+                evaluated.status.name()
+            )));
+        }
+        let next_total_rows = count_store_rows(&evaluated.facts)?;
+        if next_total_rows > self.repl_limits.max_total_rows {
+            return Err(crate::Error::LimitExceeded(format!(
+                "session total row limit ({}) exceeded",
+                self.repl_limits.max_total_rows
+            )));
+        }
+        let next_facts = unwrap_fact_stores(&evaluated.facts);
+        self.base = next_base;
+        self.ivm.eclasses = evaluated.eclasses.clone();
+        self.ivm.justifications = evaluated.justifications.clone();
+        self.build = crate::Build {
+            context: next_context.clone(),
+            status: evaluated.status,
+            coverage: evaluated.coverage,
+            limits: self.repl_limits.per_step.clone(),
+            work: evaluated.work,
+            support_truncated: evaluated.support_truncated,
+            limit_reached: false,
+            declaration_valid: evaluated.declaration_valid,
+            facts: next_facts,
+            justifications: evaluated.justifications,
+            negation_semantics: evaluated.negation_semantics,
+            eclasses: evaluated.eclasses,
+            arities: self.program.arities.clone(),
+            bundle: self.program.bundle.clone(),
+            vault_barriers: Vec::new(),
+        };
+        self.build_step_summary(
+            next_context,
+            evaluated.work,
+            next_total_rows,
+            affected_predicates,
+            reused_predicates,
+        )
     }
 
     fn remaining_total_work(&self) -> Result<u64, crate::Error> {
@@ -846,6 +1334,7 @@ impl ReplSession {
 
         let negation_semantics = ivm_result.next_view.negation_semantics;
         let justifications = ivm_result.next_view.justifications.clone();
+        let eclasses = ivm_result.next_view.eclasses.clone();
         self.base = next_base;
         self.ivm = ivm_result.next_view;
         self.build = crate::Build {
@@ -860,7 +1349,7 @@ impl ReplSession {
             facts: ivm_result.next_facts,
             justifications,
             negation_semantics,
-            eclasses: crate::egraph::EClassTable::new(),
+            eclasses,
             arities: self.program.arities.clone(),
             bundle: self.program.bundle.clone(),
             vault_barriers: Vec::new(),
@@ -1015,37 +1504,20 @@ fn affected_predicates(
     let mut affected = std::collections::BTreeSet::from([seed.to_owned()]);
     debug_assert!(!seed.is_empty());
     loop {
-        let mut added = false;
+        let mut is_added = false;
         for rule in &bundle.rules {
             if affected.contains(&rule.head.predicate) {
                 continue;
             }
-            let depends = rule.body.iter().any(|literal| match literal {
-                crate::Literal::Positive(atom)
-                | crate::Literal::Negative(atom)
-                | crate::Literal::DiamondMinus { atom, .. }
-                | crate::Literal::BoxMinus { atom, .. } => affected.contains(&atom.predicate),
-                crate::Literal::Since {
-                    maintained,
-                    trigger,
-                    ..
-                } => {
-                    affected.contains(&maintained.predicate)
-                        || affected.contains(&trigger.predicate)
-                }
-                crate::Literal::Allen { left, right, .. } => {
-                    affected.contains(&left.predicate) || affected.contains(&right.predicate)
-                }
-                crate::Literal::Compare { .. }
-                | crate::Literal::Aggregate { .. }
-                | crate::Literal::Forbidden(_) => false,
-            });
-            if depends {
+            let is_dependent = rule_body_predicates(rule)
+                .into_iter()
+                .any(|pred| affected.contains(pred));
+            if is_dependent {
                 affected.insert(rule.head.predicate.clone());
-                added = true;
+                is_added = true;
             }
         }
-        if !added {
+        if !is_added {
             break;
         }
     }
@@ -1104,4 +1576,254 @@ fn unwrap_fact_stores(
         .iter()
         .map(|(predicate, store)| (predicate.clone(), store.rows.clone()))
         .collect()
+}
+
+fn wrap_session_facts(
+    current_facts: &std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<Vec<mneme_core::Value>, crate::FactData>,
+    >,
+    base_facts: &std::collections::BTreeMap<String, crate::engine::FactStore>,
+) -> std::collections::BTreeMap<String, crate::engine::FactStore> {
+    let mut stores: std::collections::BTreeMap<String, crate::engine::FactStore> = current_facts
+        .iter()
+        .map(|(pred, rows)| {
+            (
+                pred.clone(),
+                crate::engine::FactStore::from_rows(rows.clone()),
+            )
+        })
+        .collect();
+    for pred in base_facts.keys() {
+        stores.entry(pred.clone()).or_default();
+    }
+    stores
+}
+
+fn compute_reused_derived(
+    prev_program: &crate::RuleProgram,
+    next_program: &crate::RuleProgram,
+    touched: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    next_program
+        .arities
+        .keys()
+        .filter(|pred| {
+            !next_program.bundle.base_predicates.contains_key(*pred)
+                && *pred != crate::UNION_HEAD_PREDICATE
+                && prev_program.arities.contains_key(*pred)
+                && !touched.contains(*pred)
+        })
+        .cloned()
+        .collect()
+}
+
+fn is_monotone_rule_addition(
+    bundle: &crate::RuleBundle,
+    affected: &std::collections::BTreeSet<String>,
+) -> bool {
+    !bundle.rules.iter().any(|rule| {
+        rule.body.iter().any(|literal| {
+            if let crate::Literal::Negative(atom) = literal {
+                affected.contains(&atom.predicate)
+            } else if matches!(literal, crate::Literal::Aggregate { .. }) {
+                affected.contains(&rule.head.predicate)
+            } else {
+                false
+            }
+        })
+    })
+}
+
+fn affected_feeds_egraph_rule(
+    bundle: &crate::RuleBundle,
+    affected: &std::collections::BTreeSet<String>,
+) -> bool {
+    bundle.rules.iter().any(|rule| {
+        let is_egraph = !rule.actions.is_empty() || rule.lattice_merge.is_some();
+        if !is_egraph {
+            return false;
+        }
+        affected.contains(&rule.head.predicate)
+            || rule_body_predicates(rule)
+                .into_iter()
+                .any(|pred| affected.contains(pred))
+    })
+}
+
+fn is_monotone_egraph_advance(
+    base_deltas: &std::collections::BTreeMap<
+        String,
+        crate::zset::EpistemicZSet<Vec<mneme_core::Value>>,
+    >,
+    dirty_provenance: &std::collections::BTreeSet<(String, Vec<mneme_core::Value>)>,
+    bundle: &crate::RuleBundle,
+) -> bool {
+    if !dirty_provenance.is_empty() || bundle_has_non_monotonic_rules(bundle) {
+        return false;
+    }
+    for delta in base_deltas.values() {
+        for (_, weight) in delta.iter() {
+            if weight.proposed < 0 || weight.accepted < 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn bundle_has_non_monotonic_rules(bundle: &crate::RuleBundle) -> bool {
+    bundle.rules.iter().any(|rule| {
+        rule.body.iter().any(|literal| {
+            matches!(
+                literal,
+                crate::Literal::Negative(_) | crate::Literal::Aggregate { .. }
+            )
+        })
+    })
+}
+
+fn collect_dirty_base_predicates(
+    base_deltas: &std::collections::BTreeMap<
+        String,
+        crate::zset::EpistemicZSet<Vec<mneme_core::Value>>,
+    >,
+    dirty_provenance: &std::collections::BTreeSet<(String, Vec<mneme_core::Value>)>,
+) -> std::collections::BTreeSet<String> {
+    let mut dirty = std::collections::BTreeSet::new();
+    for (pred, delta) in base_deltas {
+        if !delta.is_empty() {
+            dirty.insert(pred.clone());
+        }
+    }
+    for (pred, _) in dirty_provenance {
+        dirty.insert(pred.clone());
+    }
+    dirty
+}
+
+fn find_independent_derived_predicates(
+    query: IndependentDerivedQuery<'_>,
+) -> std::collections::BTreeSet<String> {
+    let IndependentDerivedQuery {
+        prev_program,
+        next_program,
+        base_facts,
+        current_facts,
+        old_eclasses,
+        affected,
+    } = query;
+    let tainted_bases = find_eclass_tainted_base_predicates(base_facts, old_eclasses);
+    let mut tainted = affected.clone();
+    tainted.extend(tainted_bases);
+    for rule in &next_program.bundle.rules {
+        if !rule.actions.is_empty() || rule.lattice_merge.is_some() {
+            tainted.insert(rule.head.predicate.clone());
+        }
+    }
+    let max_rounds = next_program.bundle.rules.len().saturating_add(1);
+    for _ in 0..max_rounds {
+        let mut is_added = false;
+        for rule in &next_program.bundle.rules {
+            if tainted.contains(&rule.head.predicate) {
+                continue;
+            }
+            let is_dependent = rule_body_predicates(rule)
+                .into_iter()
+                .any(|pred| tainted.contains(pred));
+            if is_dependent {
+                tainted.insert(rule.head.predicate.clone());
+                is_added = true;
+            }
+        }
+        if !is_added {
+            break;
+        }
+    }
+    let mut reusable = std::collections::BTreeSet::new();
+    for pred in next_program.arities.keys() {
+        let is_base_or_union = next_program.bundle.base_predicates.contains_key(pred)
+            || pred == crate::UNION_HEAD_PREDICATE;
+        let is_eligible = !is_base_or_union && !tainted.contains(pred);
+        if !is_eligible || !prev_program.arities.contains_key(pred) {
+            continue;
+        }
+        if !predicate_rules_equal(&prev_program.bundle, &next_program.bundle, pred) {
+            continue;
+        }
+        let has_tainted_row = current_facts.get(pred).is_some_and(|rows| {
+            rows.keys().any(|key| {
+                key.iter().any(|val| {
+                    old_eclasses.is_in_nontrivial_class(val) || crate::is_skolem_eclass_id(val)
+                })
+            })
+        });
+        if !has_tainted_row {
+            reusable.insert(pred.clone());
+        }
+    }
+    reusable
+}
+
+fn find_eclass_tainted_base_predicates(
+    base_facts: &std::collections::BTreeMap<String, crate::engine::FactStore>,
+    eclasses: &crate::EClassTable,
+) -> std::collections::BTreeSet<String> {
+    let mut tainted = std::collections::BTreeSet::new();
+    if eclasses.is_empty() {
+        return tainted;
+    }
+    for (pred, store) in base_facts {
+        let is_tainted = store.rows.keys().any(|key| {
+            key.iter()
+                .any(|val| eclasses.is_in_nontrivial_class(val) || crate::is_skolem_eclass_id(val))
+        });
+        if is_tainted {
+            tainted.insert(pred.clone());
+        }
+    }
+    tainted
+}
+
+fn predicate_rules_equal(
+    left: &crate::RuleBundle,
+    right: &crate::RuleBundle,
+    predicate: &str,
+) -> bool {
+    let left_rules: Vec<&crate::Rule> = left
+        .rules
+        .iter()
+        .filter(|rule| rule.head.predicate == predicate)
+        .collect();
+    let right_rules: Vec<&crate::Rule> = right
+        .rules
+        .iter()
+        .filter(|rule| rule.head.predicate == predicate)
+        .collect();
+    left_rules == right_rules
+}
+
+fn rule_body_predicates(rule: &crate::Rule) -> Vec<&str> {
+    let mut preds = Vec::with_capacity(rule.body.len());
+    for literal in &rule.body {
+        if let crate::Literal::Positive(atom)
+        | crate::Literal::Negative(atom)
+        | crate::Literal::DiamondMinus { atom, .. }
+        | crate::Literal::BoxMinus { atom, .. } = literal
+        {
+            preds.push(atom.predicate.as_str());
+        } else if let crate::Literal::Since {
+            maintained,
+            trigger,
+            ..
+        } = literal
+        {
+            preds.push(maintained.predicate.as_str());
+            preds.push(trigger.predicate.as_str());
+        } else if let crate::Literal::Allen { left, right, .. } = literal {
+            preds.push(left.predicate.as_str());
+            preds.push(right.predicate.as_str());
+        }
+    }
+    preds
 }
