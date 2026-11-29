@@ -92,8 +92,10 @@ pub mod repl;
 pub mod temporal;
 pub mod zset;
 pub use egraph::{
-    Action, DEFAULT_MAX_EGRAPH_REBUILD_ROUNDS, DEFAULT_MAX_EGRAPH_UNIONS, EClassTable,
-    EGraphConfig, LatticeMerge, LatticeOp, UNION_HEAD_PREDICATE, UnionFind, UnionStatus,
+    Action, AstSizeCost, CostModel, DEFAULT_MAX_EGRAPH_REBUILD_ROUNDS, DEFAULT_MAX_EGRAPH_UNIONS,
+    EClassTable, EGraphConfig, ENode, ExtractedTerm, LatticeMerge, LatticeOp, MAX_TERM_EXPR_DEPTH,
+    SKOLEM_ECLASS_LABEL, StoredENode, TermExpr, UNION_HEAD_PREDICATE, UnionFind, UnionStatus,
+    WeightedCost, is_skolem_eclass_id, skolem_eclass_id,
 };
 pub use justification::{
     DEFAULT_MAX_JUSTIFICATION_NODES, FactRef, Hypergraph, Node, NodeId, PremiseEdge,
@@ -295,6 +297,53 @@ impl Rule {
             head: Atom::new(UNION_HEAD_PREDICATE, vec![left.clone(), right.clone()]),
             body,
             actions: vec![Action::Union { left, right }],
+            lattice_merge: None,
+        }
+    }
+
+    /// Construct a pure algebraic e-graph rewrite rule (`Action::UnionExpr { left, right }`)
+    /// that hashconses nested constructor expressions and unions their root e-classes.
+    pub fn union_expr(
+        id: impl Into<String>,
+        left: TermExpr,
+        right: TermExpr,
+        body: Vec<Literal>,
+    ) -> Self {
+        Rule {
+            id: id.into(),
+            head: Atom::new(
+                UNION_HEAD_PREDICATE,
+                vec![
+                    Term::constant(mneme_core::Value::symbol("left")),
+                    Term::constant(mneme_core::Value::symbol("right")),
+                ],
+            ),
+            body,
+            actions: vec![Action::UnionExpr { left, right }],
+            lattice_merge: None,
+        }
+    }
+
+    /// Construct a rule that materializes/hashconses an algebraic e-node
+    /// `constructor(args...)` into its deterministic Skolem e-class ID, optionally
+    /// binding `bind` for use in `head` or subsequent actions.
+    pub fn make(
+        id: impl Into<String>,
+        head: Atom,
+        constructor: impl Into<String>,
+        args: Vec<TermExpr>,
+        bind: Option<String>,
+        body: Vec<Literal>,
+    ) -> Self {
+        Rule {
+            id: id.into(),
+            head,
+            body,
+            actions: vec![Action::Make {
+                constructor: constructor.into(),
+                args,
+                bind,
+            }],
             lattice_merge: None,
         }
     }
@@ -674,6 +723,17 @@ impl Build {
     /// Projection-local, epistemic-stratified equivalence class table built for this projection.
     pub const fn eclasses(&self) -> &EClassTable {
         &self.eclasses
+    }
+
+    /// Extract the lowest-cost algebraic term representing `target` from this build's
+    /// e-graph within the requested epistemic `stratum`.
+    pub fn extract_term(
+        &self,
+        target: &mneme_core::Value,
+        stratum: EpistemicStatus,
+        cost_model: &dyn CostModel,
+    ) -> Option<ExtractedTerm> {
+        self.eclasses.extract(target, stratum, cost_model)
     }
 
     /// Number of materialized rows in one predicate.

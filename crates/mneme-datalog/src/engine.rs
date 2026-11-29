@@ -155,16 +155,16 @@ impl<'a> Budget<'a> {
     }
 }
 
-pub(super) struct Evaluation<'a> {
-    bundle: &'a crate::RuleBundle,
+pub(crate) struct Evaluation<'a> {
+    pub(crate) bundle: &'a crate::RuleBundle,
     context: &'a crate::BuildContext,
-    pub(super) budget: Budget<'a>,
-    pub(super) facts: std::collections::BTreeMap<String, FactStore>,
+    pub(crate) budget: Budget<'a>,
+    pub(crate) facts: std::collections::BTreeMap<String, FactStore>,
     pub(super) negation_oracle: Option<&'a std::collections::BTreeMap<String, FactStore>>,
     pub(super) negation_semantics: crate::NegationSemantics,
     pub(super) justifications: crate::JustificationGraph,
-    pub(super) eclasses: crate::egraph::EClassTable,
-    pub(super) egraph_config: crate::EGraphConfig,
+    pub(crate) eclasses: crate::egraph::EClassTable,
+    pub(crate) egraph_config: crate::EGraphConfig,
     pub(super) round_deltas: Option<std::collections::BTreeMap<String, FactStore>>,
     coverage: std::collections::BTreeMap<String, crate::CoverageStatus>,
     base_coverage: std::collections::BTreeMap<String, crate::CoverageStatus>,
@@ -178,7 +178,36 @@ pub(super) struct Evaluation<'a> {
     record_contributions: std::collections::BTreeMap<mneme_core::RecordId, Vec<(String, FactKey)>>,
 }
 
-impl Evaluation<'_> {
+impl<'a> Evaluation<'a> {
+    fn empty(
+        bundle: &'a crate::RuleBundle,
+        context: &'a crate::BuildContext,
+        budget: Budget<'a>,
+        at: Option<mneme_core::Timestamp>,
+    ) -> Self {
+        Self {
+            bundle,
+            context,
+            budget,
+            facts: std::collections::BTreeMap::new(),
+            negation_oracle: None,
+            negation_semantics: crate::NegationSemantics::default(),
+            justifications: crate::JustificationGraph::default(),
+            eclasses: crate::egraph::EClassTable::new(),
+            egraph_config: crate::EGraphConfig::default(),
+            round_deltas: None,
+            coverage: std::collections::BTreeMap::new(),
+            base_coverage: std::collections::BTreeMap::new(),
+            coverage_reasons: std::collections::BTreeMap::new(),
+            participating_vaults: std::collections::BTreeSet::from([
+                crate::PRIMARY_VAULT_ALIAS.to_owned()
+            ]),
+            at,
+            derivation_eligibility: std::collections::BTreeMap::new(),
+            record_contributions: std::collections::BTreeMap::new(),
+        }
+    }
+
     pub(super) fn coverage_status(&self, predicate: &str) -> crate::CoverageStatus {
         self.coverage
             .get(predicate)
@@ -299,10 +328,10 @@ fn build_federated_with_config(
         .map(|source| source.alias.to_owned())
         .collect::<std::collections::BTreeSet<_>>();
     assert!(!participating_vaults.is_empty());
-    let mut evaluation = Evaluation {
-        bundle: &request.bundle,
+    let mut evaluation = Evaluation::empty(
+        &request.bundle,
         context,
-        budget: Budget {
+        Budget {
             limits: &request.limits,
             work: 0,
             stored_rows: 0,
@@ -313,21 +342,11 @@ fn build_federated_with_config(
             support_truncated: false,
             max_intervals_per_fact: config.temporal.max_intervals_per_fact,
         },
-        facts: std::collections::BTreeMap::new(),
-        negation_oracle: None,
-        negation_semantics: config.negation,
-        justifications: crate::JustificationGraph::default(),
-        eclasses: crate::egraph::EClassTable::new(),
-        egraph_config: config.egraph,
-        round_deltas: None,
-        coverage: std::collections::BTreeMap::new(),
-        base_coverage: std::collections::BTreeMap::new(),
-        coverage_reasons: std::collections::BTreeMap::new(),
-        participating_vaults,
-        at: request.at,
-        derivation_eligibility: std::collections::BTreeMap::new(),
-        record_contributions: std::collections::BTreeMap::new(),
-    };
+        request.at,
+    );
+    evaluation.negation_semantics = config.negation;
+    evaluation.egraph_config = config.egraph;
+    evaluation.participating_vaults = participating_vaults;
     initialize_base_coverage(&mut evaluation, &request.incomplete_extents);
     load_base_facts(sources, &mut evaluation);
     if config.mode == crate::EvaluationMode::WellFounded {
@@ -340,20 +359,7 @@ fn build_federated_with_config(
     {
         filter_facts_at_timestamp(&mut evaluation.facts, at);
     }
-    let coverage = final_coverage(&evaluation);
-    let status = overall_status(evaluation.budget.status, &coverage);
-    BuildFacts {
-        facts: evaluation.facts,
-        justifications: evaluation.justifications,
-        negation_semantics: config.negation,
-        eclasses: evaluation.eclasses,
-        coverage,
-        status,
-        work: evaluation.budget.work,
-        support_truncated: evaluation.budget.support_truncated,
-        limit_reached: evaluation.budget.limit_reached,
-        declaration_valid: declarations_match(evaluation.bundle),
-    }
+    finalize_incremental_build_facts(evaluation)
 }
 
 fn bundle_has_temporal_literals(bundle: &crate::RuleBundle) -> bool {
@@ -449,27 +455,12 @@ pub(crate) fn load_base_snapshot(
 ) -> BaseSnapshot {
     assert!(request.limits.max_work > 0);
     assert!(request.history.len() <= 1_000_000);
-    let mut evaluation = Evaluation {
-        bundle: request.bundle,
-        context: request.context,
-        budget: new_budget(request.limits, request.start, false),
-        facts: std::collections::BTreeMap::new(),
-        negation_oracle: None,
-        negation_semantics: crate::NegationSemantics::default(),
-        justifications: crate::JustificationGraph::default(),
-        eclasses: crate::egraph::EClassTable::new(),
-        egraph_config: crate::EGraphConfig::default(),
-        round_deltas: None,
-        coverage: std::collections::BTreeMap::new(),
-        base_coverage: std::collections::BTreeMap::new(),
-        coverage_reasons: std::collections::BTreeMap::new(),
-        participating_vaults: std::collections::BTreeSet::from([
-            crate::PRIMARY_VAULT_ALIAS.to_owned()
-        ]),
-        at: request.at,
-        derivation_eligibility: std::collections::BTreeMap::new(),
-        record_contributions: std::collections::BTreeMap::new(),
-    };
+    let mut evaluation = Evaluation::empty(
+        request.bundle,
+        request.context,
+        new_budget(request.limits, request.start, false),
+        request.at,
+    );
     initialize_base_coverage(&mut evaluation, request.incomplete_extents);
     let sources = [VaultSource {
         alias: crate::PRIMARY_VAULT_ALIAS,
@@ -565,6 +556,58 @@ fn finish_base_snapshot(
     }
 }
 
+pub(crate) struct IncrementalEvalSetup<'a> {
+    pub base: &'a BaseSnapshot,
+    pub bundle: &'a crate::RuleBundle,
+    pub context: &'a crate::BuildContext,
+    pub limits: &'a crate::Limits,
+    pub facts: std::collections::BTreeMap<String, FactStore>,
+    pub eclasses: crate::egraph::EClassTable,
+    pub negation_semantics: crate::NegationSemantics,
+    pub initial_work: u64,
+    pub at: Option<mneme_core::Timestamp>,
+    pub start: std::time::Instant,
+}
+
+pub(crate) fn build_incremental_evaluation<'a>(setup: IncrementalEvalSetup<'a>) -> Evaluation<'a> {
+    let stored_rows = setup.facts.values().fold(0_u64, |acc, store| {
+        if let Ok(rows) = u64::try_from(store.rows.len()) {
+            acc.saturating_add(rows)
+        } else {
+            acc
+        }
+    });
+    let mut budget = new_budget(setup.limits, setup.start, setup.base.support_truncated);
+    budget.work = setup.initial_work;
+    budget.stored_rows = stored_rows;
+    let mut eval = Evaluation::empty(setup.bundle, setup.context, budget, setup.at);
+    eval.facts = setup.facts;
+    eval.negation_semantics = setup.negation_semantics;
+    eval.eclasses = setup.eclasses;
+    eval.coverage = setup.base.base_coverage.clone();
+    eval.base_coverage = setup.base.base_coverage.clone();
+    eval.coverage_reasons = setup.base.coverage_reasons.clone();
+    eval.derivation_eligibility = setup.base.derivation_eligibility.clone();
+    eval
+}
+
+pub(crate) fn finalize_incremental_build_facts(evaluation: Evaluation<'_>) -> BuildFacts {
+    let coverage = final_coverage(&evaluation);
+    let status = overall_status(evaluation.budget.status, &coverage);
+    BuildFacts {
+        facts: evaluation.facts,
+        justifications: evaluation.justifications,
+        negation_semantics: evaluation.negation_semantics,
+        eclasses: evaluation.eclasses,
+        coverage,
+        status,
+        work: evaluation.budget.work,
+        support_truncated: evaluation.budget.support_truncated,
+        limit_reached: evaluation.budget.limit_reached,
+        declaration_valid: declarations_match(evaluation.bundle),
+    }
+}
+
 /// Parameters for incremental re-evaluation of affected predicates.
 pub(crate) struct IncrementalRequest<'a> {
     pub bundle: &'a crate::RuleBundle,
@@ -592,37 +635,18 @@ pub(crate) fn evaluate_incremental(
         at,
         start,
     } = request;
-    let mut evaluation = Evaluation {
+    let mut evaluation = build_incremental_evaluation(IncrementalEvalSetup {
+        base,
         bundle,
         context,
-        budget: Budget {
-            limits,
-            work: 0,
-            stored_rows: 0,
-            start,
-            cancellation: None,
-            status: crate::ExecutionStatus::Complete,
-            limit_reached: false,
-            support_truncated: false,
-            max_intervals_per_fact: crate::DEFAULT_MAX_INTERVALS_PER_FACT,
-        },
+        limits,
         facts: kept_facts,
-        negation_oracle: None,
-        negation_semantics: crate::NegationSemantics::default(),
-        justifications: crate::JustificationGraph::default(),
         eclasses: crate::egraph::EClassTable::new(),
-        egraph_config: crate::EGraphConfig::default(),
-        round_deltas: None,
-        coverage: base.base_coverage.clone(),
-        base_coverage: base.base_coverage.clone(),
-        coverage_reasons: base.coverage_reasons.clone(),
-        participating_vaults: std::collections::BTreeSet::from([
-            crate::PRIMARY_VAULT_ALIAS.to_owned()
-        ]),
+        negation_semantics: crate::NegationSemantics::default(),
+        initial_work: 0,
         at,
-        derivation_eligibility: base.derivation_eligibility.clone(),
-        record_contributions: std::collections::BTreeMap::new(),
-    };
+        start,
+    });
     let mut strata: std::collections::BTreeMap<usize, Vec<&crate::Rule>> =
         std::collections::BTreeMap::new();
     for rule in &bundle.rules {
@@ -638,20 +662,7 @@ pub(crate) fn evaluate_incremental(
     update_derived_coverage(&mut evaluation);
     evaluate_strata(&mut evaluation, &strata);
     update_derived_coverage(&mut evaluation);
-    let coverage = final_coverage(&evaluation);
-    let status = overall_status(evaluation.budget.status, &coverage);
-    BuildFacts {
-        facts: evaluation.facts,
-        justifications: evaluation.justifications,
-        negation_semantics: evaluation.negation_semantics,
-        eclasses: evaluation.eclasses,
-        coverage,
-        status,
-        work: evaluation.budget.work,
-        support_truncated: evaluation.budget.support_truncated,
-        limit_reached: evaluation.budget.limit_reached,
-        declaration_valid: declarations_match(evaluation.bundle),
-    }
+    finalize_incremental_build_facts(evaluation)
 }
 
 fn overall_status(
@@ -1715,62 +1726,83 @@ fn evaluate_rules(
     evaluate_strata(evaluation, &strata);
 }
 
-fn evaluate_strata(
+pub(crate) fn evaluate_strata(
     evaluation: &mut Evaluation<'_>,
     strata: &std::collections::BTreeMap<usize, Vec<&crate::Rule>>,
 ) {
+    let _ = evaluate_strata_core(evaluation, strata, None, None);
+}
+
+pub(crate) fn evaluate_strata_incremental(
+    evaluation: &mut Evaluation<'_>,
+    strata: &std::collections::BTreeMap<usize, Vec<&crate::Rule>>,
+    initial_delta: std::collections::BTreeMap<String, FactStore>,
+    seed_rule_ids: Option<&std::collections::BTreeSet<String>>,
+) -> std::collections::BTreeSet<String> {
+    evaluate_strata_core(evaluation, strata, Some(initial_delta), seed_rule_ids)
+}
+
+fn evaluate_strata_core(
+    evaluation: &mut Evaluation<'_>,
+    strata: &std::collections::BTreeMap<usize, Vec<&crate::Rule>>,
+    initial_delta: Option<std::collections::BTreeMap<String, FactStore>>,
+    seed_rule_ids: Option<&std::collections::BTreeSet<String>>,
+) -> std::collections::BTreeSet<String> {
     let is_egraph_enabled = crate::egraph::bundle_has_rules(evaluation.bundle);
     let lattice_specs = if is_egraph_enabled {
         crate::egraph::collect_lattice_specs(evaluation.bundle)
     } else {
         std::collections::BTreeMap::new()
     };
+    let is_delta_mode = initial_delta.is_some();
+    let mut cumulative_deltas = initial_delta.unwrap_or_default();
+    let mut touched_predicates: std::collections::BTreeSet<String> =
+        cumulative_deltas.keys().cloned().collect();
     for rules in strata.values() {
         let (mut rounds, mut rebuild_rounds) = (0_usize, 0_u64);
-        let mut prev_delta = std::collections::BTreeMap::new();
+        let mut prev_delta = if is_delta_mode {
+            cumulative_deltas.clone()
+        } else {
+            std::collections::BTreeMap::new()
+        };
         while evaluation.budget.is_active() {
             evaluation.round_deltas = Some(std::collections::BTreeMap::new());
             let mut is_changed = false;
             for rule in rules {
-                let outcome = if rounds == 0 {
+                let is_full_round = rounds == 0
+                    && (!is_delta_mode
+                        || seed_rule_ids.is_some_and(|seeds| seeds.contains(&rule.id)));
+                let outcome = if is_full_round {
                     evaluate_rule(evaluation, rule)
                 } else {
                     evaluate_rule_semi_naive(evaluation, rule, &prev_delta)
                 };
-                is_changed |= outcome == RuleOutcome::Changed;
+                if outcome == RuleOutcome::Changed {
+                    is_changed = true;
+                    touched_predicates.insert(rule.head.predicate.clone());
+                }
                 if !evaluation.budget.is_active() {
                     break;
                 }
             }
             prev_delta = evaluation.round_deltas.take().unwrap_or_default();
             if is_egraph_enabled && evaluation.budget.is_active() {
-                let r = crate::egraph::rebuild_step(crate::egraph::RebuildInput {
-                    eclasses: std::mem::take(&mut evaluation.eclasses),
-                    facts: std::mem::take(&mut evaluation.facts),
-                    round_deltas: prev_delta,
-                    lattice_specs: &lattice_specs,
-                    stratum_rebuild_rounds: rebuild_rounds,
-                    max_rebuild_rounds: evaluation.egraph_config.max_rebuild_rounds,
-                    max_supports: evaluation.budget.limits.max_supports_per_fact,
-                    max_intervals: evaluation.budget.max_intervals_per_fact,
-                    remaining_steps: evaluation.budget.remaining_steps(),
-                });
-                evaluation.eclasses = r.eclasses;
-                evaluation.facts = r.facts;
+                let r = crate::egraph::run_rebuild_round(
+                    evaluation,
+                    prev_delta,
+                    &lattice_specs,
+                    rebuild_rounds,
+                );
                 prev_delta = r.round_deltas;
                 rebuild_rounds = r.stratum_rebuild_rounds;
-                evaluation.budget.stored_rows = r.stored_rows;
-                evaluation.budget.support_truncated |= r.is_support_truncated;
-                if r.steps > 0 && !evaluation.budget.charge(r.steps) {
-                    break;
-                }
-                if r.is_timeout {
-                    evaluation.budget.stop(crate::ExecutionStatus::Timeout);
-                } else if r.is_round_limit_hit {
-                    evaluation.budget.stop(crate::ExecutionStatus::Partial);
-                } else {
-                    is_changed |= r.outcome == crate::egraph::RebuildOutcome::Changed;
-                }
+                touched_predicates.extend(r.changed_predicates);
+                is_changed |= r.is_changed;
+            }
+            if is_delta_mode {
+                let (next_cum, next_touched) =
+                    merge_delta_maps(&prev_delta, cumulative_deltas, touched_predicates);
+                cumulative_deltas = next_cum;
+                touched_predicates = next_touched;
             }
             rounds = rounds.saturating_add(1);
             if !is_changed || prev_delta.is_empty() || !evaluation.budget.is_active() {
@@ -1784,6 +1816,27 @@ fn evaluate_strata(
         evaluation.round_deltas = None;
         update_derived_coverage(evaluation);
     }
+    touched_predicates
+}
+
+fn merge_delta_maps(
+    prev_delta: &std::collections::BTreeMap<String, FactStore>,
+    mut cumulative_deltas: std::collections::BTreeMap<String, FactStore>,
+    mut touched_predicates: std::collections::BTreeSet<String>,
+) -> (
+    std::collections::BTreeMap<String, FactStore>,
+    std::collections::BTreeSet<String>,
+) {
+    for (pred, delta_store) in prev_delta {
+        if !delta_store.rows.is_empty() {
+            touched_predicates.insert(pred.clone());
+            let entry = cumulative_deltas.entry(pred.clone()).or_default();
+            for (key, data) in &delta_store.rows {
+                entry.rows.insert(key.clone(), data.clone());
+            }
+        }
+    }
+    (cumulative_deltas, touched_predicates)
 }
 
 fn evaluate_rule_semi_naive(
@@ -2651,14 +2704,17 @@ fn evaluate_ordinary_rule(
         if !evaluation.budget.is_active() {
             break;
         }
-        let Some(terms) = head_terms(&rule.head, binding) else {
-            // One malformed binding leaves this relation incomplete; it must not
-            // discard every other relation of the build.
-            return fail_relation(
-                evaluation,
-                &rule.head.predicate,
-                "rule head has an unbound variable",
-            );
+        let initial_terms = if rule.actions.is_empty() {
+            let Some(terms) = head_terms(&rule.head, binding) else {
+                return fail_relation(
+                    evaluation,
+                    &rule.head.predicate,
+                    "rule head has an unbound variable",
+                );
+            };
+            terms
+        } else {
+            vec![mneme_core::Value::Boolean(false); rule.head.terms.len()]
         };
         let support_ctx = derivation::SupportContext {
             context: evaluation.context,
@@ -2673,40 +2729,30 @@ fn evaluate_ordinary_rule(
             &support_ctx,
             &mut evaluation.budget,
             binding,
-            terms,
+            initial_terms,
         ) else {
             if !evaluation.budget.is_active() {
                 break;
             }
             continue;
         };
-        let epistemic = contents.epistemic;
-        if !epistemic.is_active() {
+        if !contents.epistemic.is_active() {
             continue;
         }
-        is_changed |= !rule.is_union_only() && add_fact(evaluation, &rule.head.predicate, contents);
-        if !rule.actions.is_empty() {
-            let step = crate::egraph::apply_rule_actions_step(crate::egraph::ActionStepInput {
-                eclasses: std::mem::take(&mut evaluation.eclasses),
-                rule,
-                binding,
-                epistemic,
-                max_unions: evaluation.egraph_config.max_unions,
-                remaining_steps: evaluation.budget.remaining_steps(),
-            });
-            evaluation.eclasses = step.eclasses;
-            if step.steps > 0 && !evaluation.budget.charge(step.steps) {
-                break;
-            }
-            if step.is_budget_exhausted {
-                evaluation.budget.stop(crate::ExecutionStatus::Timeout);
-                break;
-            }
-            if step.is_union_limit_hit {
-                evaluation.budget.stop(crate::ExecutionStatus::Partial);
-                break;
-            }
-            is_changed |= step.is_merged;
+        if rule.actions.is_empty() {
+            is_changed |=
+                !rule.is_union_only() && add_fact(evaluation, &rule.head.predicate, contents);
+        } else {
+            let Some(action_changed) =
+                apply_actions_and_materialize(evaluation, rule, binding, contents)
+            else {
+                return fail_relation(
+                    evaluation,
+                    &rule.head.predicate,
+                    "rule head has an unbound variable",
+                );
+            };
+            is_changed |= action_changed;
         }
     }
     if is_changed {
@@ -2714,6 +2760,43 @@ fn evaluate_ordinary_rule(
     } else {
         RuleOutcome::Stable
     }
+}
+
+fn apply_actions_and_materialize(
+    evaluation: &mut Evaluation<'_>,
+    rule: &crate::Rule,
+    binding: &Binding,
+    mut contents: FactContents,
+) -> Option<bool> {
+    let step = crate::egraph::apply_rule_actions_step(crate::egraph::ActionStepInput {
+        eclasses: std::mem::take(&mut evaluation.eclasses),
+        rule,
+        binding,
+        epistemic: contents.epistemic,
+        max_unions: evaluation.egraph_config.max_unions,
+        remaining_steps: evaluation.budget.remaining_steps(),
+    });
+    evaluation.eclasses = step.eclasses;
+    if step.steps > 0 && !evaluation.budget.charge(step.steps) {
+        return Some(false);
+    }
+    if step.is_budget_exhausted {
+        evaluation.budget.stop(crate::ExecutionStatus::Timeout);
+        return Some(false);
+    }
+    if step.is_union_limit_hit {
+        evaluation.budget.stop(crate::ExecutionStatus::Partial);
+        return Some(false);
+    }
+    let mut is_changed = step.is_merged;
+    if !rule.is_union_only() {
+        let terms = head_terms(&rule.head, &step.binding)?;
+        contents.terms = terms;
+        contents.epistemic = step.head_epistemic;
+        contents.support.epistemic = step.head_epistemic;
+        is_changed |= add_fact(evaluation, &rule.head.predicate, contents);
+    }
+    Some(is_changed)
 }
 
 fn fail_relation(
@@ -3508,7 +3591,7 @@ pub(crate) fn compute_derived_coverage(
     current
 }
 
-fn update_derived_coverage(evaluation: &mut Evaluation<'_>) {
+pub(crate) fn update_derived_coverage(evaluation: &mut Evaluation<'_>) {
     evaluation.coverage = compute_derived_coverage(
         evaluation.bundle,
         &evaluation.base_coverage,
@@ -3971,27 +4054,12 @@ fn evaluate_delta_parts(
         old_rows,
     } = input;
     assert!(request.limits.max_work > 0);
-    let mut evaluation = Evaluation {
-        bundle: request.bundle,
-        context: request.next_context,
-        budget: new_budget(request.limits, request.start, base.support_truncated),
-        facts: std::collections::BTreeMap::new(),
-        negation_oracle: None,
-        negation_semantics: crate::NegationSemantics::default(),
-        justifications: crate::JustificationGraph::default(),
-        eclasses: crate::egraph::EClassTable::new(),
-        egraph_config: crate::EGraphConfig::default(),
-        round_deltas: None,
-        coverage: std::collections::BTreeMap::new(),
-        base_coverage: std::collections::BTreeMap::new(),
-        coverage_reasons: std::collections::BTreeMap::new(),
-        participating_vaults: std::collections::BTreeSet::from([
-            crate::PRIMARY_VAULT_ALIAS.to_owned()
-        ]),
-        at: request.at,
-        derivation_eligibility: std::collections::BTreeMap::new(),
-        record_contributions: std::collections::BTreeMap::new(),
-    };
+    let mut evaluation = Evaluation::empty(
+        request.bundle,
+        request.next_context,
+        new_budget(request.limits, request.start, base.support_truncated),
+        request.at,
+    );
     initialize_base_coverage(&mut evaluation, request.incomplete_extents);
     evaluate_impacted_records(view, records, current_sources, eval_ids, &mut evaluation);
     let (base_deltas, dirty_provenance) = reconcile_delta_facts(
@@ -4949,27 +5017,17 @@ pub(crate) fn compute_coverage_for_facts(
         .map(|predicate| (predicate.clone(), FactStore::default()))
         .collect();
     debug_assert_eq!(stub_facts.len(), request.fact_predicates.len());
-    let mut evaluation = Evaluation {
-        bundle: request.bundle,
-        context: request.context,
-        budget: new_budget(request.limits, request.start, false),
-        facts: stub_facts,
-        negation_oracle: None,
-        negation_semantics: crate::NegationSemantics::default(),
-        justifications: crate::JustificationGraph::default(),
-        eclasses: crate::egraph::EClassTable::new(),
-        egraph_config: crate::EGraphConfig::default(),
-        round_deltas: None,
-        coverage: request.base.base_coverage.clone(),
-        base_coverage: request.base.base_coverage.clone(),
-        coverage_reasons: request.coverage_reasons.clone(),
-        participating_vaults: std::collections::BTreeSet::from([
-            crate::PRIMARY_VAULT_ALIAS.to_owned()
-        ]),
-        at: request.at,
-        derivation_eligibility: request.base.derivation_eligibility.clone(),
-        record_contributions: std::collections::BTreeMap::new(),
-    };
+    let mut evaluation = Evaluation::empty(
+        request.bundle,
+        request.context,
+        new_budget(request.limits, request.start, false),
+        request.at,
+    );
+    evaluation.facts = stub_facts;
+    evaluation.coverage = request.base.base_coverage.clone();
+    evaluation.base_coverage = request.base.base_coverage.clone();
+    evaluation.coverage_reasons = request.coverage_reasons.clone();
+    evaluation.derivation_eligibility = request.base.derivation_eligibility.clone();
     let _ = request.base.current_sources;
     update_derived_coverage(&mut evaluation);
     let coverage = final_coverage(&evaluation);

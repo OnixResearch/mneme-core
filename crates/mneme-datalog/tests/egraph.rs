@@ -145,7 +145,12 @@ impl Harness {
         }
     }
 
-    fn commit(&mut self, key: &str, records: Vec<mneme_store::RecordDraft>) {
+    fn commit_with_blobs(
+        &mut self,
+        key: &str,
+        records: Vec<mneme_store::RecordDraft>,
+        source_blobs: Vec<mneme_store::SourceBlobDraft>,
+    ) {
         self.workspace
             .commit(mneme_store::CommitCommand {
                 base: self.workspace.current_revision().expect("base rev"),
@@ -153,12 +158,16 @@ impl Harness {
                 scope: scope(),
                 idempotency_key: key.to_owned(),
                 records,
-                source_blobs: Vec::new(),
+                source_blobs,
                 publications: Vec::new(),
                 import_candidates: Vec::new(),
                 retention: None,
             })
             .expect("commit");
+    }
+
+    fn commit(&mut self, key: &str, records: Vec<mneme_store::RecordDraft>) {
+        self.commit_with_blobs(key, records, Vec::new());
     }
 
     fn build_with(
@@ -1333,4 +1342,1212 @@ fn federated_vaults_merge_shared_label_entities_via_egraph_union() {
         calls.rows[0].epistemic,
         mneme_datalog::EpistemicStatus::Accepted
     );
+}
+
+fn source_draft(
+    id: mneme_core::RecordId,
+    rev: mneme_core::RevisionId,
+    body: &str,
+) -> (mneme_store::RecordDraft, mneme_store::SourceBlobDraft) {
+    mneme_memory::build_source(
+        id,
+        rev,
+        &scope(),
+        mneme_memory::SourceOptions {
+            media_type: "text/plain",
+            bytes: body.as_bytes(),
+            entity: None,
+            path_hint: None,
+        },
+    )
+    .expect("build source")
+}
+
+fn revised_relation_draft(
+    spec: RelationDraftSpec<'_>,
+    predecessor: mneme_core::RevisionId,
+) -> mneme_store::RecordDraft {
+    let mut draft = relation_draft(spec);
+    draft.predecessor = Some(predecessor);
+    draft
+}
+
+#[test]
+fn algebraic_rewrite_saturation_and_cost_based_extraction() {
+    let mut harness = Harness::new();
+    let x = tagged_rid(0x90, 1);
+    let y = tagged_rid(0x90, 2);
+    harness.commit(
+        "alg-seed",
+        vec![
+            entity_draft(
+                x,
+                tagged_rev(0x91, 1),
+                "x",
+                mneme_datalog::EpistemicStatus::Accepted,
+            ),
+            entity_draft(
+                y,
+                tagged_rev(0x91, 2),
+                "y",
+                mneme_datalog::EpistemicStatus::Accepted,
+            ),
+            relation_draft(RelationDraftSpec {
+                id: tagged_rid(0x92, 1),
+                rev: tagged_rev(0x93, 1),
+                relation_type: "pair",
+                from: x,
+                to: y,
+                status: mneme_datalog::EpistemicStatus::Accepted,
+            }),
+        ],
+    );
+
+    let zero = mneme_core::Value::integer(0);
+    let one = mneme_core::Value::integer(1);
+    let two = mneme_core::Value::integer(2);
+
+    let bundle = mneme_datalog::RuleBundle::new(mneme_datalog::RuleBundleOptions {
+        id: "algebraic-rewrites".to_owned(),
+        version: "1".to_owned(),
+        schema_version: 1,
+        base_predicates: std::collections::BTreeMap::from([
+            ("entity".to_owned(), 3),
+            ("relation".to_owned(), 3),
+        ]),
+        complete_predicates: std::collections::BTreeSet::from([
+            "entity".to_owned(),
+            "relation".to_owned(),
+        ]),
+        rules: vec![
+            // Materialize `add(X, 0)` and bind its Skolem e-class ID into `add_zero_node(X, E)`.
+            mneme_datalog::Rule::make(
+                "mk-add-zero",
+                atom("add_zero_node", vec![var("X"), var("E")]),
+                "add",
+                vec![
+                    mneme_datalog::TermExpr::var("X"),
+                    mneme_datalog::TermExpr::constant(zero.clone()),
+                ],
+                Some("E".to_owned()),
+                vec![mneme_datalog::Literal::Positive(atom(
+                    "entity",
+                    vec![var("X"), sym("symbol"), var("L")],
+                ))],
+            ),
+            // Identity rewrite: `add(X, 0) = X`.
+            mneme_datalog::Rule::union_expr(
+                "rewrite-add-zero",
+                mneme_datalog::TermExpr::apply(
+                    "add",
+                    vec![
+                        mneme_datalog::TermExpr::var("X"),
+                        mneme_datalog::TermExpr::constant(zero.clone()),
+                    ],
+                ),
+                mneme_datalog::TermExpr::var("X"),
+                vec![mneme_datalog::Literal::Positive(atom(
+                    "entity",
+                    vec![var("X"), sym("symbol"), var("L")],
+                ))],
+            ),
+            // Strength reduction: `mul(X, 2) = shl(X, 1)`.
+            mneme_datalog::Rule::make(
+                "mk-mul-two",
+                atom("mul_two_node", vec![var("X"), var("E")]),
+                "mul",
+                vec![
+                    mneme_datalog::TermExpr::var("X"),
+                    mneme_datalog::TermExpr::constant(two.clone()),
+                ],
+                Some("E".to_owned()),
+                vec![mneme_datalog::Literal::Positive(atom(
+                    "entity",
+                    vec![var("X"), sym("symbol"), var("L")],
+                ))],
+            ),
+            mneme_datalog::Rule::union_expr(
+                "rewrite-mul-to-shl",
+                mneme_datalog::TermExpr::apply(
+                    "mul",
+                    vec![
+                        mneme_datalog::TermExpr::var("X"),
+                        mneme_datalog::TermExpr::constant(two.clone()),
+                    ],
+                ),
+                mneme_datalog::TermExpr::apply(
+                    "shl",
+                    vec![
+                        mneme_datalog::TermExpr::var("X"),
+                        mneme_datalog::TermExpr::constant(one.clone()),
+                    ],
+                ),
+                vec![mneme_datalog::Literal::Positive(atom(
+                    "entity",
+                    vec![var("X"), sym("symbol"), var("L")],
+                ))],
+            ),
+            // Commutativity (cyclic e-class!): `add(X, Y) = add(Y, X)`.
+            mneme_datalog::Rule::make(
+                "mk-add-pair",
+                atom("add_pair_node", vec![var("X"), var("Y"), var("E")]),
+                "add",
+                vec![
+                    mneme_datalog::TermExpr::var("X"),
+                    mneme_datalog::TermExpr::var("Y"),
+                ],
+                Some("E".to_owned()),
+                vec![mneme_datalog::Literal::Positive(atom(
+                    "relation",
+                    vec![sym("pair"), var("X"), var("Y")],
+                ))],
+            ),
+            mneme_datalog::Rule::union_expr(
+                "rewrite-add-comm",
+                mneme_datalog::TermExpr::apply(
+                    "add",
+                    vec![
+                        mneme_datalog::TermExpr::var("X"),
+                        mneme_datalog::TermExpr::var("Y"),
+                    ],
+                ),
+                mneme_datalog::TermExpr::apply(
+                    "add",
+                    vec![
+                        mneme_datalog::TermExpr::var("Y"),
+                        mneme_datalog::TermExpr::var("X"),
+                    ],
+                ),
+                vec![mneme_datalog::Literal::Positive(atom(
+                    "relation",
+                    vec![sym("pair"), var("X"), var("Y")],
+                ))],
+            ),
+        ],
+    });
+
+    let build = harness.build_with(
+        bundle,
+        mneme_datalog::Limits::default(),
+        mneme_datalog::EGraphConfig::default(),
+    );
+    assert_eq!(build.status(), mneme_datalog::ExecutionStatus::Complete);
+    assert!(build.eclasses().enode_count() >= 6);
+
+    // 1. `add(x, 0) = x`: AST-size extraction picks leaf `x` (cost 1).
+    let add_zero_id = mneme_datalog::skolem_eclass_id("add", &[x.to_value(), zero]);
+    assert!(
+        build
+            .eclasses()
+            .are_equivalent_accepted(&add_zero_id, &x.to_value())
+    );
+    let extracted_add_zero = build
+        .extract_term(
+            &add_zero_id,
+            mneme_datalog::EpistemicStatus::Accepted,
+            &mneme_datalog::AstSizeCost,
+        )
+        .expect("extract add(x, 0)");
+    assert_eq!(
+        extracted_add_zero.term,
+        mneme_datalog::TermExpr::constant(x.to_value())
+    );
+    assert_eq!(extracted_add_zero.cost, 1);
+    assert_eq!(
+        extracted_add_zero.status,
+        mneme_datalog::EpistemicStatus::Accepted
+    );
+
+    // 2. `mul(x, 2) = shl(x, 1)`: WeightedCost prefers cheaper `shl` over expensive `mul`.
+    let mul_id = mneme_datalog::skolem_eclass_id("mul", &[x.to_value(), two]);
+    let shl_id = mneme_datalog::skolem_eclass_id("shl", &[x.to_value(), one.clone()]);
+    assert!(build.eclasses().are_equivalent_accepted(&mul_id, &shl_id));
+    let weighted = mneme_datalog::WeightedCost {
+        constructor_weights: std::collections::BTreeMap::from([
+            ("mul".to_owned(), 10),
+            ("shl".to_owned(), 1),
+        ]),
+        default_node_weight: 2,
+        leaf_weight: 1,
+    };
+    let extracted_shl = build
+        .extract_term(&mul_id, mneme_datalog::EpistemicStatus::Accepted, &weighted)
+        .expect("extract mul(x, 2) -> shl(x, 1)");
+    assert_eq!(
+        extracted_shl.term,
+        mneme_datalog::TermExpr::apply(
+            "shl",
+            vec![
+                mneme_datalog::TermExpr::constant(x.to_value()),
+                mneme_datalog::TermExpr::constant(one),
+            ],
+        )
+    );
+    assert_eq!(extracted_shl.cost, 3);
+    assert!(extracted_shl.display_sexp().starts_with("(shl "));
+    assert!(extracted_shl.display_call().starts_with("shl("));
+
+    // 3. Cyclic commutativity `add(x, y) = add(y, x)` terminates deterministically,
+    // breaking ties by lexicographically smaller canonical S-expression (`add(x, y)` since x < y).
+    let add_xy_id = mneme_datalog::skolem_eclass_id("add", &[x.to_value(), y.to_value()]);
+    let add_yx_id = mneme_datalog::skolem_eclass_id("add", &[y.to_value(), x.to_value()]);
+    assert!(
+        build
+            .eclasses()
+            .are_equivalent_accepted(&add_xy_id, &add_yx_id)
+    );
+    let enodes_in_class = build
+        .eclasses()
+        .enodes_for_class(&add_xy_id, mneme_datalog::EpistemicStatus::Accepted);
+    assert_eq!(enodes_in_class.len(), 2);
+    let extracted_comm = build
+        .extract_term(
+            &add_yx_id,
+            mneme_datalog::EpistemicStatus::Accepted,
+            &mneme_datalog::AstSizeCost,
+        )
+        .expect("extract cyclic add(x, y)");
+    assert_eq!(
+        extracted_comm.term,
+        mneme_datalog::TermExpr::apply(
+            "add",
+            vec![
+                mneme_datalog::TermExpr::constant(x.to_value()),
+                mneme_datalog::TermExpr::constant(y.to_value()),
+            ],
+        )
+    );
+    assert_eq!(extracted_comm.cost, 3);
+
+    // 4. Direct self-cycle safety: `a = f(a)` extracts leaf `a`, and pure Skolem cycle `e = f(e)` returns None.
+    let mut table = mneme_datalog::EClassTable::new();
+    let a = mneme_core::Value::symbol("a");
+    let (fa, _) = table
+        .intern_enode(
+            "f",
+            vec![a.clone()],
+            mneme_datalog::EpistemicStatus::Accepted,
+            100,
+        )
+        .expect("intern f(a)");
+    table.union(&a, &fa, mneme_datalog::EpistemicStatus::Accepted);
+    let ext_a = table
+        .extract(
+            &fa,
+            mneme_datalog::EpistemicStatus::Accepted,
+            &mneme_datalog::AstSizeCost,
+        )
+        .expect("extract a = f(a)");
+    assert_eq!(ext_a.term, mneme_datalog::TermExpr::constant(a));
+    assert_eq!(ext_a.cost, 1);
+
+    let pure_skolem = mneme_datalog::skolem_eclass_id("loop", &[]);
+    let (self_loop, _) = table
+        .intern_enode(
+            "loop_step",
+            vec![pure_skolem.clone()],
+            mneme_datalog::EpistemicStatus::Accepted,
+            100,
+        )
+        .expect("intern loop_step");
+    table.union(
+        &pure_skolem,
+        &self_loop,
+        mneme_datalog::EpistemicStatus::Accepted,
+    );
+    assert!(
+        table
+            .extract(
+                &pure_skolem,
+                mneme_datalog::EpistemicStatus::Accepted,
+                &mneme_datalog::AstSizeCost,
+            )
+            .is_none()
+    );
+}
+
+#[test]
+fn algebraic_epistemic_stratification_and_extraction_non_promotion() {
+    let mut harness = Harness::new();
+    let a = tagged_rid(0x94, 1);
+    let b = tagged_rid(0x94, 2);
+    harness.commit(
+        "epi-alg-seed",
+        vec![
+            entity_draft(
+                a,
+                tagged_rev(0x95, 1),
+                "a",
+                mneme_datalog::EpistemicStatus::Accepted,
+            ),
+            entity_draft(
+                b,
+                tagged_rev(0x95, 2),
+                "b",
+                mneme_datalog::EpistemicStatus::Accepted,
+            ),
+            // Accepted `op(a, b)` + Proposed `approx_shortcut(a, b)` + Proposed `clone(a, b)`.
+            relation_draft(RelationDraftSpec {
+                id: tagged_rid(0x96, 1),
+                rev: tagged_rev(0x97, 1),
+                relation_type: "exact_op",
+                from: a,
+                to: b,
+                status: mneme_datalog::EpistemicStatus::Accepted,
+            }),
+            relation_draft(RelationDraftSpec {
+                id: tagged_rid(0x96, 2),
+                rev: tagged_rev(0x97, 2),
+                relation_type: "approx_shortcut",
+                from: a,
+                to: b,
+                status: mneme_datalog::EpistemicStatus::Proposed,
+            }),
+            relation_draft(RelationDraftSpec {
+                id: tagged_rid(0x96, 3),
+                rev: tagged_rev(0x97, 3),
+                relation_type: "clone_of",
+                from: a,
+                to: b,
+                status: mneme_datalog::EpistemicStatus::Proposed,
+            }),
+        ],
+    );
+
+    let one = mneme_core::Value::integer(1);
+    let two = mneme_core::Value::integer(2);
+    let bundle = mneme_datalog::RuleBundle::new(mneme_datalog::RuleBundleOptions {
+        id: "epi-alg".to_owned(),
+        version: "1".to_owned(),
+        schema_version: 1,
+        base_predicates: std::collections::BTreeMap::from([
+            ("entity".to_owned(), 3),
+            ("relation".to_owned(), 3),
+        ]),
+        complete_predicates: std::collections::BTreeSet::from([
+            "entity".to_owned(),
+            "relation".to_owned(),
+        ]),
+        rules: vec![
+            // Accepted: build `mul(A, 2)` and `wrap(A)`, `wrap(B)`.
+            mneme_datalog::Rule::make(
+                "mk-mul",
+                atom("mul_expr", vec![var("X"), var("E")]),
+                "mul",
+                vec![
+                    mneme_datalog::TermExpr::var("X"),
+                    mneme_datalog::TermExpr::constant(two.clone()),
+                ],
+                Some("E".to_owned()),
+                vec![mneme_datalog::Literal::Positive(atom(
+                    "relation",
+                    vec![sym("exact_op"), var("X"), var("Y")],
+                ))],
+            ),
+            mneme_datalog::Rule::make(
+                "mk-wrap",
+                atom("wrap_expr", vec![var("X"), var("E")]),
+                "wrap",
+                vec![mneme_datalog::TermExpr::var("X")],
+                Some("E".to_owned()),
+                vec![mneme_datalog::Literal::Positive(atom(
+                    "entity",
+                    vec![var("X"), sym("symbol"), var("L")],
+                ))],
+            ),
+            // Proposed shortcut: `mul(X, 2) = fast(X, 1)`.
+            mneme_datalog::Rule::union_expr(
+                "proposed-shortcut",
+                mneme_datalog::TermExpr::apply(
+                    "mul",
+                    vec![
+                        mneme_datalog::TermExpr::var("X"),
+                        mneme_datalog::TermExpr::constant(two.clone()),
+                    ],
+                ),
+                mneme_datalog::TermExpr::apply(
+                    "fast",
+                    vec![
+                        mneme_datalog::TermExpr::var("X"),
+                        mneme_datalog::TermExpr::constant(one.clone()),
+                    ],
+                ),
+                vec![mneme_datalog::Literal::Positive(atom(
+                    "relation",
+                    vec![sym("approx_shortcut"), var("X"), var("Y")],
+                ))],
+            ),
+            // Proposed union: `a == b`.
+            mneme_datalog::Rule::union(
+                "proposed-clone-union",
+                var("X"),
+                var("Y"),
+                vec![mneme_datalog::Literal::Positive(atom(
+                    "relation",
+                    vec![sym("clone_of"), var("X"), var("Y")],
+                ))],
+            ),
+        ],
+    });
+
+    let build = harness.build_with(
+        bundle,
+        mneme_datalog::Limits::default(),
+        mneme_datalog::EGraphConfig::default(),
+    );
+    assert_eq!(build.status(), mneme_datalog::ExecutionStatus::Complete);
+
+    let weighted = mneme_datalog::WeightedCost {
+        constructor_weights: std::collections::BTreeMap::from([
+            ("mul".to_owned(), 20),
+            ("fast".to_owned(), 1),
+        ]),
+        default_node_weight: 2,
+        leaf_weight: 1,
+    };
+    let mul_id = mneme_datalog::skolem_eclass_id("mul", &[a.to_value(), two.clone()]);
+
+    // Accepted extraction MUST ignore Proposed `fast(a, 1)` shortcut!
+    let acc_ext = build
+        .extract_term(&mul_id, mneme_datalog::EpistemicStatus::Accepted, &weighted)
+        .expect("accepted extraction");
+    assert_eq!(
+        acc_ext.term,
+        mneme_datalog::TermExpr::apply(
+            "mul",
+            vec![
+                mneme_datalog::TermExpr::constant(a.to_value()),
+                mneme_datalog::TermExpr::constant(two),
+            ],
+        )
+    );
+    assert_eq!(acc_ext.status, mneme_datalog::EpistemicStatus::Accepted);
+
+    // Proposed extraction picks cheaper `fast(a, 1)` and MUST mark status == Proposed!
+    let prop_ext = build
+        .extract_term(&mul_id, mneme_datalog::EpistemicStatus::Proposed, &weighted)
+        .expect("proposed extraction");
+    assert_eq!(
+        prop_ext.term,
+        mneme_datalog::TermExpr::apply(
+            "fast",
+            vec![
+                mneme_datalog::TermExpr::constant(a.to_value()),
+                mneme_datalog::TermExpr::constant(one),
+            ],
+        )
+    );
+    assert_eq!(prop_ext.status, mneme_datalog::EpistemicStatus::Proposed);
+
+    // Accepted congruence closure MUST NOT merge `wrap(a)` and `wrap(b)` through Proposed `a == b`!
+    let wrap_a = mneme_datalog::skolem_eclass_id("wrap", &[a.to_value()]);
+    let wrap_b = mneme_datalog::skolem_eclass_id("wrap", &[b.to_value()]);
+    assert!(!build.eclasses().are_equivalent_accepted(&wrap_a, &wrap_b));
+    assert!(build.eclasses().are_equivalent_proposed(&wrap_a, &wrap_b));
+
+    // Accepted extraction of `wrap(b)` returns `wrap(b)` (`Accepted`), NEVER `wrap(a)`.
+    let wrap_b_acc = build
+        .extract_term(
+            &wrap_b,
+            mneme_datalog::EpistemicStatus::Accepted,
+            &mneme_datalog::AstSizeCost,
+        )
+        .expect("wrap(b) accepted");
+    assert_eq!(
+        wrap_b_acc.term,
+        mneme_datalog::TermExpr::apply(
+            "wrap",
+            vec![mneme_datalog::TermExpr::constant(b.to_value())]
+        )
+    );
+    assert_eq!(wrap_b_acc.status, mneme_datalog::EpistemicStatus::Accepted);
+
+    // Proposed extraction of `wrap(b)` picks lex-smaller `wrap(a)` and marks it `Proposed`!
+    let wrap_b_prop = build
+        .extract_term(
+            &wrap_b,
+            mneme_datalog::EpistemicStatus::Proposed,
+            &mneme_datalog::AstSizeCost,
+        )
+        .expect("wrap(b) proposed");
+    assert_eq!(
+        wrap_b_prop.term,
+        mneme_datalog::TermExpr::apply(
+            "wrap",
+            vec![mneme_datalog::TermExpr::constant(a.to_value())]
+        )
+    );
+    assert_eq!(wrap_b_prop.status, mneme_datalog::EpistemicStatus::Proposed);
+}
+
+#[test]
+fn nested_make_congruence_closure_propagates_bottom_up() {
+    let mut harness = Harness::new();
+    let a = tagged_rid(0x98, 1);
+    let b = tagged_rid(0x98, 2);
+    let c = tagged_rid(0x98, 3);
+    let d = tagged_rid(0x98, 4);
+    harness.commit(
+        "nested-make-seed",
+        vec![
+            entity_draft(
+                a,
+                tagged_rev(0x99, 1),
+                "a",
+                mneme_datalog::EpistemicStatus::Accepted,
+            ),
+            entity_draft(
+                b,
+                tagged_rev(0x99, 2),
+                "b",
+                mneme_datalog::EpistemicStatus::Accepted,
+            ),
+            entity_draft(
+                c,
+                tagged_rev(0x99, 3),
+                "c",
+                mneme_datalog::EpistemicStatus::Accepted,
+            ),
+            entity_draft(
+                d,
+                tagged_rev(0x99, 4),
+                "d",
+                mneme_datalog::EpistemicStatus::Accepted,
+            ),
+            // Accepted `a == b`
+            relation_draft(RelationDraftSpec {
+                id: tagged_rid(0x9a, 1),
+                rev: tagged_rev(0x9b, 1),
+                relation_type: "alias_of",
+                from: a,
+                to: b,
+                status: mneme_datalog::EpistemicStatus::Accepted,
+            }),
+            // Proposed `c == d`
+            relation_draft(RelationDraftSpec {
+                id: tagged_rid(0x9a, 2),
+                rev: tagged_rev(0x9b, 2),
+                relation_type: "maybe_alias",
+                from: c,
+                to: d,
+                status: mneme_datalog::EpistemicStatus::Proposed,
+            }),
+        ],
+    );
+
+    let bundle = mneme_datalog::RuleBundle::new(mneme_datalog::RuleBundleOptions {
+        id: "nested-make".to_owned(),
+        version: "1".to_owned(),
+        schema_version: 1,
+        base_predicates: std::collections::BTreeMap::from([
+            ("entity".to_owned(), 3),
+            ("relation".to_owned(), 3),
+        ]),
+        complete_predicates: std::collections::BTreeSet::from([
+            "entity".to_owned(),
+            "relation".to_owned(),
+        ]),
+        rules: vec![
+            // Materialize nested `f(g(X))` via Action::Make bound into `fg_node(X, E)`.
+            mneme_datalog::Rule::make(
+                "mk-fg",
+                atom("fg_node", vec![var("X"), var("E")]),
+                "f",
+                vec![mneme_datalog::TermExpr::apply(
+                    "g",
+                    vec![mneme_datalog::TermExpr::var("X")],
+                )],
+                Some("E".to_owned()),
+                vec![mneme_datalog::Literal::Positive(atom(
+                    "entity",
+                    vec![var("X"), sym("symbol"), var("L")],
+                ))],
+            ),
+            mneme_datalog::Rule::union(
+                "union-accepted",
+                var("X"),
+                var("Y"),
+                vec![mneme_datalog::Literal::Positive(atom(
+                    "relation",
+                    vec![sym("alias_of"), var("X"), var("Y")],
+                ))],
+            ),
+            mneme_datalog::Rule::union(
+                "union-proposed",
+                var("X"),
+                var("Y"),
+                vec![mneme_datalog::Literal::Positive(atom(
+                    "relation",
+                    vec![sym("maybe_alias"), var("X"), var("Y")],
+                ))],
+            ),
+        ],
+    });
+
+    let build = harness.build_with(
+        bundle,
+        mneme_datalog::Limits::default(),
+        mneme_datalog::EGraphConfig::default(),
+    );
+    assert_eq!(build.status(), mneme_datalog::ExecutionStatus::Complete);
+
+    // `f(g(a))` and `f(g(b))` MUST be equivalent in Accepted tier via bottom-up congruence!
+    let ga = mneme_datalog::skolem_eclass_id("g", &[a.to_value()]);
+    let gb = mneme_datalog::skolem_eclass_id("g", &[b.to_value()]);
+    let fga = mneme_datalog::skolem_eclass_id("f", std::slice::from_ref(&ga));
+    let fgb = mneme_datalog::skolem_eclass_id("f", std::slice::from_ref(&gb));
+    assert!(build.eclasses().are_equivalent_accepted(&ga, &gb));
+    assert!(build.eclasses().are_equivalent_accepted(&fga, &fgb));
+
+    // `f(g(c))` and `f(g(d))` MUST be equivalent ONLY in Proposed tier, NEVER Accepted!
+    let gc = mneme_datalog::skolem_eclass_id("g", &[c.to_value()]);
+    let gd = mneme_datalog::skolem_eclass_id("g", &[d.to_value()]);
+    let fgc = mneme_datalog::skolem_eclass_id("f", std::slice::from_ref(&gc));
+    let fgd = mneme_datalog::skolem_eclass_id("f", std::slice::from_ref(&gd));
+    assert!(!build.eclasses().are_equivalent_accepted(&gc, &gd));
+    assert!(build.eclasses().are_equivalent_proposed(&gc, &gd));
+    assert!(!build.eclasses().are_equivalent_accepted(&fgc, &fgd));
+    assert!(build.eclasses().are_equivalent_proposed(&fgc, &fgd));
+
+    // `fg_node` collapses from 4 raw entities into 2 canonical classes: (a, fga) Accepted & (c, fgc) Proposed.
+    let fg_rows = harness.query_all(&build, "fg_node", 16);
+    assert_eq!(fg_rows.rows.len(), 2);
+}
+
+#[test]
+fn algebraic_action_validation_enforces_bindings_constructors_and_depth() {
+    let base_predicates = std::collections::BTreeMap::from([("relation".to_owned(), 3)]);
+    let complete_predicates = std::collections::BTreeSet::from(["relation".to_owned()]);
+
+    // 1. Valid chained `Action::Make` binding used in subsequent `Action::UnionExpr` and rule head.
+    let valid_chained = mneme_datalog::RuleBundle::new(mneme_datalog::RuleBundleOptions {
+        id: "valid-chain".to_owned(),
+        version: "1".to_owned(),
+        schema_version: 1,
+        base_predicates: base_predicates.clone(),
+        complete_predicates: complete_predicates.clone(),
+        rules: vec![
+            mneme_datalog::Rule::make(
+                "r-chain",
+                atom("chained", vec![var("X"), var("E")]),
+                "f",
+                vec![mneme_datalog::TermExpr::var("X")],
+                Some("E".to_owned()),
+                vec![mneme_datalog::Literal::Positive(atom(
+                    "relation",
+                    vec![sym("alias_of"), var("X"), var("Y")],
+                ))],
+            )
+            .with_action(mneme_datalog::Action::UnionExpr {
+                left: mneme_datalog::TermExpr::var("E"),
+                right: mneme_datalog::TermExpr::apply("g", vec![mneme_datalog::TermExpr::var("Y")]),
+            }),
+        ],
+    });
+    assert!(valid_chained.validate().is_ok());
+
+    // 2. Empty constructor name rejected.
+    let empty_ctor = mneme_datalog::RuleBundle::new(mneme_datalog::RuleBundleOptions {
+        id: "empty-ctor".to_owned(),
+        version: "1".to_owned(),
+        schema_version: 1,
+        base_predicates: base_predicates.clone(),
+        complete_predicates: complete_predicates.clone(),
+        rules: vec![mneme_datalog::Rule::union_expr(
+            "r-empty",
+            mneme_datalog::TermExpr::apply("  ", vec![mneme_datalog::TermExpr::var("X")]),
+            mneme_datalog::TermExpr::var("Y"),
+            vec![mneme_datalog::Literal::Positive(atom(
+                "relation",
+                vec![sym("alias_of"), var("X"), var("Y")],
+            ))],
+        )],
+    });
+    let diags = empty_ctor.validate().expect_err("must reject empty ctor");
+    assert!(diags.iter().any(|d| d.code == "invalid-constructor"));
+
+    // 3. Unbound variable in nested `TermExpr` rejected.
+    let unbound_expr = mneme_datalog::RuleBundle::new(mneme_datalog::RuleBundleOptions {
+        id: "unbound-expr".to_owned(),
+        version: "1".to_owned(),
+        schema_version: 1,
+        base_predicates: base_predicates.clone(),
+        complete_predicates: complete_predicates.clone(),
+        rules: vec![mneme_datalog::Rule::union_expr(
+            "r-unbound",
+            mneme_datalog::TermExpr::apply("f", vec![mneme_datalog::TermExpr::var("MISSING")]),
+            mneme_datalog::TermExpr::var("X"),
+            vec![mneme_datalog::Literal::Positive(atom(
+                "relation",
+                vec![sym("alias_of"), var("X"), var("Y")],
+            ))],
+        )],
+    });
+    let diags = unbound_expr
+        .validate()
+        .expect_err("must reject unbound var");
+    assert!(diags.iter().any(|d| d.code == "unsafe-action-variable"));
+
+    // 4. Excessive nesting depth (> MAX_TERM_EXPR_DEPTH) rejected.
+    let mut deep = mneme_datalog::TermExpr::var("X");
+    for _ in 0..=mneme_datalog::MAX_TERM_EXPR_DEPTH {
+        deep = mneme_datalog::TermExpr::apply("nest", vec![deep]);
+    }
+    let too_deep = mneme_datalog::RuleBundle::new(mneme_datalog::RuleBundleOptions {
+        id: "too-deep".to_owned(),
+        version: "1".to_owned(),
+        schema_version: 1,
+        base_predicates,
+        complete_predicates,
+        rules: vec![mneme_datalog::Rule::union_expr(
+            "r-deep",
+            deep,
+            mneme_datalog::TermExpr::var("Y"),
+            vec![mneme_datalog::Literal::Positive(atom(
+                "relation",
+                vec![sym("alias_of"), var("X"), var("Y")],
+            ))],
+        )],
+    });
+    let diags = too_deep
+        .validate()
+        .expect_err("must reject excessive depth");
+    assert!(diags.iter().any(|d| d.code == "term-expr-depth"));
+}
+
+fn fresh_parity_bundle(rules: Vec<mneme_datalog::Rule>) -> mneme_datalog::RuleBundle {
+    let base_predicates = std::collections::BTreeMap::from([
+        ("entity".to_owned(), 3),
+        ("relation".to_owned(), 3),
+        ("source".to_owned(), 3),
+    ]);
+    let mut complete_predicates = std::collections::BTreeSet::from([
+        "entity".to_owned(),
+        "relation".to_owned(),
+        "source".to_owned(),
+    ]);
+    for rule in &rules {
+        complete_predicates.insert(rule.head.predicate.clone());
+    }
+    mneme_datalog::RuleBundle::new(mneme_datalog::RuleBundleOptions {
+        id: "fresh-parity".to_owned(),
+        version: "1".to_owned(),
+        schema_version: 1,
+        base_predicates,
+        complete_predicates,
+        rules,
+    })
+}
+
+fn assert_repl_parity_with_fresh_build(
+    harness: &mut Harness,
+    session: &mneme_datalog::ReplSession,
+    predicates: &[&str],
+    extract_targets: &[mneme_core::Value],
+) -> u64 {
+    let bundle = fresh_parity_bundle(session.rules().to_vec());
+    let fresh = harness.build_with(
+        bundle,
+        mneme_datalog::Limits {
+            max_work: 100_000,
+            max_time_ms: 2_000,
+            max_result_rows: 1_000,
+            max_supports_per_fact: 8,
+            max_recursion_depth: 32,
+        },
+        mneme_datalog::EGraphConfig {
+            max_rebuild_rounds: mneme_datalog::DEFAULT_MAX_EGRAPH_REBUILD_ROUNDS,
+            max_unions: mneme_datalog::DEFAULT_MAX_EGRAPH_UNIONS,
+        },
+    );
+    assert_eq!(fresh.status(), mneme_datalog::ExecutionStatus::Complete);
+    assert!(
+        session.eclasses().semantic_eq(fresh.eclasses()),
+        "REPL eclasses must match fresh Service::build"
+    );
+    for predicate in predicates {
+        let repl_rows: Vec<(Vec<mneme_core::Value>, mneme_datalog::EpistemicStatus)> = session
+            .query_relation(None, mneme_datalog::Query::all(*predicate, 1_000))
+            .expect("repl query")
+            .rows
+            .into_iter()
+            .map(|row| (row.values, row.epistemic))
+            .collect();
+        let fresh_rows: Vec<(Vec<mneme_core::Value>, mneme_datalog::EpistemicStatus)> = harness
+            .query_all(&fresh, predicate, 1_000)
+            .rows
+            .into_iter()
+            .map(|row| (row.values, row.epistemic))
+            .collect();
+        assert_eq!(
+            repl_rows, fresh_rows,
+            "parity mismatch on predicate {predicate}"
+        );
+    }
+    for target in extract_targets {
+        for stratum in [
+            mneme_datalog::EpistemicStatus::Accepted,
+            mneme_datalog::EpistemicStatus::Proposed,
+        ] {
+            assert_eq!(
+                session.extract_term(target, stratum, &mneme_datalog::AstSizeCost),
+                fresh.extract_term(target, stratum, &mneme_datalog::AstSizeCost),
+                "extract_term parity mismatch for {target:?} in {stratum:?}"
+            );
+        }
+    }
+    fresh.work()
+}
+
+#[test]
+fn repl_session_incremental_egraph_maintenance_parity_and_efficiency() {
+    let mut harness = Harness::new();
+    let mut initial_records = Vec::with_capacity(120);
+    let mut entities = Vec::with_capacity(40);
+    for idx in 1_u32..=40 {
+        let eid = tagged_rid(0xa0, idx);
+        entities.push(eid);
+        initial_records.push(entity_draft(
+            eid,
+            tagged_rev(0xa1, idx),
+            &format!("ent-{idx}"),
+            mneme_datalog::EpistemicStatus::Accepted,
+        ));
+    }
+    // 20 independent sources for an unrelated derived predicate `source_avail`.
+    let mut initial_blobs = Vec::with_capacity(20);
+    for idx in 1_u32..=20 {
+        let (draft, blob) = source_draft(
+            tagged_rid(0xa4, idx),
+            tagged_rev(0xa5, idx),
+            &format!("doc-body-{idx}"),
+        );
+        initial_records.push(draft);
+        initial_blobs.push(blob);
+    }
+    // 4 clusters of 5 entities linked by Accepted `alias_of`, plus `calls` edges.
+    let mut rel_seq = 1_u32;
+    let first_alias_rid = tagged_rid(0xa2, 1);
+    let first_alias_rev = tagged_rev(0xa3, 1);
+    for cluster in 0_usize..4 {
+        let base = cluster.saturating_mul(5);
+        for offset in 1_usize..5 {
+            initial_records.push(relation_draft(RelationDraftSpec {
+                id: tagged_rid(0xa2, rel_seq),
+                rev: tagged_rev(0xa3, rel_seq),
+                relation_type: "alias_of",
+                from: entities[base],
+                to: entities[base.saturating_add(offset)],
+                status: mneme_datalog::EpistemicStatus::Accepted,
+            }));
+            rel_seq = rel_seq.saturating_add(1);
+        }
+        let next = cluster.saturating_add(1).checked_rem(4).expect("rem 4");
+        initial_records.push(relation_draft(RelationDraftSpec {
+            id: tagged_rid(0xa2, rel_seq),
+            rev: tagged_rev(0xa3, rel_seq),
+            relation_type: "calls",
+            from: entities[base.saturating_add(2)],
+            to: entities[next.saturating_mul(5).saturating_add(3)],
+            status: mneme_datalog::EpistemicStatus::Accepted,
+        }));
+        rel_seq = rel_seq.saturating_add(1);
+    }
+    // One Proposed alias edge between entities[20] and entities[21].
+    let prop_alias_rid = tagged_rid(0xa2, rel_seq);
+    let prop_alias_rev = tagged_rev(0xa3, rel_seq);
+    rel_seq = rel_seq.saturating_add(1);
+    initial_records.push(relation_draft(RelationDraftSpec {
+        id: prop_alias_rid,
+        rev: prop_alias_rev,
+        relation_type: "alias_of",
+        from: entities[20],
+        to: entities[21],
+        status: mneme_datalog::EpistemicStatus::Proposed,
+    }));
+    initial_records.push(relation_draft(RelationDraftSpec {
+        id: tagged_rid(0xa2, rel_seq),
+        rev: tagged_rev(0xa3, rel_seq),
+        relation_type: "calls",
+        from: entities[21],
+        to: entities[0],
+        status: mneme_datalog::EpistemicStatus::Accepted,
+    }));
+    rel_seq = rel_seq.saturating_add(1);
+    harness.commit_with_blobs("repl-egraph-init", initial_records, initial_blobs);
+
+    // 1. Open session & add unrelated predicate + e-graph union + Action::Make + canonical calls.
+    let mut session = mneme_datalog::ReplSession::open(
+        &mut harness.workspace,
+        mneme_datalog::ReplSessionRequest {
+            actor: "repl-egraph-test".to_owned(),
+            scope: scope(),
+            revision: None,
+            limits: mneme_datalog::ReplLimits::default(),
+            incomplete_extents: std::collections::BTreeSet::new(),
+            complete_predicates: std::collections::BTreeSet::new(),
+            access: mneme_memory::Access::Operator,
+            at: None,
+        },
+    )
+    .expect("open repl session");
+
+    session
+        .add_rule(mneme_datalog::Rule::new(
+            "r-sources",
+            atom("source_avail", vec![var("S"), var("A")]),
+            vec![mneme_datalog::Literal::Positive(atom(
+                "source",
+                vec![var("S"), var("R"), var("A")],
+            ))],
+        ))
+        .expect("add source_avail");
+
+    let union_summary = session
+        .add_rule(mneme_datalog::Rule::union(
+            "r-union-alias",
+            var("X"),
+            var("Y"),
+            vec![mneme_datalog::Literal::Positive(atom(
+                "relation",
+                vec![sym("alias_of"), var("X"), var("Y")],
+            ))],
+        ))
+        .expect("add union rule");
+    assert!(
+        union_summary
+            .reused_predicates
+            .iter()
+            .any(|p| p == "source_avail"),
+        "source_avail must be reused when adding union rule"
+    );
+
+    let make_summary = session
+        .add_rule(mneme_datalog::Rule::make(
+            "r-mk-call",
+            atom("call_expr", vec![var("X"), var("Y"), var("E")]),
+            "call",
+            vec![
+                mneme_datalog::TermExpr::var("X"),
+                mneme_datalog::TermExpr::var("Y"),
+            ],
+            Some("E".to_owned()),
+            vec![mneme_datalog::Literal::Positive(atom(
+                "relation",
+                vec![sym("calls"), var("X"), var("Y")],
+            ))],
+        ))
+        .expect("add make rule");
+    assert!(
+        make_summary
+            .reused_predicates
+            .iter()
+            .any(|p| p == "source_avail")
+    );
+    assert!(session.eclasses().enode_count() >= 5);
+
+    let sample_call_id =
+        mneme_datalog::skolem_eclass_id("call", &[entities[0].to_value(), entities[5].to_value()]);
+    let extracted_call = session
+        .extract_term(
+            &sample_call_id,
+            mneme_datalog::EpistemicStatus::Accepted,
+            &mneme_datalog::AstSizeCost,
+        )
+        .expect("extract call from live ReplSession");
+    assert_eq!(extracted_call.cost, 3);
+    assert_repl_parity_with_fresh_build(
+        &mut harness,
+        &session,
+        &["source_avail", "call_expr"],
+        &[sample_call_id.clone(), entities[1].to_value()],
+    );
+
+    // 2. Monotone advance: add 2 new entities + 1 new Accepted `calls` edge (no new union, fast path!).
+    let e_new1 = tagged_rid(0xa0, 101);
+    let e_new2 = tagged_rid(0xa0, 102);
+    harness.commit(
+        "repl-egraph-monotone-insert",
+        vec![
+            entity_draft(
+                e_new1,
+                tagged_rev(0xa1, 101),
+                "ent-101",
+                mneme_datalog::EpistemicStatus::Accepted,
+            ),
+            entity_draft(
+                e_new2,
+                tagged_rev(0xa1, 102),
+                "ent-102",
+                mneme_datalog::EpistemicStatus::Accepted,
+            ),
+            relation_draft(RelationDraftSpec {
+                id: tagged_rid(0xa2, rel_seq),
+                rev: tagged_rev(0xa3, rel_seq),
+                relation_type: "calls",
+                from: entities[3],
+                to: e_new1,
+                status: mneme_datalog::EpistemicStatus::Accepted,
+            }),
+        ],
+    );
+    rel_seq = rel_seq.saturating_add(1);
+    let adv_insert_summary = session
+        .advance_to_revision(&mut harness.workspace, None)
+        .expect("monotone advance");
+    assert!(
+        adv_insert_summary
+            .reused_predicates
+            .iter()
+            .any(|p| p == "source_avail"),
+        "source_avail must be reused on monotone advance"
+    );
+    let new_call_id =
+        mneme_datalog::skolem_eclass_id("call", &[entities[0].to_value(), e_new1.to_value()]);
+    let full_work = assert_repl_parity_with_fresh_build(
+        &mut harness,
+        &session,
+        &["source_avail", "call_expr"],
+        &[sample_call_id.clone(), new_call_id.clone()],
+    );
+    assert!(
+        adv_insert_summary.step_work < full_work,
+        "incremental advance work ({}) must be strictly lower than full rebuild work ({full_work})",
+        adv_insert_summary.step_work
+    );
+
+    // 3. Monotone advance adding a new Accepted `alias_of` union between e_new1 and e_new2.
+    harness.commit(
+        "repl-egraph-monotone-union",
+        vec![relation_draft(RelationDraftSpec {
+            id: tagged_rid(0xa2, rel_seq),
+            rev: tagged_rev(0xa3, rel_seq),
+            relation_type: "alias_of",
+            from: e_new1,
+            to: e_new2,
+            status: mneme_datalog::EpistemicStatus::Accepted,
+        })],
+    );
+    rel_seq = rel_seq.saturating_add(1);
+    let adv_union_summary = session
+        .advance_to_revision(&mut harness.workspace, None)
+        .expect("monotone union advance");
+    assert!(
+        adv_union_summary
+            .reused_predicates
+            .iter()
+            .any(|p| p == "source_avail")
+    );
+    assert!(
+        session
+            .eclasses()
+            .are_equivalent_accepted(&e_new1.to_value(), &e_new2.to_value())
+    );
+    let full_work_union = assert_repl_parity_with_fresh_build(
+        &mut harness,
+        &session,
+        &["source_avail", "call_expr"],
+        &[sample_call_id.clone(), new_call_id.clone()],
+    );
+    assert!(
+        adv_union_summary.step_work < full_work_union,
+        "incremental union advance work ({}) must be strictly lower than full rebuild ({full_work_union})",
+        adv_union_summary.step_work
+    );
+
+    // 4. Advance promoting previously Proposed union (entities[20] == entities[21]) to Accepted.
+    harness.commit(
+        "repl-egraph-promote-union",
+        vec![relation_draft(RelationDraftSpec {
+            id: tagged_rid(0xa2, rel_seq),
+            rev: tagged_rev(0xa3, rel_seq),
+            relation_type: "alias_of",
+            from: entities[20],
+            to: entities[21],
+            status: mneme_datalog::EpistemicStatus::Accepted,
+        })],
+    );
+    rel_seq = rel_seq.saturating_add(1);
+    let _ = session
+        .advance_to_revision(&mut harness.workspace, None)
+        .expect("promote union advance");
+    assert!(
+        session
+            .eclasses()
+            .are_equivalent_accepted(&entities[20].to_value(), &entities[21].to_value())
+    );
+    let _ = assert_repl_parity_with_fresh_build(
+        &mut harness,
+        &session,
+        &["source_avail", "call_expr"],
+        &[entities[21].to_value(), sample_call_id.clone()],
+    );
+
+    // 5. Advance with fact retraction: supersede `first_alias_rid` to Rejected so entities[0] != entities[1].
+    harness.commit(
+        "repl-egraph-retract-fact",
+        vec![revised_relation_draft(
+            RelationDraftSpec {
+                id: first_alias_rid,
+                rev: tagged_rev(0xa3, rel_seq),
+                relation_type: "alias_of",
+                from: entities[0],
+                to: entities[1],
+                status: mneme_datalog::EpistemicStatus::Rejected,
+            },
+            first_alias_rev,
+        )],
+    );
+    let adv_retract_summary = session
+        .advance_to_revision(&mut harness.workspace, None)
+        .expect("retract fact advance");
+    assert!(
+        adv_retract_summary
+            .reused_predicates
+            .iter()
+            .any(|p| p == "source_avail"),
+        "independent source_avail must still be reused on e-graph fact retraction"
+    );
+    assert!(
+        !session
+            .eclasses()
+            .are_equivalent_proposed(&entities[0].to_value(), &entities[1].to_value())
+    );
+    let _ = assert_repl_parity_with_fresh_build(
+        &mut harness,
+        &session,
+        &["source_avail", "call_expr"],
+        &[entities[1].to_value(), sample_call_id.clone()],
+    );
+
+    // 6. Retract the e-graph union rule: all alias unions disappear cleanly while `source_avail` stays reused!
+    let retract_rule_summary = session
+        .retract_rule("r-union-alias")
+        .expect("retract union rule");
+    assert!(
+        retract_rule_summary
+            .reused_predicates
+            .iter()
+            .any(|p| p == "source_avail"),
+        "independent source_avail must still be reused on union rule retraction"
+    );
+    assert_eq!(session.eclasses().total_unions(), 0);
+    assert!(
+        !session
+            .eclasses()
+            .are_equivalent_proposed(&e_new1.to_value(), &e_new2.to_value())
+    );
+    let _ = assert_repl_parity_with_fresh_build(
+        &mut harness,
+        &session,
+        &["source_avail", "call_expr"],
+        &[e_new1.to_value()],
+    );
+
+    // 7. Retract the last e-graph rule (`r-mk-call`): eclasses becomes completely empty and matches fresh build!
+    let _ = session
+        .retract_rule("r-mk-call")
+        .expect("retract make rule");
+    assert!(session.eclasses().is_empty());
+    let _ = assert_repl_parity_with_fresh_build(&mut harness, &session, &["source_avail"], &[]);
 }

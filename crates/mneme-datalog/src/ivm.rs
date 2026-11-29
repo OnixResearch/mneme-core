@@ -525,6 +525,7 @@ pub(crate) struct ViewState {
     pub(crate) components: Vec<ComponentState>,
     pub(crate) justifications: crate::JustificationGraph,
     pub(crate) negation_semantics: crate::NegationSemantics,
+    pub(crate) eclasses: crate::egraph::EClassTable,
 }
 
 pub(crate) struct SyncRuleChangeRequest<'a> {
@@ -585,6 +586,7 @@ impl ViewState {
             components: Vec::new(),
             justifications,
             negation_semantics,
+            eclasses: crate::egraph::EClassTable::new(),
         })
     }
 

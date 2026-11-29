@@ -17,6 +17,13 @@ pub const UNION_HEAD_PREDICATE: &str = "__egraph_union";
 pub const DEFAULT_MAX_EGRAPH_REBUILD_ROUNDS: u64 = 32;
 /// Default maximum total e-graph union operations permitted in one build.
 pub const DEFAULT_MAX_EGRAPH_UNIONS: u64 = 100_000;
+/// Maximum nesting depth permitted in a [`TermExpr`] constructor tree.
+pub const MAX_TERM_EXPR_DEPTH: u32 = 16;
+/// Canonical Preserves record label for deterministic Skolem e-class identifiers.
+pub const SKOLEM_ECLASS_LABEL: &str = "eclass";
+const SKOLEM_HEX_LEN: usize = 16;
+const MAX_ENODES_PER_TIER: usize = 200_000;
+const MAX_EXPR_WORKLIST: usize = 4_096;
 
 /// Configuration bounding projection-local e-graph equality saturation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +43,154 @@ impl Default for EGraphConfig {
     }
 }
 
+/// An algebraic term expression for e-graph construction, rewriting, and extraction.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TermExpr {
+    /// A leaf Datalog term (variable or constant value).
+    Leaf(crate::Term),
+    /// An algebraic constructor application `constructor(args...)`.
+    Apply {
+        constructor: String,
+        args: Vec<TermExpr>,
+    },
+}
+
+impl TermExpr {
+    /// Construct a variable leaf expression.
+    pub fn var(name: impl Into<String>) -> Self {
+        Self::Leaf(crate::Term::var(name))
+    }
+
+    /// Construct a constant leaf expression.
+    pub fn constant(value: mneme_core::Value) -> Self {
+        Self::Leaf(crate::Term::constant(value))
+    }
+
+    /// Construct an algebraic constructor application expression.
+    pub fn apply(constructor: impl Into<String>, args: Vec<TermExpr>) -> Self {
+        Self::Apply {
+            constructor: constructor.into(),
+            args,
+        }
+    }
+
+    /// Format this expression in canonical S-expression form (`(add x 0)`).
+    pub fn display_sexp(&self) -> String {
+        format_term_expr(self, false)
+    }
+
+    /// Format this expression in canonical call form (`add(x, 0)`).
+    pub fn display_call(&self) -> String {
+        format_term_expr(self, true)
+    }
+}
+
+enum FormatStep<'a> {
+    Visit(&'a TermExpr),
+    Emit(&'static str),
+}
+
+fn format_term_expr(root: &TermExpr, is_call: bool) -> String {
+    let mut out = String::new();
+    let mut stack = Vec::with_capacity(32);
+    stack.push(FormatStep::Visit(root));
+    for _ in 0..MAX_EXPR_WORKLIST {
+        let Some(step) = stack.pop() else {
+            break;
+        };
+        if let FormatStep::Emit(text) = step {
+            out.push_str(text);
+        } else if let FormatStep::Visit(TermExpr::Leaf(term)) = step {
+            out = format_leaf_term(term, out);
+        } else if let FormatStep::Visit(TermExpr::Apply { constructor, args }) = step {
+            let (next_stack, next_out) = push_apply_format(stack, out, constructor, args, is_call);
+            stack = next_stack;
+            out = next_out;
+        }
+    }
+    out
+}
+
+fn push_apply_format<'a>(
+    mut stack: Vec<FormatStep<'a>>,
+    mut out: String,
+    constructor: &str,
+    args: &'a [TermExpr],
+    is_call: bool,
+) -> (Vec<FormatStep<'a>>, String) {
+    if is_call {
+        out.push_str(constructor);
+        out.push('(');
+        stack.push(FormatStep::Emit(")"));
+        for (idx, arg) in args.iter().enumerate().rev() {
+            stack.push(FormatStep::Visit(arg));
+            if idx > 0 {
+                stack.push(FormatStep::Emit(", "));
+            }
+        }
+    } else if args.is_empty() {
+        out.push('(');
+        out.push_str(constructor);
+        out.push(')');
+    } else {
+        out.push('(');
+        out.push_str(constructor);
+        stack.push(FormatStep::Emit(")"));
+        for arg in args.iter().rev() {
+            stack.push(FormatStep::Visit(arg));
+            stack.push(FormatStep::Emit(" "));
+        }
+    }
+    (stack, out)
+}
+
+fn format_leaf_term(term: &crate::Term, mut out: String) -> String {
+    if let crate::Term::Variable(name) = term {
+        out.push('?');
+        out.push_str(name);
+        out
+    } else if let crate::Term::Constant(value) = term {
+        format_value(value, out)
+    } else {
+        out
+    }
+}
+
+fn format_value(value: &mneme_core::Value, mut out: String) -> String {
+    if let Some(symbol) = value.as_symbol() {
+        out.push_str(symbol.as_str());
+    } else if let Some(text) = value.as_string() {
+        out.push('"');
+        out.push_str(text);
+        out.push('"');
+    } else if let Some(int_val) = value.as_integer() {
+        out.push_str(&int_val.as_bigint().to_string());
+    } else if let Some(flag) = value.as_boolean() {
+        out.push_str(if flag { "true" } else { "false" });
+    } else if let Some(record) = value.as_record() {
+        out.push('<');
+        if let Some(label) = record.label().as_symbol() {
+            out.push_str(label.as_str());
+        } else {
+            out.push_str(&format!("{:?}", record.label()));
+        }
+        for field in record.fields() {
+            out.push(' ');
+            if let Some(s) = field.as_string() {
+                out.push('"');
+                out.push_str(s);
+                out.push('"');
+            } else {
+                out.push_str(&format!("{field:?}"));
+            }
+        }
+        out.push('>');
+    } else {
+        out.push_str(&format!("{value:?}"));
+    }
+    out
+}
+
 /// An equality-saturation action executed when a rule body matches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -45,6 +200,143 @@ pub enum Action {
         left: crate::Term,
         right: crate::Term,
     },
+    /// Evaluate two algebraic term expressions, hashconsing any intermediate e-nodes
+    /// as Skolem e-classes, and union their root e-classes in the rule's epistemic tier.
+    UnionExpr { left: TermExpr, right: TermExpr },
+    /// Materialize/hashcons an e-node `constructor(args...)` into its deterministic
+    /// Skolem e-class ID, optionally binding `bind` for subsequent actions and the rule head.
+    Make {
+        constructor: String,
+        args: Vec<TermExpr>,
+        bind: Option<String>,
+    },
+}
+
+/// One algebraic e-node `constructor(args...)` with canonical e-class argument IDs.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ENode {
+    pub constructor: String,
+    pub args: Vec<mneme_core::Value>,
+}
+
+/// One stored e-node entry with its output e-class ID and epistemic status.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StoredENode {
+    pub node: ENode,
+    pub eclass: mneme_core::Value,
+    pub status: crate::EpistemicStatus,
+}
+
+/// Compute the deterministic BLAKE3-hashed Skolem e-class identifier
+/// `<eclass "<16-hex>">` for `(constructor, canonical_args)`.
+pub fn skolem_eclass_id(
+    constructor: &str,
+    canonical_args: &[mneme_core::Value],
+) -> mneme_core::Value {
+    let payload = mneme_core::Value::record_named(
+        "egraph-enode",
+        vec![
+            mneme_core::Value::string(constructor.to_owned()),
+            mneme_core::Value::sequence(canonical_args.to_vec()),
+        ],
+    );
+    let full_hex = mneme_core::ContentDigest::of_payload(&payload).to_hex();
+    let short_hex: String = full_hex.chars().take(SKOLEM_HEX_LEN).collect();
+    mneme_core::Value::record_named(
+        SKOLEM_ECLASS_LABEL,
+        vec![mneme_core::Value::string(short_hex)],
+    )
+}
+
+/// Whether `value` is a deterministic Skolem e-class record `<eclass "<hex>">`.
+pub fn is_skolem_eclass_id(value: &mneme_core::Value) -> bool {
+    value.as_record().is_some_and(|record| {
+        record.label() == &mneme_core::Value::symbol(SKOLEM_ECLASS_LABEL)
+            && record.fields().len() == 1
+            && record
+                .fields()
+                .first()
+                .is_some_and(|field| field.as_string().is_some())
+    })
+}
+
+/// Cost model guiding cycle-safe bottom-up extraction from an [`EClassTable`].
+pub trait CostModel {
+    /// Cost of extracting a concrete leaf value.
+    fn leaf_cost(&self, value: &mneme_core::Value) -> u64;
+    /// Cost of extracting an algebraic e-node given the costs of its children.
+    fn node_cost(&self, constructor: &str, child_costs: &[u64]) -> u64;
+}
+
+/// AST size cost model: each leaf costs 1 and each node costs `1 + sum(children)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AstSizeCost;
+
+impl CostModel for AstSizeCost {
+    fn leaf_cost(&self, _value: &mneme_core::Value) -> u64 {
+        1
+    }
+
+    fn node_cost(&self, _constructor: &str, child_costs: &[u64]) -> u64 {
+        child_costs
+            .iter()
+            .fold(1_u64, |acc, &cost| acc.saturating_add(cost))
+    }
+}
+
+/// Constructor-weighted cost model for domain-specific extraction preferences.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeightedCost {
+    pub constructor_weights: std::collections::BTreeMap<String, u64>,
+    pub default_node_weight: u64,
+    pub leaf_weight: u64,
+}
+
+impl Default for WeightedCost {
+    fn default() -> Self {
+        Self {
+            constructor_weights: std::collections::BTreeMap::new(),
+            default_node_weight: 1,
+            leaf_weight: 1,
+        }
+    }
+}
+
+impl CostModel for WeightedCost {
+    fn leaf_cost(&self, _value: &mneme_core::Value) -> u64 {
+        self.leaf_weight
+    }
+
+    fn node_cost(&self, constructor: &str, child_costs: &[u64]) -> u64 {
+        let base = self
+            .constructor_weights
+            .get(constructor)
+            .copied()
+            .unwrap_or(self.default_node_weight);
+        child_costs
+            .iter()
+            .fold(base, |acc, &cost| acc.saturating_add(cost))
+    }
+}
+
+/// Lowest-cost algebraic term extracted from an [`EClassTable`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtractedTerm {
+    pub term: TermExpr,
+    pub cost: u64,
+    pub status: crate::EpistemicStatus,
+}
+
+impl ExtractedTerm {
+    /// Format the extracted term in canonical S-expression form (`(shl x 1)`).
+    pub fn display_sexp(&self) -> String {
+        self.term.display_sexp()
+    }
+
+    /// Format the extracted term in canonical call form (`shl(x, 1)`).
+    pub fn display_call(&self) -> String {
+        self.term.display_call()
+    }
 }
 
 /// Monotone semilattice join operator for functional e-graph head columns.
@@ -189,7 +481,12 @@ impl UnionFind {
             slot(root_left).and_then(|idx| s2.id_to_value.get(idx)),
             slot(root_right).and_then(|idx| s2.id_to_value.get(idx)),
         ) {
-            (Some(val_left), Some(val_right)) if val_left <= val_right => (root_left, root_right),
+            (Some(val_left), Some(val_right))
+                if (is_skolem_eclass_id(val_left), val_left)
+                    <= (is_skolem_eclass_id(val_right), val_right) =>
+            {
+                (root_left, root_right)
+            }
             _ => (root_right, root_left),
         };
         if let Some(target) = slot(loser).and_then(|idx| s2.parent.get_mut(idx)) {
@@ -202,6 +499,11 @@ impl UnionFind {
     /// Whether `left` and `right` belong to the same equivalence class.
     pub fn are_equivalent(&self, left: &mneme_core::Value, right: &mneme_core::Value) -> bool {
         left == right || self.find_ref(left) == self.find_ref(right)
+    }
+
+    /// Whether `value` participates in at least one non-trivial equivalence class.
+    pub(crate) fn contains(&self, value: &mneme_core::Value) -> bool {
+        self.value_to_id.contains_key(value)
     }
 
     /// Flatten every parent pointer directly to its canonical root.
@@ -293,6 +595,8 @@ impl UnionFind {
 pub struct EClassTable {
     accepted: UnionFind,
     proposed: UnionFind,
+    accepted_enodes: std::collections::BTreeMap<ENode, mneme_core::Value>,
+    proposed_enodes: std::collections::BTreeMap<ENode, mneme_core::Value>,
     accepted_unions: u64,
     proposed_unions: u64,
     rebuild_rounds: u64,
@@ -451,14 +755,267 @@ impl EClassTable {
         self.rebuild_rounds
     }
 
-    /// Whether no unions have been recorded in either tier.
+    /// Whether no unions or algebraic e-nodes have been recorded in either tier.
     pub fn is_empty(&self) -> bool {
-        self.accepted.is_empty() && self.proposed.is_empty()
+        self.accepted.is_empty()
+            && self.proposed.is_empty()
+            && self.accepted_enodes.is_empty()
+            && self.proposed_enodes.is_empty()
     }
 
     /// Whether unions have been added since the last `rebuild`.
     pub const fn is_dirty(&self) -> bool {
         self.is_dirty
+    }
+
+    /// Whether `value` belongs to a non-trivial equivalence class in the `Proposed` overlay.
+    pub(crate) fn is_in_nontrivial_class(&self, value: &mneme_core::Value) -> bool {
+        self.proposed.contains(value)
+    }
+
+    /// Whether two e-class tables have identical equivalence classes and stored e-nodes
+    /// (ignoring operational counters such as `rebuild_rounds`).
+    pub fn semantic_eq(&self, other: &Self) -> bool {
+        self.accepted == other.accepted
+            && self.proposed == other.proposed
+            && self.enodes() == other.enodes()
+    }
+
+    /// Intern (hashcons) an algebraic e-node `constructor(args...)` at `status`, returning
+    /// its canonical Skolem e-class ID and whether a new e-node or union was added.
+    ///
+    /// - `Accepted` interns `constructor(accepted_args)` in the strict `Accepted` tier AND
+    ///   projects it into the `Proposed` overlay (uniting with any colliding `Proposed` e-node
+    ///   strictly in `Proposed`, never promoting into `Accepted`).
+    /// - `Proposed` interns `constructor(proposed_args)` strictly in the `Proposed` overlay.
+    /// - `Rejected` is a no-op.
+    pub fn intern_enode(
+        &mut self,
+        constructor: &str,
+        args: Vec<mneme_core::Value>,
+        status: crate::EpistemicStatus,
+        max_unions: u64,
+    ) -> Result<(mneme_core::Value, bool), crate::Error> {
+        if constructor.trim().is_empty() {
+            return Err(crate::Error::InvalidQuery(
+                "e-node constructor name must be non-empty",
+            ));
+        }
+        if status == crate::EpistemicStatus::Rejected {
+            return Ok((skolem_eclass_id(constructor, &args), false));
+        }
+        if status == crate::EpistemicStatus::Accepted {
+            return self.intern_enode_accepted(constructor, &args, max_unions);
+        }
+        self.intern_enode_proposed(constructor, &args)
+    }
+
+    fn intern_enode_accepted(
+        &mut self,
+        constructor: &str,
+        args: &[mneme_core::Value],
+        max_unions: u64,
+    ) -> Result<(mneme_core::Value, bool), crate::Error> {
+        let acc_args: Vec<mneme_core::Value> =
+            args.iter().map(|val| self.accepted.find(val)).collect();
+        let acc_node = ENode {
+            constructor: constructor.to_owned(),
+            args: acc_args,
+        };
+        let (acc_rep, is_acc_new) = if let Some(existing) = self.accepted_enodes.get(&acc_node) {
+            (self.accepted.find(existing), false)
+        } else {
+            if self.accepted_enodes.len() >= MAX_ENODES_PER_TIER {
+                return Err(crate::Error::LimitExceeded(
+                    "e-graph accepted e-node capacity exceeded".to_owned(),
+                ));
+            }
+            let id = skolem_eclass_id(constructor, &acc_node.args);
+            self.accepted_enodes.insert(acc_node, id.clone());
+            (id, true)
+        };
+        let prop_args: Vec<mneme_core::Value> =
+            args.iter().map(|val| self.proposed.find(val)).collect();
+        let prop_node = ENode {
+            constructor: constructor.to_owned(),
+            args: prop_args,
+        };
+        let is_prop_changed = self.link_proposed_enode(prop_node, &acc_rep, max_unions)?;
+        Ok((self.accepted.find(&acc_rep), is_acc_new || is_prop_changed))
+    }
+
+    fn link_proposed_enode(
+        &mut self,
+        prop_node: ENode,
+        eclass: &mneme_core::Value,
+        max_unions: u64,
+    ) -> Result<bool, crate::Error> {
+        if let Some(existing_prop) = self.proposed_enodes.get(&prop_node).cloned() {
+            if !self.are_equivalent_proposed(eclass, &existing_prop) {
+                if self.total_unions() >= max_unions {
+                    return Err(crate::Error::LimitExceeded(
+                        "e-graph union limit exceeded during e-node intern".to_owned(),
+                    ));
+                }
+                let _ = self.union(eclass, &existing_prop, crate::EpistemicStatus::Proposed);
+                let canon_out = self.proposed.find(eclass);
+                self.proposed_enodes.insert(prop_node, canon_out);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if self.proposed_enodes.len() >= MAX_ENODES_PER_TIER {
+            return Err(crate::Error::LimitExceeded(
+                "e-graph proposed e-node capacity exceeded".to_owned(),
+            ));
+        }
+        let canon_out = self.proposed.find(eclass);
+        self.proposed_enodes.insert(prop_node, canon_out);
+        Ok(true)
+    }
+
+    fn intern_enode_proposed(
+        &mut self,
+        constructor: &str,
+        args: &[mneme_core::Value],
+    ) -> Result<(mneme_core::Value, bool), crate::Error> {
+        let prop_args: Vec<mneme_core::Value> =
+            args.iter().map(|val| self.proposed.find(val)).collect();
+        let prop_node = ENode {
+            constructor: constructor.to_owned(),
+            args: prop_args,
+        };
+        if let Some(existing) = self.proposed_enodes.get(&prop_node) {
+            return Ok((self.proposed.find(existing), false));
+        }
+        if self.proposed_enodes.len() >= MAX_ENODES_PER_TIER {
+            return Err(crate::Error::LimitExceeded(
+                "e-graph proposed e-node capacity exceeded".to_owned(),
+            ));
+        }
+        let id = skolem_eclass_id(constructor, &prop_node.args);
+        self.proposed_enodes.insert(prop_node, id.clone());
+        Ok((id, true))
+    }
+
+    /// All distinct stored algebraic e-nodes across both epistemic tiers.
+    pub fn enodes(&self) -> Vec<StoredENode> {
+        let mut accepted_pairs = std::collections::BTreeSet::new();
+        let mut out = Vec::with_capacity(
+            self.accepted_enodes
+                .len()
+                .saturating_add(self.proposed_enodes.len()),
+        );
+        for (node, eclass) in &self.accepted_enodes {
+            let canon_node = canonicalize_enode_accepted(self, node);
+            let canon_class = self.accepted.find(eclass);
+            if accepted_pairs.insert((canon_node.clone(), canon_class.clone())) {
+                out.push(StoredENode {
+                    node: canon_node,
+                    eclass: canon_class,
+                    status: crate::EpistemicStatus::Accepted,
+                });
+            }
+        }
+        let mut seen_proposed = std::collections::BTreeSet::new();
+        for (node, eclass) in &self.proposed_enodes {
+            let canon_node = canonicalize_enode_proposed(self, node);
+            let canon_class = self.proposed.find(eclass);
+            let key = (canon_node.clone(), canon_class.clone());
+            if !accepted_pairs.contains(&key) && seen_proposed.insert(key) {
+                out.push(StoredENode {
+                    node: canon_node,
+                    eclass: canon_class,
+                    status: crate::EpistemicStatus::Proposed,
+                });
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Number of distinct stored algebraic e-nodes across both tiers.
+    pub fn enode_count(&self) -> u64 {
+        let mut count = 0_u64;
+        for _ in self.enodes() {
+            count = count.saturating_add(1);
+        }
+        count
+    }
+
+    /// All algebraic e-nodes belonging to `value`'s equivalence class in `stratum`.
+    pub fn enodes_for_class(
+        &self,
+        value: &mneme_core::Value,
+        stratum: crate::EpistemicStatus,
+    ) -> Vec<ENode> {
+        if stratum == crate::EpistemicStatus::Rejected {
+            return Vec::new();
+        }
+        let mut set = std::collections::BTreeSet::new();
+        if stratum == crate::EpistemicStatus::Accepted {
+            let target = self.find_accepted(value);
+            for (node, eclass) in &self.accepted_enodes {
+                if self.find_accepted(eclass) == target {
+                    set.insert(canonicalize_enode_accepted(self, node));
+                }
+            }
+        } else {
+            let target = self.find_proposed(value);
+            for (node, eclass) in self
+                .proposed_enodes
+                .iter()
+                .chain(self.accepted_enodes.iter())
+            {
+                if self.find_proposed(eclass) == target {
+                    set.insert(canonicalize_enode_proposed(self, node));
+                }
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    /// Run bounded algebraic congruence closure over stored e-nodes in both tiers,
+    /// returning the updated table and whether any equivalence classes were merged.
+    pub fn into_rebuild_congruence(
+        self,
+        config: EGraphConfig,
+    ) -> Result<(Self, bool), crate::Error> {
+        let outcome = rebuild_enodes_congruence(EnodeCongruenceInput {
+            eclasses: self,
+            max_unions: config.max_unions,
+            max_passes: config.max_rebuild_rounds.max(1),
+            remaining_steps: u64::MAX,
+        });
+        let next = outcome.eclasses.into_prepared_for_rebuild();
+        if outcome.is_union_limit_hit {
+            return Err(crate::Error::LimitExceeded(
+                "e-graph union limit exceeded during congruence closure".to_owned(),
+            ));
+        }
+        if outcome.is_round_limit_hit {
+            return Err(crate::Error::LimitExceeded(
+                "e-graph rebuild round limit exceeded during congruence closure".to_owned(),
+            ));
+        }
+        Ok((next, outcome.is_merged))
+    }
+
+    /// Extract the lowest-cost algebraic term representing `target` within `stratum`.
+    ///
+    /// - `Accepted` considers ONLY `accepted` unions and `Accepted` e-nodes.
+    /// - `Proposed` considers all `Accepted` + `Proposed` unions and e-nodes, and marks
+    ///   [`ExtractedTerm::status`] as `Accepted` iff the entire extracted tree is
+    ///   `Accepted`-equivalent to `target`, otherwise `Proposed`.
+    /// - Cycle-safe and deterministic: bounded Bellman-Ford breaks cost ties by
+    ///   lexicographically smaller canonical S-expression string.
+    pub fn extract(
+        &self,
+        target: &mneme_core::Value,
+        stratum: crate::EpistemicStatus,
+        cost_model: &dyn CostModel,
+    ) -> Option<ExtractedTerm> {
+        extract_from_table(self, target, stratum, cost_model)
     }
 
     fn into_prepared_for_rebuild(mut self) -> Self {
@@ -468,6 +1025,473 @@ impl EClassTable {
         self.is_dirty = false;
         self
     }
+}
+
+fn canonicalize_enode_accepted(table: &EClassTable, node: &ENode) -> ENode {
+    ENode {
+        constructor: node.constructor.clone(),
+        args: node
+            .args
+            .iter()
+            .map(|arg| table.accepted.find(arg))
+            .collect(),
+    }
+}
+
+fn canonicalize_enode_proposed(table: &EClassTable, node: &ENode) -> ENode {
+    ENode {
+        constructor: node.constructor.clone(),
+        args: node
+            .args
+            .iter()
+            .map(|arg| table.proposed.find(arg))
+            .collect(),
+    }
+}
+
+struct EnodeCongruenceInput {
+    eclasses: EClassTable,
+    max_unions: u64,
+    max_passes: u64,
+    remaining_steps: u64,
+}
+
+struct EnodeCongruenceOutput {
+    eclasses: EClassTable,
+    steps: u64,
+    is_merged: bool,
+    is_union_limit_hit: bool,
+    is_round_limit_hit: bool,
+    is_timeout: bool,
+}
+
+fn rebuild_enodes_congruence(input: EnodeCongruenceInput) -> EnodeCongruenceOutput {
+    let mut eclasses = input.eclasses;
+    if eclasses.accepted_enodes.is_empty() && eclasses.proposed_enodes.is_empty() {
+        return EnodeCongruenceOutput {
+            eclasses,
+            steps: 0,
+            is_merged: false,
+            is_union_limit_hit: false,
+            is_round_limit_hit: false,
+            is_timeout: false,
+        };
+    }
+    let mut steps = 0_u64;
+    let mut is_any_merged = false;
+    let mut is_union_limit_hit = false;
+    let mut is_timeout = false;
+    let mut is_last_pass_merged = false;
+
+    for _ in 0..input.max_passes {
+        eclasses.accepted = eclasses.accepted.into_compressed();
+        eclasses.proposed = eclasses.proposed.into_compressed();
+        let acc_step = rebuild_enodes_tier(TierCongruenceInput {
+            eclasses,
+            tier: crate::EpistemicStatus::Accepted,
+            max_unions: input.max_unions,
+            remaining_steps: input.remaining_steps.saturating_sub(steps),
+        });
+        eclasses = acc_step.eclasses;
+        steps = steps.saturating_add(acc_step.steps);
+        if acc_step.is_timeout || acc_step.is_union_limit_hit {
+            is_timeout = acc_step.is_timeout;
+            is_union_limit_hit = acc_step.is_union_limit_hit;
+            break;
+        }
+        let prop_step = rebuild_enodes_tier(TierCongruenceInput {
+            eclasses,
+            tier: crate::EpistemicStatus::Proposed,
+            max_unions: input.max_unions,
+            remaining_steps: input.remaining_steps.saturating_sub(steps),
+        });
+        eclasses = prop_step.eclasses;
+        steps = steps.saturating_add(prop_step.steps);
+        if prop_step.is_timeout || prop_step.is_union_limit_hit {
+            is_timeout = prop_step.is_timeout;
+            is_union_limit_hit = prop_step.is_union_limit_hit;
+            break;
+        }
+        is_last_pass_merged = acc_step.is_merged || prop_step.is_merged;
+        is_any_merged |= is_last_pass_merged;
+        if !is_last_pass_merged {
+            break;
+        }
+    }
+
+    let is_round_limit_hit = is_last_pass_merged && !is_timeout && !is_union_limit_hit;
+    EnodeCongruenceOutput {
+        eclasses,
+        steps,
+        is_merged: is_any_merged,
+        is_union_limit_hit,
+        is_round_limit_hit,
+        is_timeout,
+    }
+}
+
+struct TierCongruenceInput {
+    eclasses: EClassTable,
+    tier: crate::EpistemicStatus,
+    max_unions: u64,
+    remaining_steps: u64,
+}
+
+struct TierCongruenceOutput {
+    eclasses: EClassTable,
+    steps: u64,
+    is_merged: bool,
+    is_union_limit_hit: bool,
+    is_timeout: bool,
+}
+
+fn take_tier_enode_entries(
+    mut eclasses: EClassTable,
+    is_accepted: bool,
+) -> (EClassTable, Vec<(ENode, mneme_core::Value)>) {
+    let entries = if is_accepted {
+        std::mem::take(&mut eclasses.accepted_enodes)
+            .into_iter()
+            .collect()
+    } else {
+        let mut combined: Vec<(ENode, mneme_core::Value)> =
+            std::mem::take(&mut eclasses.proposed_enodes)
+                .into_iter()
+                .collect();
+        for (node, out) in &eclasses.accepted_enodes {
+            combined.push((node.clone(), out.clone()));
+        }
+        combined
+    };
+    (eclasses, entries)
+}
+
+fn rebuild_enodes_tier(input: TierCongruenceInput) -> TierCongruenceOutput {
+    let is_accepted = input.tier == crate::EpistemicStatus::Accepted;
+    let (mut eclasses, entries) = take_tier_enode_entries(input.eclasses, is_accepted);
+    let mut rebuilt = std::collections::BTreeMap::new();
+    let mut steps = 0_u64;
+    let mut is_merged = false;
+    let mut is_union_limit_hit = false;
+    let mut is_timeout = false;
+
+    for (node, out) in entries {
+        if steps >= input.remaining_steps {
+            is_timeout = true;
+            break;
+        }
+        steps = steps.saturating_add(1);
+        let canon_node = if is_accepted {
+            canonicalize_enode_accepted(&eclasses, &node)
+        } else {
+            canonicalize_enode_proposed(&eclasses, &node)
+        };
+        let canon_out = tier_find(&eclasses, &out, is_accepted);
+        if let Some(existing) = rebuilt.get(&canon_node).cloned() {
+            if would_merge(&eclasses, &existing, &canon_out, input.tier) {
+                if eclasses.total_unions() >= input.max_unions {
+                    is_union_limit_hit = true;
+                    break;
+                }
+                let (next_ec, status) = eclasses.into_union(&existing, &canon_out, input.tier);
+                eclasses = next_ec;
+                if status == UnionStatus::Merged {
+                    is_merged = true;
+                }
+            }
+            let updated_out = tier_find(&eclasses, &canon_out, is_accepted);
+            if rebuilt.len() <= MAX_ENODES_PER_TIER {
+                rebuilt.insert(canon_node, updated_out);
+            }
+        } else if rebuilt.len() < MAX_ENODES_PER_TIER {
+            rebuilt.insert(canon_node, canon_out);
+        }
+    }
+
+    if is_accepted {
+        eclasses.accepted_enodes = rebuilt;
+    } else {
+        eclasses.proposed_enodes = rebuilt;
+    }
+    TierCongruenceOutput {
+        eclasses,
+        steps,
+        is_merged,
+        is_union_limit_hit,
+        is_timeout,
+    }
+}
+
+struct ExtractCandidate {
+    cost: u64,
+    sexp: String,
+    term: TermExpr,
+    classes: std::collections::BTreeSet<mneme_core::Value>,
+}
+
+fn is_better_candidate(cand: &ExtractCandidate, current: &ExtractCandidate) -> bool {
+    (cand.cost, &cand.sexp) < (current.cost, &current.sexp)
+}
+
+fn extract_from_table(
+    table: &EClassTable,
+    target: &mneme_core::Value,
+    stratum: crate::EpistemicStatus,
+    cost_model: &dyn CostModel,
+) -> Option<ExtractedTerm> {
+    if stratum == crate::EpistemicStatus::Rejected {
+        return None;
+    }
+    let is_accepted = stratum == crate::EpistemicStatus::Accepted;
+    let tier_enodes = collect_extraction_enodes(table, is_accepted);
+    let mut classes = if is_accepted {
+        table.accepted.classes()
+    } else {
+        table.proposed.classes()
+    };
+    let target_rep = tier_find(table, target, is_accepted);
+    classes
+        .entry(target_rep.clone())
+        .or_default()
+        .insert(target.clone());
+    classes = register_enode_classes(&tier_enodes, classes);
+
+    let mut best = seed_leaf_candidates(&classes, cost_model);
+    let max_rounds = classes.len().saturating_add(1);
+    for _ in 0..max_rounds {
+        let (next_best, is_changed) = relax_extraction_round(&tier_enodes, cost_model, best);
+        best = next_best;
+        if !is_changed {
+            break;
+        }
+    }
+
+    let winner = best.remove(&target_rep)?;
+    let status = if is_accepted {
+        crate::EpistemicStatus::Accepted
+    } else {
+        let expected_acc = table.accepted.find(target);
+        if eval_accepted_term(table, &winner.term).as_ref() == Some(&expected_acc) {
+            crate::EpistemicStatus::Accepted
+        } else {
+            crate::EpistemicStatus::Proposed
+        }
+    };
+    Some(ExtractedTerm {
+        term: winner.term,
+        cost: winner.cost,
+        status,
+    })
+}
+
+fn tier_find(
+    table: &EClassTable,
+    value: &mneme_core::Value,
+    is_accepted: bool,
+) -> mneme_core::Value {
+    if is_accepted {
+        table.accepted.find(value)
+    } else {
+        table.proposed.find(value)
+    }
+}
+
+fn collect_extraction_enodes(
+    table: &EClassTable,
+    is_accepted: bool,
+) -> Vec<(ENode, mneme_core::Value)> {
+    let mut unique = std::collections::BTreeSet::new();
+    if is_accepted {
+        for (node, out) in &table.accepted_enodes {
+            let canon_node = canonicalize_enode_accepted(table, node);
+            let canon_out = table.accepted.find(out);
+            unique.insert((canon_node, canon_out));
+        }
+    } else {
+        for (node, out) in table
+            .proposed_enodes
+            .iter()
+            .chain(table.accepted_enodes.iter())
+        {
+            let canon_node = canonicalize_enode_proposed(table, node);
+            let canon_out = table.proposed.find(out);
+            unique.insert((canon_node, canon_out));
+        }
+    }
+    unique.into_iter().collect()
+}
+
+type ClassMemberMap =
+    std::collections::BTreeMap<mneme_core::Value, std::collections::BTreeSet<mneme_core::Value>>;
+
+fn register_enode_classes(
+    enodes: &[(ENode, mneme_core::Value)],
+    mut classes: ClassMemberMap,
+) -> ClassMemberMap {
+    for (node, out_rep) in enodes {
+        classes
+            .entry(out_rep.clone())
+            .or_default()
+            .insert(out_rep.clone());
+        for arg in &node.args {
+            classes.entry(arg.clone()).or_default().insert(arg.clone());
+        }
+    }
+    classes
+}
+
+fn seed_leaf_candidates(
+    classes: &ClassMemberMap,
+    cost_model: &dyn CostModel,
+) -> std::collections::BTreeMap<mneme_core::Value, ExtractCandidate> {
+    let max_classes = classes.len();
+    let mut best: std::collections::BTreeMap<mneme_core::Value, ExtractCandidate> =
+        std::collections::BTreeMap::new();
+    for (rep, members) in classes {
+        for member in members {
+            if is_skolem_eclass_id(member) {
+                continue;
+            }
+            let cost = cost_model.leaf_cost(member);
+            let term = TermExpr::constant(member.clone());
+            let sexp = term.display_sexp();
+            let cand = ExtractCandidate {
+                cost,
+                sexp,
+                term,
+                classes: std::collections::BTreeSet::from([rep.clone()]),
+            };
+            let is_replace = best
+                .get(rep)
+                .is_none_or(|cur| is_better_candidate(&cand, cur));
+            if is_replace && best.len() <= max_classes {
+                best.insert(rep.clone(), cand);
+            }
+        }
+    }
+    best
+}
+
+fn relax_extraction_round(
+    enodes: &[(ENode, mneme_core::Value)],
+    cost_model: &dyn CostModel,
+    mut best: std::collections::BTreeMap<mneme_core::Value, ExtractCandidate>,
+) -> (
+    std::collections::BTreeMap<mneme_core::Value, ExtractCandidate>,
+    bool,
+) {
+    let mut is_changed = false;
+    for (node, out_rep) in enodes {
+        let Some(cand) = build_enode_candidate(node, out_rep, cost_model, &best) else {
+            continue;
+        };
+        let is_replace = best
+            .get(out_rep)
+            .is_none_or(|cur| is_better_candidate(&cand, cur));
+        if is_replace {
+            best.insert(out_rep.clone(), cand);
+            is_changed = true;
+        }
+    }
+    (best, is_changed)
+}
+
+fn build_enode_candidate(
+    node: &ENode,
+    out_rep: &mneme_core::Value,
+    cost_model: &dyn CostModel,
+    best: &std::collections::BTreeMap<mneme_core::Value, ExtractCandidate>,
+) -> Option<ExtractCandidate> {
+    let mut child_costs = Vec::with_capacity(node.args.len());
+    let mut child_terms = Vec::with_capacity(node.args.len());
+    let mut classes = std::collections::BTreeSet::from([out_rep.clone()]);
+    for arg in &node.args {
+        let child = best.get(arg)?;
+        if child.classes.contains(out_rep) {
+            return None;
+        }
+        child_costs.push(child.cost);
+        child_terms.push(child.term.clone());
+        classes.extend(child.classes.iter().cloned());
+    }
+    let cost = cost_model.node_cost(&node.constructor, &child_costs);
+    let term = TermExpr::apply(node.constructor.clone(), child_terms);
+    let sexp = term.display_sexp();
+    Some(ExtractCandidate {
+        cost,
+        sexp,
+        term,
+        classes,
+    })
+}
+
+enum AcceptedEvalFrame<'a> {
+    Enter(&'a TermExpr),
+    Combine { constructor: &'a str, arity: usize },
+}
+
+fn eval_accepted_term(table: &EClassTable, root: &TermExpr) -> Option<mneme_core::Value> {
+    let mut stack = Vec::with_capacity(32);
+    let mut values: Vec<mneme_core::Value> = Vec::with_capacity(32);
+    stack.push(AcceptedEvalFrame::Enter(root));
+    for _ in 0..MAX_EXPR_WORKLIST {
+        let Some(frame) = stack.pop() else {
+            break;
+        };
+        if let AcceptedEvalFrame::Enter(TermExpr::Leaf(crate::Term::Constant(val))) = frame {
+            values.push(table.accepted.find(val));
+        } else if let AcceptedEvalFrame::Enter(TermExpr::Leaf(crate::Term::Variable(_))) = frame {
+            return None;
+        } else if let AcceptedEvalFrame::Enter(TermExpr::Apply { constructor, args }) = frame {
+            stack.push(AcceptedEvalFrame::Combine {
+                constructor: constructor.as_str(),
+                arity: args.len(),
+            });
+            for arg in args.iter().rev() {
+                stack.push(AcceptedEvalFrame::Enter(arg));
+            }
+        } else if let AcceptedEvalFrame::Combine { constructor, arity } = frame {
+            if values.len() < arity {
+                return None;
+            }
+            let start = values.len().saturating_sub(arity);
+            let arg_vals: Vec<mneme_core::Value> = values.drain(start..).collect();
+            let found = find_accepted_enode_output(table, constructor, &arg_vals)?;
+            values.push(found);
+        }
+    }
+    if values.len() == 1 {
+        values.pop()
+    } else {
+        None
+    }
+}
+
+fn find_accepted_enode_output(
+    table: &EClassTable,
+    constructor: &str,
+    canonical_args: &[mneme_core::Value],
+) -> Option<mneme_core::Value> {
+    let lookup = ENode {
+        constructor: constructor.to_owned(),
+        args: canonical_args.to_vec(),
+    };
+    if let Some(out) = table.accepted_enodes.get(&lookup) {
+        return Some(table.accepted.find(out));
+    }
+    for (node, out) in &table.accepted_enodes {
+        if node.constructor == constructor
+            && node.args.len() == canonical_args.len()
+            && node
+                .args
+                .iter()
+                .zip(canonical_args.iter())
+                .all(|(lhs, rhs)| table.accepted.find_ref(lhs) == rhs)
+        {
+            return Some(table.accepted.find(out));
+        }
+    }
+    None
 }
 
 /// Apply one monotone lattice join operator to two values.
@@ -554,17 +1578,32 @@ pub(crate) struct ActionStepInput<'a> {
 /// Pure outcome of executing all actions for one matched binding.
 pub(crate) struct ActionStepResult {
     pub eclasses: EClassTable,
+    pub binding: crate::engine::Binding,
+    pub head_epistemic: crate::EpistemicStatus,
     pub steps: u64,
     pub is_merged: bool,
     pub is_union_limit_hit: bool,
     pub is_budget_exhausted: bool,
 }
 
+struct ActionExecState {
+    eclasses: EClassTable,
+    binding: crate::engine::Binding,
+    var_epistemic: std::collections::BTreeMap<String, crate::EpistemicStatus>,
+    base_epistemic: crate::EpistemicStatus,
+    max_unions: u64,
+    remaining_steps: u64,
+    steps: u64,
+    is_merged: bool,
+    is_union_limit_hit: bool,
+    is_budget_exhausted: bool,
+}
+
 /// Execute all e-graph actions attached to one rule for one matched binding
 /// as a pure state transition over `eclasses`.
 pub(crate) fn apply_rule_actions_step(input: ActionStepInput<'_>) -> ActionStepResult {
     let ActionStepInput {
-        mut eclasses,
+        eclasses,
         rule,
         binding,
         epistemic,
@@ -574,49 +1613,260 @@ pub(crate) fn apply_rule_actions_step(input: ActionStepInput<'_>) -> ActionStepR
     if !epistemic.is_active() {
         return ActionStepResult {
             eclasses,
+            binding: binding.clone(),
+            head_epistemic: epistemic,
             steps: 0,
             is_merged: false,
             is_union_limit_hit: false,
             is_budget_exhausted: false,
         };
     }
-    let mut steps = 0_u64;
-    let mut is_merged = false;
-    let mut is_union_limit_hit = false;
-    let mut is_budget_exhausted = false;
-    for action in &rule.actions {
-        let Action::Union { left, right } = action;
-        if steps >= remaining_steps {
-            is_budget_exhausted = true;
-            break;
-        }
-        steps = steps.saturating_add(1);
-        let Some(left_val) = crate::engine::term_value_crate(left, binding) else {
-            continue;
-        };
-        let Some(right_val) = crate::engine::term_value_crate(right, binding) else {
-            continue;
-        };
-        if !would_merge(&eclasses, &left_val, &right_val, epistemic) {
-            continue;
-        }
-        if eclasses.total_unions() >= max_unions {
-            is_union_limit_hit = true;
-            break;
-        }
-        let (next_eclasses, status) = eclasses.into_union(&left_val, &right_val, epistemic);
-        eclasses = next_eclasses;
-        if status == UnionStatus::Merged {
-            is_merged = true;
-        }
-    }
-    ActionStepResult {
+    let mut state = ActionExecState {
         eclasses,
-        steps,
-        is_merged,
-        is_union_limit_hit,
-        is_budget_exhausted,
+        binding: binding.clone(),
+        var_epistemic: std::collections::BTreeMap::new(),
+        base_epistemic: epistemic,
+        max_unions,
+        remaining_steps,
+        steps: 0,
+        is_merged: false,
+        is_union_limit_hit: false,
+        is_budget_exhausted: false,
+    };
+    for action in &rule.actions {
+        state = execute_one_action(state, action);
+        if state.is_budget_exhausted || state.is_union_limit_hit {
+            break;
+        }
     }
+    let head_epistemic = compute_head_epistemic(rule, &state.var_epistemic, epistemic);
+    ActionStepResult {
+        eclasses: state.eclasses,
+        binding: state.binding,
+        head_epistemic,
+        steps: state.steps,
+        is_merged: state.is_merged,
+        is_union_limit_hit: state.is_union_limit_hit,
+        is_budget_exhausted: state.is_budget_exhausted,
+    }
+}
+
+fn compute_head_epistemic(
+    rule: &crate::Rule,
+    var_epistemic: &std::collections::BTreeMap<String, crate::EpistemicStatus>,
+    base_epistemic: crate::EpistemicStatus,
+) -> crate::EpistemicStatus {
+    let mut acc = base_epistemic;
+    for term in &rule.head.terms {
+        if let crate::Term::Variable(name) = term
+            && let Some(&epi) = var_epistemic.get(name)
+        {
+            acc = acc.join(epi);
+        }
+    }
+    acc
+}
+
+fn execute_one_action(mut state: ActionExecState, action: &Action) -> ActionExecState {
+    if let Action::Union { left, right } = action {
+        let (next_state, is_ok) = charge_action_step(state);
+        state = next_state;
+        if !is_ok {
+            return state;
+        }
+        let Some((left_val, left_epi)) = resolve_term_with_epistemic(&state, left) else {
+            return state;
+        };
+        let Some((right_val, right_epi)) = resolve_term_with_epistemic(&state, right) else {
+            return state;
+        };
+        return apply_union_in_state(state, &left_val, &right_val, left_epi.join(right_epi));
+    }
+    if let Action::UnionExpr { left, right } = action {
+        let (next_state, left_res) = eval_term_expr_in_state(state, left);
+        state = next_state;
+        let Some((left_val, left_epi)) = left_res else {
+            return state;
+        };
+        if state.is_budget_exhausted || state.is_union_limit_hit {
+            return state;
+        }
+        let (next_state, right_res) = eval_term_expr_in_state(state, right);
+        state = next_state;
+        let Some((right_val, right_epi)) = right_res else {
+            return state;
+        };
+        if state.is_budget_exhausted || state.is_union_limit_hit {
+            return state;
+        }
+        let (next_state, is_ok) = charge_action_step(state);
+        state = next_state;
+        if !is_ok {
+            return state;
+        }
+        return apply_union_in_state(state, &left_val, &right_val, left_epi.join(right_epi));
+    }
+    if let Action::Make {
+        constructor,
+        args,
+        bind,
+    } = action
+    {
+        let expr = TermExpr::Apply {
+            constructor: constructor.clone(),
+            args: args.clone(),
+        };
+        let (next_state, res) = eval_term_expr_in_state(state, &expr);
+        state = next_state;
+        let Some((eclass_id, eff_epi)) = res else {
+            return state;
+        };
+        if state.is_budget_exhausted || state.is_union_limit_hit {
+            return state;
+        }
+        if let Some(var_name) = bind {
+            state.binding.insert(var_name.clone(), eclass_id);
+            state.var_epistemic.insert(var_name.clone(), eff_epi);
+        }
+    }
+    state
+}
+
+fn charge_action_step(mut state: ActionExecState) -> (ActionExecState, bool) {
+    if state.steps >= state.remaining_steps {
+        state.is_budget_exhausted = true;
+        return (state, false);
+    }
+    state.steps = state.steps.saturating_add(1);
+    (state, true)
+}
+
+fn resolve_term_with_epistemic(
+    state: &ActionExecState,
+    term: &crate::Term,
+) -> Option<(mneme_core::Value, crate::EpistemicStatus)> {
+    let val = crate::engine::term_value_crate(term, &state.binding)?;
+    let epi = if let crate::Term::Variable(name) = term {
+        state
+            .var_epistemic
+            .get(name)
+            .copied()
+            .unwrap_or(state.base_epistemic)
+    } else {
+        state.base_epistemic
+    };
+    Some((val, epi))
+}
+
+fn apply_union_in_state(
+    mut state: ActionExecState,
+    left_val: &mneme_core::Value,
+    right_val: &mneme_core::Value,
+    epistemic: crate::EpistemicStatus,
+) -> ActionExecState {
+    if !would_merge(&state.eclasses, left_val, right_val, epistemic) {
+        return state;
+    }
+    if state.eclasses.total_unions() >= state.max_unions {
+        state.is_union_limit_hit = true;
+        return state;
+    }
+    let taken = std::mem::take(&mut state.eclasses);
+    let (next_eclasses, status) = taken.into_union(left_val, right_val, epistemic);
+    state.eclasses = next_eclasses;
+    if status == UnionStatus::Merged {
+        state.is_merged = true;
+    }
+    state
+}
+
+enum EvalExprFrame<'a> {
+    Enter(&'a TermExpr),
+    Apply { constructor: &'a str, arity: usize },
+}
+
+fn apply_eval_node(
+    mut state: ActionExecState,
+    constructor: &str,
+    drained: Vec<(mneme_core::Value, crate::EpistemicStatus)>,
+) -> (
+    ActionExecState,
+    Option<(mneme_core::Value, crate::EpistemicStatus)>,
+) {
+    let mut arg_vals = Vec::with_capacity(drained.len());
+    let mut node_epi = state.base_epistemic;
+    for (val, arg_epi) in drained {
+        node_epi = node_epi.join(arg_epi);
+        arg_vals.push(val);
+    }
+    match state
+        .eclasses
+        .intern_enode(constructor, arg_vals, node_epi, state.max_unions)
+    {
+        Ok((eclass_id, is_new)) => {
+            if is_new {
+                state.is_merged = true;
+            }
+            (state, Some((eclass_id, node_epi)))
+        }
+        Err(crate::Error::LimitExceeded(_)) => {
+            state.is_union_limit_hit = true;
+            (state, None)
+        }
+        Err(_) => (state, None),
+    }
+}
+
+fn eval_term_expr_in_state(
+    mut state: ActionExecState,
+    root: &TermExpr,
+) -> (
+    ActionExecState,
+    Option<(mneme_core::Value, crate::EpistemicStatus)>,
+) {
+    let mut stack = Vec::with_capacity(32);
+    let mut values: Vec<(mneme_core::Value, crate::EpistemicStatus)> = Vec::with_capacity(32);
+    stack.push(EvalExprFrame::Enter(root));
+    for _ in 0..MAX_EXPR_WORKLIST {
+        let Some(frame) = stack.pop() else {
+            break;
+        };
+        if let EvalExprFrame::Enter(TermExpr::Leaf(term)) = frame {
+            let Some(pair) = resolve_term_with_epistemic(&state, term) else {
+                return (state, None);
+            };
+            values.push(pair);
+        } else if let EvalExprFrame::Enter(TermExpr::Apply { constructor, args }) = frame {
+            stack.push(EvalExprFrame::Apply {
+                constructor: constructor.as_str(),
+                arity: args.len(),
+            });
+            for arg in args.iter().rev() {
+                stack.push(EvalExprFrame::Enter(arg));
+            }
+        } else if let EvalExprFrame::Apply { constructor, arity } = frame {
+            let (next_state, is_ok) = charge_action_step(state);
+            state = next_state;
+            if !is_ok || values.len() < arity {
+                return (state, None);
+            }
+            let start = values.len().saturating_sub(arity);
+            let drained: Vec<(mneme_core::Value, crate::EpistemicStatus)> =
+                values.drain(start..).collect();
+            let (next_state, result) = apply_eval_node(state, constructor, drained);
+            state = next_state;
+            let Some(pair) = result else {
+                return (state, None);
+            };
+            values.push(pair);
+        }
+    }
+    let final_val = if values.len() == 1 {
+        values.pop()
+    } else {
+        None
+    };
+    (state, final_val)
 }
 
 fn would_merge(
@@ -653,6 +1903,7 @@ pub(crate) struct RebuildInput<'a> {
     pub lattice_specs: &'a std::collections::BTreeMap<String, LatticeMerge>,
     pub stratum_rebuild_rounds: u64,
     pub max_rebuild_rounds: u64,
+    pub max_unions: u64,
     pub max_supports: usize,
     pub max_intervals: u64,
     pub remaining_steps: u64,
@@ -663,17 +1914,19 @@ pub(crate) struct RebuildOutput {
     pub eclasses: EClassTable,
     pub facts: std::collections::BTreeMap<String, crate::engine::FactStore>,
     pub round_deltas: std::collections::BTreeMap<String, crate::engine::FactStore>,
+    pub changed_predicates: std::collections::BTreeSet<String>,
     pub stratum_rebuild_rounds: u64,
     pub stored_rows: u64,
     pub steps: u64,
     pub is_support_truncated: bool,
     pub is_timeout: bool,
     pub is_round_limit_hit: bool,
+    pub is_union_limit_hit: bool,
     pub outcome: RebuildOutcome,
 }
 
-/// Run metered congruence closure (`rebuild`) across materialized tables and
-/// `FactTrie`s whenever new unions or lattice-headed rows arrived in a round.
+/// Run metered congruence closure (`rebuild`) across algebraic e-nodes, materialized tables,
+/// and `FactTrie`s whenever new unions or lattice-headed rows arrived in a round.
 pub(crate) fn rebuild_step(input: RebuildInput<'_>) -> RebuildOutput {
     let is_unions_dirty = input.eclasses.is_dirty();
     let is_lattice_dirty = input
@@ -699,30 +1952,89 @@ fn passthrough_rebuild(
         eclasses: input.eclasses,
         facts: input.facts,
         round_deltas: input.round_deltas,
+        changed_predicates: std::collections::BTreeSet::new(),
         stratum_rebuild_rounds: input.stratum_rebuild_rounds,
         stored_rows,
         steps: 0,
         is_support_truncated: false,
         is_timeout: false,
         is_round_limit_hit,
+        is_union_limit_hit: false,
         outcome,
     }
 }
 
 fn execute_rebuild_pass(input: RebuildInput<'_>, is_unions_dirty: bool) -> RebuildOutput {
     let next_stratum_rounds = input.stratum_rebuild_rounds.saturating_add(1);
-    let eclasses = input.eclasses.into_prepared_for_rebuild();
+    let remaining_rounds = input
+        .max_rebuild_rounds
+        .saturating_sub(input.stratum_rebuild_rounds)
+        .max(1);
+    let cong = rebuild_enodes_congruence(EnodeCongruenceInput {
+        eclasses: input.eclasses,
+        max_unions: input.max_unions,
+        max_passes: remaining_rounds,
+        remaining_steps: input.remaining_steps,
+    });
+    if cong.is_timeout || cong.is_union_limit_hit || cong.is_round_limit_hit {
+        return RebuildOutput {
+            eclasses: cong.eclasses,
+            stored_rows: count_stored_rows(&input.facts),
+            facts: input.facts,
+            round_deltas: input.round_deltas,
+            changed_predicates: std::collections::BTreeSet::new(),
+            stratum_rebuild_rounds: next_stratum_rounds,
+            steps: cong.steps,
+            is_support_truncated: false,
+            is_timeout: cong.is_timeout,
+            is_round_limit_hit: cong.is_round_limit_hit,
+            is_union_limit_hit: cong.is_union_limit_hit,
+            outcome: RebuildOutcome::LimitReached,
+        };
+    }
+    let eclasses = cong.eclasses.into_prepared_for_rebuild();
+    rebuild_all_predicates(AllPredicatesRebuildInput {
+        eclasses,
+        facts: input.facts,
+        round_deltas: input.round_deltas,
+        lattice_specs: input.lattice_specs,
+        next_stratum_rounds,
+        is_unions_dirty: is_unions_dirty || cong.is_merged,
+        is_prior_changed: cong.is_merged,
+        prior_steps: cong.steps,
+        max_supports: input.max_supports,
+        max_intervals: input.max_intervals,
+        remaining_steps: input.remaining_steps,
+    })
+}
+
+struct AllPredicatesRebuildInput<'a> {
+    eclasses: EClassTable,
+    facts: std::collections::BTreeMap<String, crate::engine::FactStore>,
+    round_deltas: std::collections::BTreeMap<String, crate::engine::FactStore>,
+    lattice_specs: &'a std::collections::BTreeMap<String, LatticeMerge>,
+    next_stratum_rounds: u64,
+    is_unions_dirty: bool,
+    is_prior_changed: bool,
+    prior_steps: u64,
+    max_supports: usize,
+    max_intervals: u64,
+    remaining_steps: u64,
+}
+
+fn rebuild_all_predicates(input: AllPredicatesRebuildInput<'_>) -> RebuildOutput {
     let mut facts = input.facts;
     let mut round_deltas = input.round_deltas;
+    let mut changed_predicates = std::collections::BTreeSet::new();
     let predicates: Vec<String> = facts.keys().cloned().collect();
-    let mut is_any_changed = false;
-    let mut steps = 0_u64;
+    let mut steps = input.prior_steps;
+    let mut is_any_changed = input.is_prior_changed;
     let mut is_support_truncated = false;
     let mut is_timeout = false;
 
     for predicate in predicates {
         let lattice = input.lattice_specs.get(&predicate).copied();
-        if !is_unions_dirty && lattice.is_none() {
+        if !input.is_unions_dirty && lattice.is_none() {
             continue;
         }
         let Some(store) = facts.remove(&predicate) else {
@@ -731,7 +2043,7 @@ fn execute_rebuild_pass(input: RebuildInput<'_>, is_unions_dirty: bool) -> Rebui
         let pred_result = rebuild_predicate_store(PredicateRebuildArgs {
             store,
             lattice,
-            eclasses: &eclasses,
+            eclasses: &input.eclasses,
             max_supports: input.max_supports,
             max_intervals: input.max_intervals,
             remaining_steps: input.remaining_steps.saturating_sub(steps),
@@ -740,6 +2052,7 @@ fn execute_rebuild_pass(input: RebuildInput<'_>, is_unions_dirty: bool) -> Rebui
         is_support_truncated = is_support_truncated || pred_result.is_support_truncated;
         if pred_result.is_changed {
             is_any_changed = true;
+            changed_predicates.insert(predicate.clone());
             round_deltas = record_predicate_deltas(
                 round_deltas,
                 &predicate,
@@ -763,15 +2076,17 @@ fn execute_rebuild_pass(input: RebuildInput<'_>, is_unions_dirty: bool) -> Rebui
         RebuildOutcome::Unchanged
     };
     RebuildOutput {
-        eclasses,
+        eclasses: input.eclasses,
         facts,
         round_deltas,
-        stratum_rebuild_rounds: next_stratum_rounds,
+        changed_predicates,
+        stratum_rebuild_rounds: input.next_stratum_rounds,
         stored_rows,
         steps,
         is_support_truncated,
         is_timeout,
         is_round_limit_hit: false,
+        is_union_limit_hit: false,
         outcome,
     }
 }
@@ -1350,6 +2665,410 @@ fn merge_fact_data(
         target.supports.push(support);
     }
     Some((target, bounded.steps, is_truncated))
+}
+
+pub(crate) struct RebuildRoundStatus {
+    pub round_deltas: std::collections::BTreeMap<String, crate::engine::FactStore>,
+    pub changed_predicates: std::collections::BTreeSet<String>,
+    pub stratum_rebuild_rounds: u64,
+    pub is_changed: bool,
+}
+
+pub(crate) fn run_rebuild_round(
+    evaluation: &mut crate::engine::Evaluation<'_>,
+    prev_delta: std::collections::BTreeMap<String, crate::engine::FactStore>,
+    lattice_specs: &std::collections::BTreeMap<String, LatticeMerge>,
+    rebuild_rounds: u64,
+) -> RebuildRoundStatus {
+    let r = rebuild_step(RebuildInput {
+        eclasses: std::mem::take(&mut evaluation.eclasses),
+        facts: std::mem::take(&mut evaluation.facts),
+        round_deltas: prev_delta,
+        lattice_specs,
+        stratum_rebuild_rounds: rebuild_rounds,
+        max_rebuild_rounds: evaluation.egraph_config.max_rebuild_rounds,
+        max_unions: evaluation.egraph_config.max_unions,
+        max_supports: evaluation.budget.limits.max_supports_per_fact,
+        max_intervals: evaluation.budget.max_intervals_per_fact,
+        remaining_steps: evaluation.budget.remaining_steps(),
+    });
+    evaluation.eclasses = r.eclasses;
+    evaluation.facts = r.facts;
+    evaluation.budget.stored_rows = r.stored_rows;
+    evaluation.budget.support_truncated |= r.is_support_truncated;
+    let is_changed = if r.steps > 0 && !evaluation.budget.charge(r.steps) {
+        false
+    } else if r.is_timeout {
+        evaluation.budget.stop(crate::ExecutionStatus::Timeout);
+        false
+    } else if r.is_round_limit_hit || r.is_union_limit_hit {
+        evaluation.budget.stop(crate::ExecutionStatus::Partial);
+        false
+    } else {
+        r.outcome == RebuildOutcome::Changed
+    };
+    RebuildRoundStatus {
+        round_deltas: r.round_deltas,
+        changed_predicates: r.changed_predicates,
+        stratum_rebuild_rounds: r.stratum_rebuild_rounds,
+        is_changed,
+    }
+}
+
+/// Output of one incremental e-graph maintenance step for [`crate::ReplSession`].
+pub(crate) struct IncrementalEGraphResult {
+    pub build_facts: crate::engine::BuildFacts,
+    pub touched_predicates: std::collections::BTreeSet<String>,
+    pub is_proposed_upgraded: bool,
+}
+
+/// Parameters for monotone incremental e-graph evaluation after adding a rule.
+pub(crate) struct IncrementalEGraphRuleRequest<'a> {
+    pub bundle: &'a crate::RuleBundle,
+    pub program: &'a crate::RuleProgram,
+    pub context: &'a crate::BuildContext,
+    pub limits: &'a crate::Limits,
+    pub kept_facts: std::collections::BTreeMap<String, crate::engine::FactStore>,
+    pub initial_eclasses: EClassTable,
+    pub seed_rule_ids: &'a std::collections::BTreeSet<String>,
+    pub negation_semantics: crate::NegationSemantics,
+    pub at: Option<mneme_core::Timestamp>,
+    pub start: std::time::Instant,
+}
+
+/// Incrementally evaluate newly added rule(s) over existing canonical facts and `eclasses`,
+/// running congruence closure only when new unions or lattice deltas arrive.
+pub(crate) fn evaluate_incremental_rule_change(
+    base: &crate::engine::BaseSnapshot,
+    request: IncrementalEGraphRuleRequest<'_>,
+) -> IncrementalEGraphResult {
+    let IncrementalEGraphRuleRequest {
+        bundle,
+        program,
+        context,
+        limits,
+        kept_facts,
+        initial_eclasses,
+        seed_rule_ids,
+        negation_semantics,
+        at,
+        start,
+    } = request;
+    let prev_eclasses_snapshot = if initial_eclasses.proposed_unions() > 0 {
+        Some(initial_eclasses.clone())
+    } else {
+        None
+    };
+    let prev_acc_unions = initial_eclasses.accepted_unions();
+    let mut evaluation =
+        crate::engine::build_incremental_evaluation(crate::engine::IncrementalEvalSetup {
+            base,
+            bundle,
+            context,
+            limits,
+            facts: kept_facts,
+            eclasses: initial_eclasses,
+            negation_semantics,
+            initial_work: 0,
+            at,
+            start,
+        });
+    let strata = group_rules_by_stratum(bundle, &program.strata);
+    crate::engine::update_derived_coverage(&mut evaluation);
+    let touched_predicates = crate::engine::evaluate_strata_incremental(
+        &mut evaluation,
+        &strata,
+        std::collections::BTreeMap::new(),
+        Some(seed_rule_ids),
+    );
+    crate::engine::update_derived_coverage(&mut evaluation);
+    let is_proposed_upgraded = prev_eclasses_snapshot.as_ref().is_some_and(|prev| {
+        evaluation.eclasses.accepted_unions() > prev_acc_unions
+            && did_promote_proposed_union(prev, &evaluation.eclasses)
+    });
+    let build_facts = crate::engine::finalize_incremental_build_facts(evaluation);
+    IncrementalEGraphResult {
+        build_facts,
+        touched_predicates,
+        is_proposed_upgraded,
+    }
+}
+
+/// Parameters for monotone incremental e-graph advance on base fact additions.
+pub(crate) struct IncrementalEGraphAdvanceRequest<'a> {
+    pub bundle: &'a crate::RuleBundle,
+    pub program: &'a crate::RuleProgram,
+    pub context: &'a crate::BuildContext,
+    pub limits: &'a crate::Limits,
+    pub current_facts: std::collections::BTreeMap<String, crate::engine::FactStore>,
+    pub initial_eclasses: EClassTable,
+    pub base_deltas:
+        &'a std::collections::BTreeMap<String, crate::zset::EpistemicZSet<crate::engine::FactKey>>,
+    pub negation_semantics: crate::NegationSemantics,
+    pub initial_work: u64,
+    pub at: Option<mneme_core::Timestamp>,
+    pub start: std::time::Instant,
+}
+
+/// Incrementally propagate monotone base fact additions through an existing e-graph and
+/// derived relations using semi-naive delta evaluation and on-demand congruence closure.
+pub(crate) fn evaluate_incremental_advance(
+    next_base: &crate::engine::BaseSnapshot,
+    request: IncrementalEGraphAdvanceRequest<'_>,
+) -> IncrementalEGraphResult {
+    let IncrementalEGraphAdvanceRequest {
+        bundle,
+        program,
+        context,
+        limits,
+        current_facts,
+        initial_eclasses,
+        base_deltas,
+        negation_semantics,
+        initial_work,
+        at,
+        start,
+    } = request;
+    let prev_eclasses_snapshot = if initial_eclasses.proposed_unions() > 0 {
+        Some(initial_eclasses.clone())
+    } else {
+        None
+    };
+    let prev_acc_unions = initial_eclasses.accepted_unions();
+    let mut evaluation =
+        crate::engine::build_incremental_evaluation(crate::engine::IncrementalEvalSetup {
+            base: next_base,
+            bundle,
+            context,
+            limits,
+            facts: current_facts,
+            eclasses: initial_eclasses,
+            negation_semantics,
+            initial_work,
+            at,
+            start,
+        });
+    let (next_eval, initial_delta, is_proposed_demoted) =
+        apply_monotone_base_deltas(evaluation, next_base, base_deltas);
+    evaluation = next_eval;
+    let strata = group_rules_by_stratum(bundle, &program.strata);
+    crate::engine::update_derived_coverage(&mut evaluation);
+    let touched_predicates =
+        crate::engine::evaluate_strata_incremental(&mut evaluation, &strata, initial_delta, None);
+    crate::engine::update_derived_coverage(&mut evaluation);
+    let is_proposed_upgraded = is_proposed_demoted
+        || prev_eclasses_snapshot.as_ref().is_some_and(|prev| {
+            evaluation.eclasses.accepted_unions() > prev_acc_unions
+                && did_promote_proposed_union(prev, &evaluation.eclasses)
+        });
+    let build_facts = crate::engine::finalize_incremental_build_facts(evaluation);
+    IncrementalEGraphResult {
+        build_facts,
+        touched_predicates,
+        is_proposed_upgraded,
+    }
+}
+
+/// Parameters for non-monotone e-graph recomputation while preserving independent derived predicates.
+pub(crate) struct EGraphRecomputeRequest<'a> {
+    pub bundle: &'a crate::RuleBundle,
+    pub program: &'a crate::RuleProgram,
+    pub context: &'a crate::BuildContext,
+    pub limits: &'a crate::Limits,
+    pub kept_facts: std::collections::BTreeMap<String, crate::engine::FactStore>,
+    pub recompute_predicates: &'a std::collections::BTreeSet<String>,
+    pub negation_semantics: crate::NegationSemantics,
+    pub initial_work: u64,
+    pub at: Option<mneme_core::Timestamp>,
+    pub start: std::time::Instant,
+}
+
+/// Reset `eclasses` and recompute `recompute_predicates` from fresh uncanonicalized base facts
+/// while keeping independent derived predicates cached.
+pub(crate) fn evaluate_incremental_recompute(
+    base: &crate::engine::BaseSnapshot,
+    request: EGraphRecomputeRequest<'_>,
+) -> crate::engine::BuildFacts {
+    let EGraphRecomputeRequest {
+        bundle,
+        program,
+        context,
+        limits,
+        kept_facts,
+        recompute_predicates,
+        negation_semantics,
+        initial_work,
+        at,
+        start,
+    } = request;
+    let mut evaluation =
+        crate::engine::build_incremental_evaluation(crate::engine::IncrementalEvalSetup {
+            base,
+            bundle,
+            context,
+            limits,
+            facts: kept_facts,
+            eclasses: EClassTable::new(),
+            negation_semantics,
+            initial_work,
+            at,
+            start,
+        });
+    let mut strata: std::collections::BTreeMap<usize, Vec<&crate::Rule>> =
+        std::collections::BTreeMap::new();
+    for rule in &bundle.rules {
+        if recompute_predicates.contains(&rule.head.predicate) {
+            let stratum = program
+                .strata
+                .get(&rule.head.predicate)
+                .copied()
+                .unwrap_or(0);
+            strata.entry(stratum).or_default().push(rule);
+        }
+    }
+    crate::engine::update_derived_coverage(&mut evaluation);
+    crate::engine::evaluate_strata(&mut evaluation, &strata);
+    crate::engine::update_derived_coverage(&mut evaluation);
+    crate::engine::finalize_incremental_build_facts(evaluation)
+}
+
+fn group_rules_by_stratum<'a>(
+    bundle: &'a crate::RuleBundle,
+    rule_strata: &std::collections::BTreeMap<String, usize>,
+) -> std::collections::BTreeMap<usize, Vec<&'a crate::Rule>> {
+    let mut strata: std::collections::BTreeMap<usize, Vec<&crate::Rule>> =
+        std::collections::BTreeMap::new();
+    for rule in &bundle.rules {
+        let stratum = rule_strata.get(&rule.head.predicate).copied().unwrap_or(0);
+        strata.entry(stratum).or_default().push(rule);
+    }
+    strata
+}
+
+fn apply_monotone_base_deltas<'a>(
+    mut evaluation: crate::engine::Evaluation<'a>,
+    next_base: &crate::engine::BaseSnapshot,
+    base_deltas: &std::collections::BTreeMap<
+        String,
+        crate::zset::EpistemicZSet<crate::engine::FactKey>,
+    >,
+) -> (
+    crate::engine::Evaluation<'a>,
+    std::collections::BTreeMap<String, crate::engine::FactStore>,
+    bool,
+) {
+    let mut initial_delta: std::collections::BTreeMap<String, crate::engine::FactStore> =
+        std::collections::BTreeMap::new();
+    let mut is_proposed_demoted = false;
+    for (predicate, delta_zset) in base_deltas {
+        let Some(base_store) = next_base.facts.get(predicate) else {
+            continue;
+        };
+        for (key, weight) in delta_zset.iter() {
+            if !weight.is_active() {
+                continue;
+            }
+            let Some(data) = base_store.rows.get(key) else {
+                continue;
+            };
+            if !evaluation.budget.charge(1) {
+                return (evaluation, initial_delta, is_proposed_demoted);
+            }
+            if data.epistemic == crate::EpistemicStatus::Accepted {
+                let (_, canon_epi) = evaluation.eclasses.canonicalize_tuple(key);
+                if canon_epi == crate::EpistemicStatus::Proposed {
+                    is_proposed_demoted = true;
+                }
+            }
+            let store = evaluation.facts.remove(predicate).unwrap_or_default();
+            let bounds = MergeBounds {
+                max_supports: evaluation.budget.limits.max_supports_per_fact,
+                max_intervals: evaluation.budget.max_intervals_per_fact,
+                remaining_steps: evaluation.budget.remaining_steps(),
+            };
+            let inserted =
+                into_canonicalized_row(store, &evaluation.eclasses, key, data.clone(), bounds);
+            evaluation.facts.insert(predicate.clone(), inserted.store);
+            let Some((canon_key, canon_data)) = inserted.inserted_row else {
+                evaluation.budget.stop(crate::ExecutionStatus::Timeout);
+                return (evaluation, initial_delta, is_proposed_demoted);
+            };
+            if inserted.steps > 0 && !evaluation.budget.charge(inserted.steps) {
+                return (evaluation, initial_delta, is_proposed_demoted);
+            }
+            evaluation.budget.support_truncated |= inserted.is_truncated;
+            initial_delta
+                .entry(predicate.clone())
+                .or_default()
+                .rows
+                .insert(canon_key, canon_data);
+        }
+    }
+    (evaluation, initial_delta, is_proposed_demoted)
+}
+
+fn did_promote_proposed_union(prev: &EClassTable, next: &EClassTable) -> bool {
+    for members in next.accepted_classes().values() {
+        let mut iter = members.iter();
+        let Some(first) = iter.next() else {
+            continue;
+        };
+        for member in iter {
+            if !prev.are_equivalent_accepted(first, member)
+                && prev.are_equivalent_proposed(first, member)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct CanonicalInsertOutput {
+    store: crate::engine::FactStore,
+    inserted_row: Option<(crate::engine::FactKey, crate::FactData)>,
+    steps: u64,
+    is_truncated: bool,
+}
+
+fn into_canonicalized_row(
+    mut store: crate::engine::FactStore,
+    eclasses: &EClassTable,
+    key: &crate::engine::FactKey,
+    mut data: crate::FactData,
+    bounds: MergeBounds,
+) -> CanonicalInsertOutput {
+    let (canon_key, canon_epistemic) = eclasses.canonicalize_tuple(key);
+    if canon_epistemic == crate::EpistemicStatus::Proposed {
+        data = demote_fact_data_to_proposed(data);
+    }
+    store.indexes.clear();
+    store.tries.clear();
+    if let Some(existing) = store.rows.remove(&canon_key) {
+        let Some((merged, steps, is_truncated)) = merge_fact_data(existing, data, bounds) else {
+            return CanonicalInsertOutput {
+                store,
+                inserted_row: None,
+                steps: 0,
+                is_truncated: false,
+            };
+        };
+        store.rows.insert(canon_key.clone(), merged.clone());
+        CanonicalInsertOutput {
+            store,
+            inserted_row: Some((canon_key, merged)),
+            steps,
+            is_truncated,
+        }
+    } else {
+        store.rows.insert(canon_key.clone(), data.clone());
+        CanonicalInsertOutput {
+            store,
+            inserted_row: Some((canon_key, data)),
+            steps: 0,
+            is_truncated: false,
+        }
+    }
 }
 
 #[cfg(test)]

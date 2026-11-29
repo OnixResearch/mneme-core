@@ -638,8 +638,12 @@ fn validate_rule_variables(
         .aggregate
         .as_ref()
         .map(|(_, output)| output.as_str());
+    let action_bound = action_bound_vars(rule);
     for variable in head_vars(&rule.head) {
         if aggregate_output.is_some_and(|output| output == variable) {
+            continue;
+        }
+        if action_bound.contains(&variable) {
             continue;
         }
         if !analysis.positive_vars.contains(&variable) {
@@ -675,11 +679,99 @@ fn validate_rule_variables(
     }
 }
 
+fn action_bound_vars(rule: &crate::Rule) -> std::collections::BTreeSet<String> {
+    let mut vars = std::collections::BTreeSet::new();
+    for action in &rule.actions {
+        if let crate::Action::Make {
+            bind: Some(name), ..
+        } = action
+            && !name.trim().is_empty()
+        {
+            vars.insert(name.clone());
+        }
+    }
+    vars
+}
+
+const MAX_TERM_EXPR_VISIT: usize = 4_096;
+
+fn validate_term_expr(
+    expr: &crate::TermExpr,
+    start_depth: u32,
+    available_vars: &std::collections::BTreeSet<String>,
+    rule_id: &str,
+    mut diagnostics: Vec<crate::RuleDiagnostic>,
+) -> Vec<crate::RuleDiagnostic> {
+    let mut stack: Vec<(&crate::TermExpr, u32)> = Vec::with_capacity(32);
+    stack.push((expr, start_depth));
+    let rule_name = rule_id.to_owned();
+    for _ in 0..MAX_TERM_EXPR_VISIT {
+        let Some((node, depth)) = stack.pop() else {
+            break;
+        };
+        if depth > crate::MAX_TERM_EXPR_DEPTH {
+            diagnostics.push(depth_diagnostic(&rule_name));
+            continue;
+        }
+        if let crate::TermExpr::Leaf(term) = node {
+            if let Some(variable) = term_var(term)
+                && !available_vars.contains(&variable)
+            {
+                diagnostics.push(unsafe_expr_var_diagnostic(&rule_name, &variable));
+            }
+        } else if let crate::TermExpr::Apply { constructor, args } = node {
+            if constructor.trim().is_empty() {
+                diagnostics.push(diag(
+                    "invalid-constructor",
+                    Some(rule_name.clone()),
+                    "e-graph constructor name must not be empty",
+                ));
+            }
+            let next_depth = depth.saturating_add(1);
+            if next_depth > crate::MAX_TERM_EXPR_DEPTH {
+                diagnostics.push(depth_diagnostic(&rule_name));
+                continue;
+            }
+            for arg in args.iter().rev() {
+                stack.push((arg, next_depth));
+            }
+        }
+    }
+    diagnostics
+}
+
+fn depth_diagnostic(rule_name: &str) -> crate::RuleDiagnostic {
+    diag(
+        "term-expr-depth",
+        Some(rule_name.to_owned()),
+        format!(
+            "term expression nesting depth exceeds maximum {}",
+            crate::MAX_TERM_EXPR_DEPTH
+        ),
+    )
+}
+
+fn unsafe_expr_var_diagnostic(rule_name: &str, variable: &str) -> crate::RuleDiagnostic {
+    diag(
+        "unsafe-action-variable",
+        Some(rule_name.to_owned()),
+        format!("action expression variable {variable:?} is not positively bound"),
+    )
+}
+
+fn unsafe_union_var_diagnostic(rule_name: &str, variable: &str) -> crate::RuleDiagnostic {
+    diag(
+        "unsafe-action-variable",
+        Some(rule_name.to_owned()),
+        format!("union action variable {variable:?} is not positively bound"),
+    )
+}
+
 fn validate_rule_egraph(
     rule: &crate::Rule,
     analysis: &RuleBodyAnalysis,
 ) -> Vec<crate::RuleDiagnostic> {
-    let max_diags = rule.actions.len().saturating_mul(2).saturating_add(4);
+    let max_diags = rule.actions.len().saturating_mul(4).saturating_add(4);
     let mut diagnostics = Vec::with_capacity(max_diags);
     if !rule.actions.is_empty() && analysis.aggregate.is_some() {
         diagnostics.push(diag(
@@ -688,19 +780,12 @@ fn validate_rule_egraph(
             "e-graph actions cannot be combined with an aggregate literal",
         ));
     }
+    let mut available_vars = analysis.positive_vars.clone();
     for action in &rule.actions {
-        let crate::Action::Union { left, right } = action;
-        for term in [left, right] {
-            if let Some(variable) = term_var(term)
-                && !analysis.positive_vars.contains(&variable)
-            {
-                diagnostics.push(diag(
-                    "unsafe-action-variable",
-                    Some(rule.id.clone()),
-                    format!("union action variable {variable:?} is not positively bound"),
-                ));
-            }
-        }
+        let (next_vars, next_diags) =
+            validate_one_action(action, available_vars, &rule.id, diagnostics);
+        available_vars = next_vars;
+        diagnostics = next_diags;
     }
     if let Some(merge) = rule.lattice_merge {
         if rule.is_union_only() {
@@ -732,6 +817,58 @@ fn validate_rule_egraph(
         }
     }
     diagnostics
+}
+
+fn validate_one_action(
+    action: &crate::Action,
+    mut available_vars: std::collections::BTreeSet<String>,
+    rule_id: &str,
+    mut diagnostics: Vec<crate::RuleDiagnostic>,
+) -> (
+    std::collections::BTreeSet<String>,
+    Vec<crate::RuleDiagnostic>,
+) {
+    if let crate::Action::Union { left, right } = action {
+        let rule_name = rule_id.to_owned();
+        for term in [left, right] {
+            if let Some(variable) = term_var(term)
+                && !available_vars.contains(&variable)
+            {
+                diagnostics.push(unsafe_union_var_diagnostic(&rule_name, &variable));
+            }
+        }
+    } else if let crate::Action::UnionExpr { left, right } = action {
+        diagnostics = validate_term_expr(left, 0, &available_vars, rule_id, diagnostics);
+        diagnostics = validate_term_expr(right, 0, &available_vars, rule_id, diagnostics);
+    } else if let crate::Action::Make {
+        constructor,
+        args,
+        bind,
+    } = action
+    {
+        if constructor.trim().is_empty() {
+            diagnostics.push(diag(
+                "invalid-constructor",
+                Some(rule_id.to_owned()),
+                "make action constructor name must not be empty",
+            ));
+        }
+        for arg in args {
+            diagnostics = validate_term_expr(arg, 1, &available_vars, rule_id, diagnostics);
+        }
+        if let Some(name) = bind {
+            if name.trim().is_empty() {
+                diagnostics.push(diag(
+                    "invalid-make-bind",
+                    Some(rule_id.to_owned()),
+                    "make action bind variable must not be empty",
+                ));
+            } else {
+                available_vars.insert(name.clone());
+            }
+        }
+    }
+    (available_vars, diagnostics)
 }
 
 fn validate_lattice_merge_consistency(bundle: &crate::RuleBundle) -> Vec<crate::RuleDiagnostic> {
@@ -1158,14 +1295,7 @@ fn rule_value(rule: &crate::Rule) -> mneme_core::Value {
         mneme_core::Value::sequence(rule.body.iter().map(literal_value).collect()),
     ];
     if !rule.actions.is_empty() || rule.lattice_merge.is_some() {
-        let actions = rule
-            .actions
-            .iter()
-            .map(|action| {
-                let crate::Action::Union { left, right } = action;
-                mneme_core::Value::record_named("union", vec![term_value(left), term_value(right)])
-            })
-            .collect();
+        let actions = rule.actions.iter().map(action_value).collect();
         fields.push(mneme_core::Value::sequence(actions));
         let merge_val = match rule.lattice_merge {
             Some(merge) => mneme_core::Value::record_named(
@@ -1180,6 +1310,84 @@ fn rule_value(rule: &crate::Rule) -> mneme_core::Value {
         fields.push(merge_val);
     }
     mneme_core::Value::record_named("datalog-rule", fields)
+}
+
+fn action_value(action: &crate::Action) -> mneme_core::Value {
+    if let crate::Action::Union { left, right } = action {
+        mneme_core::Value::record_named("union", vec![term_value(left), term_value(right)])
+    } else if let crate::Action::UnionExpr { left, right } = action {
+        mneme_core::Value::record_named(
+            "union-expr",
+            vec![term_expr_value(left), term_expr_value(right)],
+        )
+    } else if let crate::Action::Make {
+        constructor,
+        args,
+        bind,
+    } = action
+    {
+        let bind_val = match bind {
+            Some(name) => mneme_core::Value::string(name.clone()),
+            None => mneme_core::Value::symbol("none"),
+        };
+        mneme_core::Value::record_named(
+            "make",
+            vec![
+                mneme_core::Value::string(constructor.clone()),
+                mneme_core::Value::sequence(args.iter().map(term_expr_value).collect()),
+                bind_val,
+            ],
+        )
+    } else {
+        mneme_core::Value::symbol("unknown")
+    }
+}
+
+enum EncodeExprFrame<'a> {
+    Enter(&'a crate::TermExpr),
+    Apply { constructor: &'a str, arity: usize },
+}
+
+fn encode_apply_value(constructor: &str, arg_vals: Vec<mneme_core::Value>) -> mneme_core::Value {
+    mneme_core::Value::record_named(
+        "expr-apply",
+        vec![
+            mneme_core::Value::string(constructor.to_owned()),
+            mneme_core::Value::sequence(arg_vals),
+        ],
+    )
+}
+
+fn term_expr_value(root: &crate::TermExpr) -> mneme_core::Value {
+    let mut stack = Vec::with_capacity(32);
+    let mut values: Vec<mneme_core::Value> = Vec::with_capacity(32);
+    stack.push(EncodeExprFrame::Enter(root));
+    for _ in 0..MAX_TERM_EXPR_VISIT {
+        let Some(frame) = stack.pop() else {
+            break;
+        };
+        if let EncodeExprFrame::Enter(crate::TermExpr::Leaf(term)) = frame {
+            values.push(mneme_core::Value::record_named(
+                "expr-leaf",
+                vec![term_value(term)],
+            ));
+        } else if let EncodeExprFrame::Enter(crate::TermExpr::Apply { constructor, args }) = frame {
+            stack.push(EncodeExprFrame::Apply {
+                constructor: constructor.as_str(),
+                arity: args.len(),
+            });
+            for arg in args.iter().rev() {
+                stack.push(EncodeExprFrame::Enter(arg));
+            }
+        } else if let EncodeExprFrame::Apply { constructor, arity } = frame {
+            let start = values.len().saturating_sub(arity);
+            let arg_vals: Vec<mneme_core::Value> = values.drain(start..).collect();
+            values.push(encode_apply_value(constructor, arg_vals));
+        }
+    }
+    values
+        .pop()
+        .unwrap_or_else(|| mneme_core::Value::symbol("unknown"))
 }
 
 fn atom_value(atom: &crate::Atom) -> mneme_core::Value {
