@@ -631,30 +631,32 @@ impl EClassTable {
         right: &mneme_core::Value,
         epistemic: crate::EpistemicStatus,
     ) -> (Self, UnionStatus) {
-        if epistemic == crate::EpistemicStatus::Rejected {
-            return (self, UnionStatus::Unchanged);
-        }
-        if epistemic == crate::EpistemicStatus::Accepted {
-            let (next_acc, acc_status) = self.accepted.into_union(left, right);
-            let (next_prop, prop_status) = self.proposed.into_union(left, right);
-            self.accepted = next_acc;
-            self.proposed = next_prop;
-            if acc_status == UnionStatus::Merged {
-                self.accepted_unions = self.accepted_unions.saturating_add(1);
+        match mneme_kernel::egraph::union_stratum(epistemic.to_kernel()) {
+            mneme_kernel::egraph::EGraphStratum::Inactive => (self, UnionStatus::Unchanged),
+            mneme_kernel::egraph::EGraphStratum::AcceptedOnly => {
+                let (next_acc, acc_status) = self.accepted.into_union(left, right);
+                let (next_prop, prop_status) = self.proposed.into_union(left, right);
+                self.accepted = next_acc;
+                self.proposed = next_prop;
+                if acc_status == UnionStatus::Merged {
+                    self.accepted_unions = self.accepted_unions.saturating_add(1);
+                }
+                if acc_status == UnionStatus::Merged || prop_status == UnionStatus::Merged {
+                    self.is_dirty = true;
+                    return (self, UnionStatus::Merged);
+                }
+                (self, UnionStatus::Unchanged)
             }
-            if acc_status == UnionStatus::Merged || prop_status == UnionStatus::Merged {
-                self.is_dirty = true;
-                return (self, UnionStatus::Merged);
+            mneme_kernel::egraph::EGraphStratum::ProposedOverlay => {
+                let (next_prop, prop_status) = self.proposed.into_union(left, right);
+                self.proposed = next_prop;
+                if prop_status == UnionStatus::Merged {
+                    self.proposed_unions = self.proposed_unions.saturating_add(1);
+                    self.is_dirty = true;
+                }
+                (self, prop_status)
             }
-            return (self, UnionStatus::Unchanged);
         }
-        let (next_prop, prop_status) = self.proposed.into_union(left, right);
-        self.proposed = next_prop;
-        if prop_status == UnionStatus::Merged {
-            self.proposed_unions = self.proposed_unions.saturating_add(1);
-            self.is_dirty = true;
-        }
-        (self, prop_status)
     }
 
     /// Canonical representative in the strict `Accepted` tier.
@@ -678,11 +680,14 @@ impl EClassTable {
     ) -> (&'a mneme_core::Value, crate::EpistemicStatus) {
         let accepted_rep = self.accepted.find_ref(value);
         let proposed_rep = self.proposed.find_ref(value);
-        let epistemic = if accepted_rep == proposed_rep {
-            crate::EpistemicStatus::Accepted
-        } else {
-            crate::EpistemicStatus::Proposed
-        };
+        let proposed_marker = u64::from(accepted_rep != proposed_rep);
+        let epistemic = crate::EpistemicStatus::from_kernel(
+            mneme_kernel::egraph::classify_canonicalization_status(
+                mneme_kernel::epistemic::EpistemicStatus::Accepted,
+                0,
+                proposed_marker,
+            ),
+        );
         (proposed_rep, epistemic)
     }
 
@@ -1230,7 +1235,12 @@ struct ExtractCandidate {
 }
 
 fn is_better_candidate(cand: &ExtractCandidate, current: &ExtractCandidate) -> bool {
-    (cand.cost, &cand.sexp) < (current.cost, &current.sexp)
+    let (cand_tie, cur_tie) = match cand.sexp.cmp(&current.sexp) {
+        std::cmp::Ordering::Less => (0_u64, 1_u64),
+        std::cmp::Ordering::Equal => (0_u64, 0_u64),
+        std::cmp::Ordering::Greater => (1_u64, 0_u64),
+    };
+    mneme_kernel::egraph::is_strictly_better_extraction(cand.cost, cand_tie, current.cost, cur_tie)
 }
 
 fn extract_from_table(
