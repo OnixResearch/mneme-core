@@ -3788,6 +3788,241 @@ def contraction.node_next_grounded
       contraction.node_next_grounded_loop node edges premises grounded false
         0#usize
 
+/-- [mneme_kernel::egraph::EGraphStratum]
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 25:0-32:1
+    Visibility: public -/
+@[discriminant isize]
+inductive egraph.EGraphStratum where
+| AcceptedOnly : egraph.EGraphStratum
+| ProposedOverlay : egraph.EGraphStratum
+| Inactive : egraph.EGraphStratum
+
+/-- [mneme_kernel::egraph::{impl core::clone::Clone for mneme_kernel::egraph::EGraphStratum}::clone]:
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 22:9-22:14
+    Visibility: public -/
+def egraph.EGraphStratum.Insts.CoreCloneClone.clone
+  (self : egraph.EGraphStratum) : Result egraph.EGraphStratum := do
+  ok self
+
+/-- Trait implementation: [mneme_kernel::egraph::{impl core::clone::Clone for mneme_kernel::egraph::EGraphStratum}]
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 22:9-22:14 -/
+@[reducible]
+def egraph.EGraphStratum.Insts.CoreCloneClone : core.clone.Clone
+  egraph.EGraphStratum := {
+  clone := egraph.EGraphStratum.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [mneme_kernel::egraph::{impl core::marker::Copy for mneme_kernel::egraph::EGraphStratum}]
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 22:16-22:20 -/
+@[reducible]
+def egraph.EGraphStratum.Insts.CoreMarkerCopy : core.marker.Copy
+  egraph.EGraphStratum := {
+  cloneInst := egraph.EGraphStratum.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [mneme_kernel::egraph::{impl core::marker::StructuralPartialEq for mneme_kernel::egraph::EGraphStratum}]
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 22:22-22:31 -/
+@[reducible]
+def egraph.EGraphStratum.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq egraph.EGraphStratum := {
+}
+
+/-- [mneme_kernel::egraph::{impl core::cmp::PartialEq<mneme_kernel::egraph::EGraphStratum> for mneme_kernel::egraph::EGraphStratum}::eq]:
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 22:22-22:31
+    Visibility: public -/
+def egraph.EGraphStratum.Insts.CoreCmpPartialEqEGraphStratum.eq
+  (self : egraph.EGraphStratum) (other : egraph.EGraphStratum) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [mneme_kernel::egraph::{impl core::cmp::PartialEq<mneme_kernel::egraph::EGraphStratum> for mneme_kernel::egraph::EGraphStratum}]
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 22:22-22:31 -/
+@[reducible]
+impl_def egraph.EGraphStratum.Insts.CoreCmpPartialEqEGraphStratum :
+  core.cmp.PartialEq egraph.EGraphStratum egraph.EGraphStratum := {
+  eq := egraph.EGraphStratum.Insts.CoreCmpPartialEqEGraphStratum.eq
+  ne := core.cmp.PartialEq.ne.trait_default
+    egraph.EGraphStratum.Insts.CoreCmpPartialEqEGraphStratum
+}
+
+/-- [mneme_kernel::egraph::{impl core::cmp::Eq for mneme_kernel::egraph::EGraphStratum}::assert_fields_are_eq]:
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 22:33-22:35
+    Visibility: public -/
+def egraph.EGraphStratum.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : egraph.EGraphStratum) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [mneme_kernel::egraph::{impl core::cmp::Eq for mneme_kernel::egraph::EGraphStratum}]
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 22:33-22:35 -/
+@[reducible]
+def egraph.EGraphStratum.Insts.CoreCmpEq : core.cmp.Eq egraph.EGraphStratum
+  := {
+  partialEqInst := egraph.EGraphStratum.Insts.CoreCmpPartialEqEGraphStratum
+  assert_fields_are_eq :=
+    egraph.EGraphStratum.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [mneme_kernel::egraph::ArgEdgeTier]
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 37:0-42:1
+    Visibility: public -/
+@[discriminant isize]
+inductive egraph.ArgEdgeTier where
+| AcceptedOnly : egraph.ArgEdgeTier
+| ProposedOverlay : egraph.ArgEdgeTier
+
+/-- [mneme_kernel::egraph::{impl core::clone::Clone for mneme_kernel::egraph::ArgEdgeTier}::clone]:
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 35:9-35:14
+    Visibility: public -/
+def egraph.ArgEdgeTier.Insts.CoreCloneClone.clone
+  (self : egraph.ArgEdgeTier) : Result egraph.ArgEdgeTier := do
+  ok self
+
+/-- Trait implementation: [mneme_kernel::egraph::{impl core::clone::Clone for mneme_kernel::egraph::ArgEdgeTier}]
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 35:9-35:14 -/
+@[reducible]
+def egraph.ArgEdgeTier.Insts.CoreCloneClone : core.clone.Clone
+  egraph.ArgEdgeTier := {
+  clone := egraph.ArgEdgeTier.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [mneme_kernel::egraph::{impl core::marker::Copy for mneme_kernel::egraph::ArgEdgeTier}]
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 35:16-35:20 -/
+@[reducible]
+def egraph.ArgEdgeTier.Insts.CoreMarkerCopy : core.marker.Copy
+  egraph.ArgEdgeTier := {
+  cloneInst := egraph.ArgEdgeTier.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [mneme_kernel::egraph::{impl core::marker::StructuralPartialEq for mneme_kernel::egraph::ArgEdgeTier}]
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 35:22-35:31 -/
+@[reducible]
+def egraph.ArgEdgeTier.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq egraph.ArgEdgeTier := {
+}
+
+/-- [mneme_kernel::egraph::{impl core::cmp::PartialEq<mneme_kernel::egraph::ArgEdgeTier> for mneme_kernel::egraph::ArgEdgeTier}::eq]:
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 35:22-35:31
+    Visibility: public -/
+def egraph.ArgEdgeTier.Insts.CoreCmpPartialEqArgEdgeTier.eq
+  (self : egraph.ArgEdgeTier) (other : egraph.ArgEdgeTier) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [mneme_kernel::egraph::{impl core::cmp::PartialEq<mneme_kernel::egraph::ArgEdgeTier> for mneme_kernel::egraph::ArgEdgeTier}]
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 35:22-35:31 -/
+@[reducible]
+impl_def egraph.ArgEdgeTier.Insts.CoreCmpPartialEqArgEdgeTier :
+  core.cmp.PartialEq egraph.ArgEdgeTier egraph.ArgEdgeTier := {
+  eq := egraph.ArgEdgeTier.Insts.CoreCmpPartialEqArgEdgeTier.eq
+  ne := core.cmp.PartialEq.ne.trait_default
+    egraph.ArgEdgeTier.Insts.CoreCmpPartialEqArgEdgeTier
+}
+
+/-- [mneme_kernel::egraph::{impl core::cmp::Eq for mneme_kernel::egraph::ArgEdgeTier}::assert_fields_are_eq]:
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 35:33-35:35
+    Visibility: public -/
+def egraph.ArgEdgeTier.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : egraph.ArgEdgeTier) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [mneme_kernel::egraph::{impl core::cmp::Eq for mneme_kernel::egraph::ArgEdgeTier}]
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 35:33-35:35 -/
+@[reducible]
+def egraph.ArgEdgeTier.Insts.CoreCmpEq : core.cmp.Eq egraph.ArgEdgeTier := {
+  partialEqInst := egraph.ArgEdgeTier.Insts.CoreCmpPartialEqArgEdgeTier
+  assert_fields_are_eq :=
+    egraph.ArgEdgeTier.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [mneme_kernel::egraph::KernelLatticeOp]
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 48:0-53:1
+    Visibility: public -/
+@[discriminant isize]
+inductive egraph.KernelLatticeOp where
+| Max : egraph.KernelLatticeOp
+| Min : egraph.KernelLatticeOp
+
+/-- [mneme_kernel::egraph::{impl core::clone::Clone for mneme_kernel::egraph::KernelLatticeOp}::clone]:
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 45:9-45:14
+    Visibility: public -/
+def egraph.KernelLatticeOp.Insts.CoreCloneClone.clone
+  (self : egraph.KernelLatticeOp) : Result egraph.KernelLatticeOp := do
+  ok self
+
+/-- Trait implementation: [mneme_kernel::egraph::{impl core::clone::Clone for mneme_kernel::egraph::KernelLatticeOp}]
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 45:9-45:14 -/
+@[reducible]
+def egraph.KernelLatticeOp.Insts.CoreCloneClone : core.clone.Clone
+  egraph.KernelLatticeOp := {
+  clone := egraph.KernelLatticeOp.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [mneme_kernel::egraph::{impl core::marker::Copy for mneme_kernel::egraph::KernelLatticeOp}]
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 45:16-45:20 -/
+@[reducible]
+def egraph.KernelLatticeOp.Insts.CoreMarkerCopy : core.marker.Copy
+  egraph.KernelLatticeOp := {
+  cloneInst := egraph.KernelLatticeOp.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [mneme_kernel::egraph::{impl core::marker::StructuralPartialEq for mneme_kernel::egraph::KernelLatticeOp}]
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 45:22-45:31 -/
+@[reducible]
+def egraph.KernelLatticeOp.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq egraph.KernelLatticeOp := {
+}
+
+/-- [mneme_kernel::egraph::{impl core::cmp::PartialEq<mneme_kernel::egraph::KernelLatticeOp> for mneme_kernel::egraph::KernelLatticeOp}::eq]:
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 45:22-45:31
+    Visibility: public -/
+def egraph.KernelLatticeOp.Insts.CoreCmpPartialEqKernelLatticeOp.eq
+  (self : egraph.KernelLatticeOp) (other : egraph.KernelLatticeOp) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [mneme_kernel::egraph::{impl core::cmp::PartialEq<mneme_kernel::egraph::KernelLatticeOp> for mneme_kernel::egraph::KernelLatticeOp}]
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 45:22-45:31 -/
+@[reducible]
+impl_def egraph.KernelLatticeOp.Insts.CoreCmpPartialEqKernelLatticeOp :
+  core.cmp.PartialEq egraph.KernelLatticeOp egraph.KernelLatticeOp := {
+  eq := egraph.KernelLatticeOp.Insts.CoreCmpPartialEqKernelLatticeOp.eq
+  ne := core.cmp.PartialEq.ne.trait_default
+    egraph.KernelLatticeOp.Insts.CoreCmpPartialEqKernelLatticeOp
+}
+
+/-- [mneme_kernel::egraph::{impl core::cmp::Eq for mneme_kernel::egraph::KernelLatticeOp}::assert_fields_are_eq]:
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 45:33-45:35
+    Visibility: public -/
+def egraph.KernelLatticeOp.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : egraph.KernelLatticeOp) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [mneme_kernel::egraph::{impl core::cmp::Eq for mneme_kernel::egraph::KernelLatticeOp}]
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 45:33-45:35 -/
+@[reducible]
+def egraph.KernelLatticeOp.Insts.CoreCmpEq : core.cmp.Eq egraph.KernelLatticeOp
+  := {
+  partialEqInst := egraph.KernelLatticeOp.Insts.CoreCmpPartialEqKernelLatticeOp
+  assert_fields_are_eq :=
+    egraph.KernelLatticeOp.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [mneme_kernel::egraph::canonical_pair_rep]:
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 56:0-58:1
+    Visibility: public -/
+def egraph.canonical_pair_rep
+  (left : Std.U64) (right : Std.U64) : Result Std.U64 := do
+  if left <= right
+  then ok left
+  else ok right
+
 /-- [mneme_kernel::epistemic::EpistemicStatus]
     Source: 'crates/mneme-kernel/src/epistemic.rs', lines 16:0-23:1
     Visibility: public -/
@@ -3796,6 +4031,129 @@ inductive epistemic.EpistemicStatus where
 | Rejected : epistemic.EpistemicStatus
 | Proposed : epistemic.EpistemicStatus
 | Accepted : epistemic.EpistemicStatus
+
+/-- [mneme_kernel::egraph::union_stratum]:
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 61:0-67:1
+    Visibility: public -/
+def egraph.union_stratum
+  (rule_status : epistemic.EpistemicStatus) : Result egraph.EGraphStratum := do
+  match rule_status with
+  | epistemic.EpistemicStatus.Rejected => ok egraph.EGraphStratum.Inactive
+  | epistemic.EpistemicStatus.Proposed =>
+    ok egraph.EGraphStratum.ProposedOverlay
+  | epistemic.EpistemicStatus.Accepted => ok egraph.EGraphStratum.AcceptedOnly
+
+/-- [mneme_kernel::egraph::classify_canonicalization_status]:
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 76:0-88:1
+    Visibility: public -/
+def egraph.classify_canonicalization_status
+  (base : epistemic.EpistemicStatus) (accepted_rep : Std.U64)
+  (proposed_rep : Std.U64) :
+  Result epistemic.EpistemicStatus
+  := do
+  let b ←
+    match base with
+    | epistemic.EpistemicStatus.Rejected => ok true
+    | epistemic.EpistemicStatus.Proposed => ok false
+    | epistemic.EpistemicStatus.Accepted => ok false
+  if b
+  then ok epistemic.EpistemicStatus.Rejected
+  else
+    if accepted_rep != proposed_rep
+    then ok epistemic.EpistemicStatus.Proposed
+    else ok base
+
+/-- [mneme_kernel::epistemic::rank]:
+    Source: 'crates/mneme-kernel/src/epistemic.rs', lines 26:0-32:1
+    Visibility: public -/
+def epistemic.rank (status : epistemic.EpistemicStatus) : Result Std.U8 := do
+  match status with
+  | epistemic.EpistemicStatus.Rejected => ok 0#u8
+  | epistemic.EpistemicStatus.Proposed => ok 1#u8
+  | epistemic.EpistemicStatus.Accepted => ok 2#u8
+
+/-- [mneme_kernel::epistemic::join]:
+    Source: 'crates/mneme-kernel/src/epistemic.rs', lines 35:0-41:1
+    Visibility: public -/
+def epistemic.join
+  (left : epistemic.EpistemicStatus) (right : epistemic.EpistemicStatus) :
+  Result epistemic.EpistemicStatus
+  := do
+  let i ← epistemic.rank left
+  let i1 ← epistemic.rank right
+  if i <= i1
+  then ok left
+  else ok right
+
+/-- [mneme_kernel::egraph::enode_congruence_status]:
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 96:0-112:1
+    Visibility: public -/
+def egraph.enode_congruence_status
+  (left_status : epistemic.EpistemicStatus)
+  (right_status : epistemic.EpistemicStatus)
+  (arg_edge_tier : egraph.ArgEdgeTier) :
+  Result epistemic.EpistemicStatus
+  := do
+  let combined ← epistemic.join left_status right_status
+  match arg_edge_tier with
+  | egraph.ArgEdgeTier.AcceptedOnly => ok combined
+  | egraph.ArgEdgeTier.ProposedOverlay =>
+    let b ←
+      match combined with
+      | epistemic.EpistemicStatus.Rejected => ok false
+      | epistemic.EpistemicStatus.Proposed => ok false
+      | epistemic.EpistemicStatus.Accepted => ok true
+    if b
+    then ok epistemic.EpistemicStatus.Proposed
+    else ok combined
+
+/-- [mneme_kernel::egraph::lattice_join_u64]:
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 115:0-132:1
+    Visibility: public -/
+def egraph.lattice_join_u64
+  (op : egraph.KernelLatticeOp) (left : Std.U64) (right : Std.U64) :
+  Result Std.U64
+  := do
+  match op with
+  | egraph.KernelLatticeOp.Max => if left >= right
+                                  then ok left
+                                  else ok right
+  | egraph.KernelLatticeOp.Min => if left <= right
+                                  then ok left
+                                  else ok right
+
+/-- [mneme_kernel::egraph::lattice_join_mask]:
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 135:0-137:1
+    Visibility: public -/
+def egraph.lattice_join_mask
+  (left : Std.U64) (right : Std.U64) : Result Std.U64 := do
+  ok (left ||| right)
+
+/-- [mneme_kernel::egraph::is_strictly_better_extraction]:
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 142:0-149:1
+    Visibility: public -/
+def egraph.is_strictly_better_extraction
+  (cand_cost : Std.U64) (cand_tie : Std.U64) (best_cost : Std.U64)
+  (best_tie : Std.U64) :
+  Result Bool
+  := do
+  if cand_cost < best_cost
+  then ok true
+  else if cand_cost = best_cost
+       then ok (cand_tie < best_tie)
+       else ok false
+
+/-- [mneme_kernel::egraph::can_apply_egraph_step]:
+    Source: 'crates/mneme-kernel/src/egraph.rs', lines 153:0-160:1
+    Visibility: public -/
+def egraph.can_apply_egraph_step
+  (current_rounds : Std.U64) (max_rounds : Std.U64) (current_unions : Std.U64)
+  (max_unions : Std.U64) :
+  Result Bool
+  := do
+  if current_rounds < max_rounds
+  then ok (current_unions < max_unions)
+  else ok false
 
 /-- [mneme_kernel::epistemic::{impl core::clone::Clone for mneme_kernel::epistemic::EpistemicStatus}::clone]:
     Source: 'crates/mneme-kernel/src/epistemic.rs', lines 14:9-14:14
@@ -3865,28 +4223,6 @@ def epistemic.EpistemicStatus.Insts.CoreCmpEq : core.cmp.Eq
   assert_fields_are_eq :=
     epistemic.EpistemicStatus.Insts.CoreCmpEq.assert_fields_are_eq
 }
-
-/-- [mneme_kernel::epistemic::rank]:
-    Source: 'crates/mneme-kernel/src/epistemic.rs', lines 26:0-32:1
-    Visibility: public -/
-def epistemic.rank (status : epistemic.EpistemicStatus) : Result Std.U8 := do
-  match status with
-  | epistemic.EpistemicStatus.Rejected => ok 0#u8
-  | epistemic.EpistemicStatus.Proposed => ok 1#u8
-  | epistemic.EpistemicStatus.Accepted => ok 2#u8
-
-/-- [mneme_kernel::epistemic::join]:
-    Source: 'crates/mneme-kernel/src/epistemic.rs', lines 35:0-41:1
-    Visibility: public -/
-def epistemic.join
-  (left : epistemic.EpistemicStatus) (right : epistemic.EpistemicStatus) :
-  Result epistemic.EpistemicStatus
-  := do
-  let i ← epistemic.rank left
-  let i1 ← epistemic.rank right
-  if i <= i1
-  then ok left
-  else ok right
 
 /-- [mneme_kernel::epistemic::union]:
     Source: 'crates/mneme-kernel/src/epistemic.rs', lines 44:0-50:1
