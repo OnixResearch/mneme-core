@@ -10,7 +10,7 @@
     "profile_hash": "b3:3626937a7bdf613d21682ea7d0c423f2a9387cd44f26e6984f3464ce8b2b4854",
     "config_hash": "b3:d1ceee4051a80362ca0827d08b581c0cc8796f9555a326407b9e22ecf3c7d654"
   },
-  "baseline_hash": "b3:67ed96bd7a92c9c18a30fb62d426694c479a4a01eeb3861d000f7bb920572196",
+  "baseline_hash": "b3:db01ed9d5bc501b9e07006b97f5fb7cd393d9d8973a28ca5fa90f82831af378f",
   "findings": [
     {
       "stable_id": "b3:01828c60290532bb",
@@ -33,7 +33,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1482,
+      "line": 1542,
       "column": 24,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -46,7 +46,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 1973,
+      "line": 2026,
       "column": 30,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -59,7 +59,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 1389,
+      "line": 1400,
       "column": 25,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -85,7 +85,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/ivm.rs",
-      "line": 1216,
+      "line": 1218,
       "column": 30,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -137,7 +137,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 4522,
+      "line": 4590,
       "column": 18,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -182,6 +182,19 @@
       "crate_name": "mneme_datalog"
     },
     {
+      "stable_id": "b3:1d0425c40685bced",
+      "semantic_id": "b3:1d0425c40685bced",
+      "identity_status": "computed",
+      "lint": "mutating_input_in_pure",
+      "group": "tigerstyle::purity",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/egraph.rs",
+      "line": 2688,
+      "column": 17,
+      "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
+      "crate_name": "mneme_datalog"
+    },
+    {
       "stable_id": "b3:2191cc2d34bb6760",
       "semantic_id": "b3:2191cc2d34bb6760",
       "identity_status": "computed",
@@ -189,7 +202,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 1692,
+      "line": 1703,
       "column": 26,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -202,7 +215,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 376,
+      "line": 382,
       "column": 12,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -215,9 +228,22 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/egraph.rs",
-      "line": 160,
+      "line": 452,
       "column": 18,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:231418e2d9a1356f",
+      "semantic_id": "b3:231418e2d9a1356f",
+      "identity_status": "computed",
+      "lint": "type_accumulation",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/lib.rs",
+      "line": 1,
+      "column": 1,
+      "message": "module exposes 98 public items (limit: 12) — split unrelated public surface into focused modules",
       "crate_name": "mneme_datalog"
     },
     {
@@ -241,7 +267,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/ivm.rs",
-      "line": 2432,
+      "line": 2434,
       "column": 11,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -280,7 +306,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/ivm.rs",
-      "line": 1906,
+      "line": 1908,
       "column": 21,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -293,22 +319,9 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/egraph.rs",
-      "line": 314,
+      "line": 618,
       "column": 9,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
-      "crate_name": "mneme_datalog"
-    },
-    {
-      "stable_id": "b3:300447a3eee1e6bd",
-      "semantic_id": "b3:300447a3eee1e6bd",
-      "identity_status": "computed",
-      "lint": "type_accumulation",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1,
-      "column": 1,
-      "message": "module exposes 87 public items (limit: 12) — split unrelated public surface into focused modules",
       "crate_name": "mneme_datalog"
     },
     {
@@ -332,7 +345,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1956,
+      "line": 2016,
       "column": 9,
       "message": "core scope constructs concrete type `mneme_store::WorkspaceConfig`; inject the dependency through a port or capability",
       "crate_name": "mneme_datalog"
@@ -345,7 +358,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/repl.rs",
-      "line": 538,
+      "line": 856,
       "column": 17,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "mneme_datalog"
@@ -358,7 +371,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 685,
+      "line": 696,
       "column": 17,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -397,7 +410,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/ivm.rs",
-      "line": 963,
+      "line": 965,
       "column": 13,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -436,7 +449,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 1580,
+      "line": 1591,
       "column": 30,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -462,7 +475,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/ivm.rs",
-      "line": 2230,
+      "line": 2232,
       "column": 12,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -475,7 +488,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/repl.rs",
-      "line": 99,
+      "line": 125,
       "column": 13,
       "message": "boolean binding `requested_was_head` should have a predicate prefix",
       "crate_name": "mneme_datalog"
@@ -501,7 +514,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 2422,
+      "line": 2475,
       "column": 9,
       "message": "same-crate enum `engine::PlanStep` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_datalog"
@@ -546,19 +559,6 @@
       "crate_name": "mneme_datalog"
     },
     {
-      "stable_id": "b3:50b52eba0f405b8e",
-      "semantic_id": "b3:50b52eba0f405b8e",
-      "identity_status": "computed",
-      "lint": "bool_naming",
-      "group": "tigerstyle::naming",
-      "severity": "warning",
-      "file": "crates/mneme-datalog/src/repl.rs",
-      "line": 1018,
-      "column": 17,
-      "message": "boolean binding `added` should have a predicate prefix",
-      "crate_name": "mneme_datalog"
-    },
-    {
       "stable_id": "b3:514e4b67eafcd956",
       "semantic_id": "b3:514e4b67eafcd956",
       "identity_status": "computed",
@@ -579,7 +579,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1471,
+      "line": 1531,
       "column": 18,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -592,9 +592,22 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 190,
+      "line": 219,
       "column": 24,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:540c95aa73dc1db7",
+      "semantic_id": "b3:540c95aa73dc1db7",
+      "identity_status": "computed",
+      "lint": "module_file_count",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/egraph.rs",
+      "line": 1,
+      "column": 1,
+      "message": "module directory `crates/mneme-datalog/src` contains 12 Rust source files (limit: 7)",
       "crate_name": "mneme_datalog"
     },
     {
@@ -605,7 +618,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1410,
+      "line": 1470,
       "column": 16,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -618,7 +631,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 3536,
+      "line": 3619,
       "column": 5,
       "message": "same-crate enum `Literal` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_datalog"
@@ -631,7 +644,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/repl.rs",
-      "line": 989,
+      "line": 1478,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "mneme_datalog"
@@ -657,7 +670,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 713,
+      "line": 724,
       "column": 29,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -670,7 +683,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/rules.rs",
-      "line": 1209,
+      "line": 1417,
       "column": 5,
       "message": "same-crate enum `Literal` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_datalog"
@@ -683,7 +696,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/repl.rs",
-      "line": 152,
+      "line": 178,
       "column": 21,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -696,7 +709,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 4113,
+      "line": 4181,
       "column": 12,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -709,7 +722,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/repl.rs",
-      "line": 93,
+      "line": 119,
       "column": 20,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -722,7 +735,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/repl.rs",
-      "line": 792,
+      "line": 1280,
       "column": 53,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -735,7 +748,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/repl.rs",
-      "line": 199,
+      "line": 226,
       "column": 25,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -748,7 +761,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/repl.rs",
-      "line": 239,
+      "line": 273,
       "column": 20,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -761,7 +774,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 513,
+      "line": 562,
       "column": 1,
       "message": "core scope owns interior mutability; prefer explicit state transitions or shell-owned synchronization",
       "crate_name": "mneme_datalog"
@@ -774,7 +787,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 744,
+      "line": 755,
       "column": 61,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -787,7 +800,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1406,
+      "line": 1466,
       "column": 26,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -800,7 +813,7 @@
       "group": "tigerstyle::performance",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 1286,
+      "line": 1297,
       "column": 27,
       "message": "String allocation constructor runs inside a loop",
       "crate_name": "mneme_datalog"
@@ -813,7 +826,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1213,
+      "line": 1273,
       "column": 28,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -839,7 +852,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 3695,
+      "line": 3778,
       "column": 11,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -865,7 +878,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/ivm.rs",
-      "line": 2059,
+      "line": 2061,
       "column": 5,
       "message": "same-crate enum `CoverageStatus` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_datalog"
@@ -878,7 +891,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/repl.rs",
-      "line": 325,
+      "line": 375,
       "column": 13,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "mneme_datalog"
@@ -891,7 +904,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 1505,
+      "line": 1516,
       "column": 11,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -917,7 +930,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 2070,
+      "line": 2123,
       "column": 9,
       "message": "same-crate enum `Literal` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_datalog"
@@ -930,7 +943,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/ivm.rs",
-      "line": 2559,
+      "line": 2561,
       "column": 12,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -943,7 +956,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/ivm.rs",
-      "line": 2019,
+      "line": 2021,
       "column": 12,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -956,7 +969,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 2324,
+      "line": 2377,
       "column": 5,
       "message": "same-crate enum `Literal` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_datalog"
@@ -982,7 +995,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/ivm.rs",
-      "line": 1567,
+      "line": 1569,
       "column": 16,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -1008,7 +1021,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/ivm.rs",
-      "line": 2073,
+      "line": 2075,
       "column": 9,
       "message": "same-crate enum `Literal` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_datalog"
@@ -1021,7 +1034,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 2111,
+      "line": 2164,
       "column": 53,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -1060,7 +1073,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/ivm.rs",
-      "line": 2394,
+      "line": 2396,
       "column": 26,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -1092,6 +1105,19 @@
       "crate_name": "mneme_datalog"
     },
     {
+      "stable_id": "b3:8fc533f3d39e71ea",
+      "semantic_id": "b3:8fc533f3d39e71ea",
+      "identity_status": "computed",
+      "lint": "too_many_parameters",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/lib.rs",
+      "line": 330,
+      "column": 5,
+      "message": "function has 6 parameters (limit: 5) — consider an options struct",
+      "crate_name": "mneme_datalog"
+    },
+    {
       "stable_id": "b3:93487bc28a606dc6",
       "semantic_id": "b3:93487bc28a606dc6",
       "identity_status": "computed",
@@ -1112,7 +1138,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 2742,
+      "line": 2825,
       "column": 16,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -1138,7 +1164,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1102,
+      "line": 1162,
       "column": 18,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -1177,7 +1203,7 @@
       "group": "tigerstyle::performance",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 697,
+      "line": 708,
       "column": 21,
       "message": "String allocation constructor runs inside a loop",
       "crate_name": "mneme_datalog"
@@ -1190,7 +1216,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/repl.rs",
-      "line": 281,
+      "line": 315,
       "column": 35,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -1203,7 +1229,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/ivm.rs",
-      "line": 2278,
+      "line": 2280,
       "column": 14,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -1255,7 +1281,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 1653,
+      "line": 1664,
       "column": 29,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -1268,7 +1294,7 @@
       "group": "tigerstyle::performance",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 694,
+      "line": 705,
       "column": 36,
       "message": "String allocation constructor runs inside a loop",
       "crate_name": "mneme_datalog"
@@ -1281,7 +1307,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/ivm.rs",
-      "line": 751,
+      "line": 753,
       "column": 12,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -1294,7 +1320,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 2537,
+      "line": 2590,
       "column": 76,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -1307,7 +1333,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/ivm.rs",
-      "line": 2410,
+      "line": 2412,
       "column": 23,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -1333,7 +1359,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 2142,
+      "line": 2195,
       "column": 13,
       "message": "catch-all `_` on enum match returns deny value — new variants will be silently handled",
       "crate_name": "mneme_datalog"
@@ -1372,7 +1398,7 @@
       "group": "tigerstyle::performance",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/repl.rs",
-      "line": 989,
+      "line": 1478,
       "column": 36,
       "message": "String allocation constructor runs inside a loop",
       "crate_name": "mneme_datalog"
@@ -1385,7 +1411,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 1603,
+      "line": 1614,
       "column": 27,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -1398,7 +1424,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/ivm.rs",
-      "line": 1334,
+      "line": 1336,
       "column": 20,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -1411,7 +1437,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 1046,
+      "line": 1057,
       "column": 9,
       "message": "foreign enum `mneme_core::Reference` uses a `_` catch-all arm; handle new variants explicitly or document the fallback",
       "crate_name": "mneme_datalog"
@@ -1450,7 +1476,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 3962,
+      "line": 4045,
       "column": 17,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -1463,22 +1489,9 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 4399,
+      "line": 4467,
       "column": 20,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
-      "crate_name": "mneme_datalog"
-    },
-    {
-      "stable_id": "b3:c0ea9cb202e0fb72",
-      "semantic_id": "b3:c0ea9cb202e0fb72",
-      "identity_status": "computed",
-      "lint": "bool_naming",
-      "group": "tigerstyle::naming",
-      "severity": "warning",
-      "file": "crates/mneme-datalog/src/repl.rs",
-      "line": 1023,
-      "column": 17,
-      "message": "boolean binding `depends` should have a predicate prefix",
       "crate_name": "mneme_datalog"
     },
     {
@@ -1489,7 +1502,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 2794,
+      "line": 2877,
       "column": 13,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -1528,7 +1541,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 2135,
+      "line": 2188,
       "column": 15,
       "message": "function `plan_rule_body` is 73 lines (limit: 70)",
       "crate_name": "mneme_datalog"
@@ -1560,6 +1573,19 @@
       "crate_name": "datalog"
     },
     {
+      "stable_id": "b3:c6f7b8197d070ceb",
+      "semantic_id": "b3:c6f7b8197d070ceb",
+      "identity_status": "computed",
+      "lint": "mutating_input_in_pure",
+      "group": "tigerstyle::purity",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/engine.rs",
+      "line": 3594,
+      "column": 51,
+      "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
+      "crate_name": "mneme_datalog"
+    },
+    {
       "stable_id": "b3:c7420937ebcf084f",
       "semantic_id": "b3:c7420937ebcf084f",
       "identity_status": "computed",
@@ -1580,7 +1606,7 @@
       "group": "tigerstyle::performance",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/repl.rs",
-      "line": 990,
+      "line": 1479,
       "column": 37,
       "message": "String allocation constructor runs inside a loop",
       "crate_name": "mneme_datalog"
@@ -1632,7 +1658,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 2287,
+      "line": 2340,
       "column": 17,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -1645,7 +1671,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 4886,
+      "line": 4954,
       "column": 17,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -1684,7 +1710,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1725,
+      "line": 1785,
       "column": 17,
       "message": "same-crate enum `Literal` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_datalog"
@@ -1697,47 +1723,8 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 3795,
+      "line": 3878,
       "column": 19,
-      "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
-      "crate_name": "mneme_datalog"
-    },
-    {
-      "stable_id": "b3:dfb9ac727e9db964",
-      "semantic_id": "b3:dfb9ac727e9db964",
-      "identity_status": "computed",
-      "lint": "module_file_count",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "crates/mneme-datalog/src/egraph.rs",
-      "line": 1,
-      "column": 1,
-      "message": "module directory `crates/mneme-datalog/src` contains 12 Rust source files (limit: 7)",
-      "crate_name": "mneme_datalog"
-    },
-    {
-      "stable_id": "b3:e17901db12d3da90",
-      "semantic_id": "b3:e17901db12d3da90",
-      "identity_status": "computed",
-      "lint": "bool_naming",
-      "group": "tigerstyle::naming",
-      "severity": "warning",
-      "file": "crates/mneme-datalog/src/repl.rs",
-      "line": 218,
-      "column": 13,
-      "message": "boolean binding `still_derived` should have a predicate prefix",
-      "crate_name": "mneme_datalog"
-    },
-    {
-      "stable_id": "b3:e228d4eeb6467df7",
-      "semantic_id": "b3:e228d4eeb6467df7",
-      "identity_status": "computed",
-      "lint": "mutating_input_in_pure",
-      "group": "tigerstyle::purity",
-      "severity": "warning",
-      "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 3511,
-      "column": 40,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
     },
@@ -1775,9 +1762,22 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 4243,
+      "line": 4311,
       "column": 13,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:e734e71ef36ab5dd",
+      "semantic_id": "b3:e734e71ef36ab5dd",
+      "identity_status": "computed",
+      "lint": "excessive_file_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/engine.rs",
+      "line": 1,
+      "column": 1,
+      "message": "source file is 5044 lines (limit: 5000)",
       "crate_name": "mneme_datalog"
     },
     {
@@ -1788,22 +1788,9 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 4758,
+      "line": 4826,
       "column": 13,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
-      "crate_name": "mneme_datalog"
-    },
-    {
-      "stable_id": "b3:e8bf2b9901a82658",
-      "semantic_id": "b3:e8bf2b9901a82658",
-      "identity_status": "computed",
-      "lint": "fragile_exhaustive_enum_match",
-      "group": "tigerstyle::safety",
-      "severity": "warning",
-      "file": "crates/mneme-datalog/src/repl.rs",
-      "line": 1023,
-      "column": 58,
-      "message": "same-crate enum `Literal` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_datalog"
     },
     {
@@ -1814,7 +1801,7 @@
       "group": "tigerstyle::performance",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/repl.rs",
-      "line": 323,
+      "line": 373,
       "column": 45,
       "message": "String allocation constructor runs inside a loop",
       "crate_name": "mneme_datalog"
@@ -1827,7 +1814,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1573,
+      "line": 1633,
       "column": 21,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -1866,7 +1853,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 4226,
+      "line": 4294,
       "column": 16,
       "message": "core scope constructs concrete type `mneme_core::SnapshotIndex`; inject the dependency through a port or capability",
       "crate_name": "mneme_datalog"
@@ -1898,6 +1885,19 @@
       "crate_name": "mneme_datalog"
     },
     {
+      "stable_id": "b3:f4487a6bd1043170",
+      "semantic_id": "b3:f4487a6bd1043170",
+      "identity_status": "computed",
+      "lint": "type_accumulation",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/lib.rs",
+      "line": 89,
+      "column": 1,
+      "message": "module exposes 22 public items (limit: 12) — split unrelated public surface into focused modules",
+      "crate_name": "mneme_datalog"
+    },
+    {
       "stable_id": "b3:f62383dd7ff36947",
       "semantic_id": "b3:f62383dd7ff36947",
       "identity_status": "computed",
@@ -1905,7 +1905,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/engine.rs",
-      "line": 1441,
+      "line": 1452,
       "column": 12,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -1931,7 +1931,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/ivm.rs",
-      "line": 1306,
+      "line": 1308,
       "column": 21,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -1944,7 +1944,7 @@
       "group": "tigerstyle::performance",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/repl.rs",
-      "line": 1065,
+      "line": 1537,
       "column": 54,
       "message": "String allocation constructor runs inside a loop",
       "crate_name": "mneme_datalog"
@@ -1957,7 +1957,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 757,
+      "line": 817,
       "column": 1,
       "message": "core scope owns interior mutability; prefer explicit state transitions or shell-owned synchronization",
       "crate_name": "mneme_datalog"

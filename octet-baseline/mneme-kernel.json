@@ -10,7 +10,7 @@
     "profile_hash": "b3:a6bcf2f3a7565ef4016fdfeb8d758f5806d6678a3206b8357f46404eafe3df41",
     "config_hash": "b3:fb92952d4b5deb1436fb2332f5ffd83e1bc34aa0e1376dbe17a874fa755d9102"
   },
-  "baseline_hash": "b3:b63f56ba97d5d84f71f1024d1da4a0244e104a863d1f53f2e37654505c18e2e8",
+  "baseline_hash": "b3:293894f75e70a4ed5a48934d77e5ad1e8d47cb4936f28b34c4f1e338c5c7a9ef",
   "findings": [
     {
       "stable_id": "b3:039e2a51f9321a27",
@@ -101,19 +101,6 @@
       "line": 153,
       "column": 5,
       "message": "same-crate enum `temporal::Validity` is matched exhaustively without a fallback; adding a variant will force this site to change",
-      "crate_name": "mneme_kernel"
-    },
-    {
-      "stable_id": "b3:265e8e0b7ddacf1e",
-      "semantic_id": "b3:265e8e0b7ddacf1e",
-      "identity_status": "computed",
-      "lint": "type_accumulation",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "crates/mneme-kernel/src/lib.rs",
-      "line": 52,
-      "column": 1,
-      "message": "module exposes 13 public items (limit: 12) — split unrelated public surface into focused modules",
       "crate_name": "mneme_kernel"
     },
     {
@@ -299,19 +286,6 @@
       "crate_name": "mneme_kernel"
     },
     {
-      "stable_id": "b3:4c1370fc3893e091",
-      "semantic_id": "b3:4c1370fc3893e091",
-      "identity_status": "computed",
-      "lint": "type_accumulation",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "crates/mneme-kernel/src/lib.rs",
-      "line": 58,
-      "column": 1,
-      "message": "module exposes 26 public items (limit: 12) — split unrelated public surface into focused modules",
-      "crate_name": "mneme_kernel"
-    },
-    {
       "stable_id": "b3:59ed627bbc639b4e",
       "semantic_id": "b3:59ed627bbc639b4e",
       "identity_status": "computed",
@@ -401,19 +375,6 @@
       "column": 27,
       "message": "non-trait import `scope_subset` hides the owner path; prefer the qualified path at the use site",
       "crate_name": "kernel"
-    },
-    {
-      "stable_id": "b3:758ec9904ad02353",
-      "semantic_id": "b3:758ec9904ad02353",
-      "identity_status": "computed",
-      "lint": "type_accumulation",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "crates/mneme-kernel/src/lib.rs",
-      "line": 41,
-      "column": 1,
-      "message": "module exposes 16 public items (limit: 12) — split unrelated public surface into focused modules",
-      "crate_name": "mneme_kernel"
     },
     {
       "stable_id": "b3:77eac1afd77a7384",
@@ -689,19 +650,6 @@
       "crate_name": "mneme_kernel"
     },
     {
-      "stable_id": "b3:c605d172aba66056",
-      "semantic_id": "b3:c605d172aba66056",
-      "identity_status": "computed",
-      "lint": "type_accumulation",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "crates/mneme-kernel/src/lib.rs",
-      "line": 40,
-      "column": 1,
-      "message": "module exposes 13 public items (limit: 12) — split unrelated public surface into focused modules",
-      "crate_name": "mneme_kernel"
-    },
-    {
       "stable_id": "b3:c7f647a2118749ad",
       "semantic_id": "b3:c7f647a2118749ad",
       "identity_status": "computed",
@@ -804,19 +752,6 @@
       "column": 79,
       "message": "non-trait import `authority_attenuates` hides the owner path; prefer the qualified path at the use site",
       "crate_name": "kernel"
-    },
-    {
-      "stable_id": "b3:e49a813d68801dac",
-      "semantic_id": "b3:e49a813d68801dac",
-      "identity_status": "computed",
-      "lint": "type_accumulation",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "crates/mneme-kernel/src/lib.rs",
-      "line": 1,
-      "column": 1,
-      "message": "module exposes 23 public items (limit: 12) — split unrelated public surface into focused modules",
-      "crate_name": "mneme_kernel"
     },
     {
       "stable_id": "b3:f6c9a8a3e9fe7ae0",
