@@ -10,7 +10,7 @@
     "profile_hash": "b3:c2dde83cf9d9a07e31e137df6db33ed749739d41f8079a9c37a0fbfe40855576",
     "config_hash": "b3:4fcf56f78265e5e468520293d94da306281cb534c2d708c9d0bd710e7770eb84"
   },
-  "baseline_hash": "b3:3389a90aee38284718042b4399fde5ee1f9c536693d5df11a071cd23f14396ff",
+  "baseline_hash": "b3:0d9e7c12e79c0179197094981821ef3c42356fc7a3beac9b427dc9b1893983b8",
   "findings": [
     {
       "stable_id": "b3:0180858cc4e2017d",
@@ -644,7 +644,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-doc/src/lib.rs",
-      "line": 3749,
+      "line": 3802,
       "column": 18,
       "message": "unprotected unsigned subtraction may overflow",
       "crate_name": "mneme_doc"
@@ -764,19 +764,6 @@
       "line": 929,
       "column": 13,
       "message": "foreign enum `mneme_core::Reference` uses a `_` catch-all arm; handle new variants explicitly or document the fallback",
-      "crate_name": "mneme_doc"
-    },
-    {
-      "stable_id": "b3:83cc7cb40fb61e4d",
-      "semantic_id": "b3:83cc7cb40fb61e4d",
-      "identity_status": "computed",
-      "lint": "type_accumulation",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "crates/mneme-doc/src/lib.rs",
-      "line": 1,
-      "column": 1,
-      "message": "module exposes 44 public items (limit: 12) — split unrelated public surface into focused modules",
       "crate_name": "mneme_doc"
     },
     {
@@ -1001,6 +988,19 @@
       "crate_name": "mneme_doc"
     },
     {
+      "stable_id": "b3:bb15906e167b9aeb",
+      "semantic_id": "b3:bb15906e167b9aeb",
+      "identity_status": "computed",
+      "lint": "type_accumulation",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-doc/src/lib.rs",
+      "line": 1,
+      "column": 1,
+      "message": "module exposes 44 public items (limit: 12) — split unrelated public surface into focused modules",
+      "crate_name": "mneme_doc"
+    },
+    {
       "stable_id": "b3:bfe35db6c1405e38",
       "semantic_id": "b3:bfe35db6c1405e38",
       "identity_status": "computed",
@@ -1177,7 +1177,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-doc/src/lib.rs",
-      "line": 3657,
+      "line": 3710,
       "column": 17,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "mneme_doc"
@@ -1216,7 +1216,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-doc/src/lib.rs",
-      "line": 3396,
+      "line": 3449,
       "column": 30,
       "message": "function `render_preview_artifact` is 85 lines (limit: 70)",
       "crate_name": "mneme_doc"
