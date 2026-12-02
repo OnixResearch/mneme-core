@@ -1686,6 +1686,106 @@ impl<'w> Service<'w> {
     }
 }
 
+/// Evaluate a caller-supplied in-memory overlay without any workspace writes,
+/// caching or publication. The view must contain only records visible to the
+/// projection, and retain the history and suppressions used for grounding.
+pub fn build_overlay_eclasses(
+    view: &mneme_memory::View,
+    request: BuildRequest,
+) -> Result<EClassTable, Error> {
+    let start = engine::evaluation_start();
+    let snapshot = view.snapshot();
+    if request.publish || request.revision != snapshot.revision || &request.access != view.access()
+    {
+        return Err(Error::InvalidQuery(
+            "overlay build request does not match the view",
+        ));
+    }
+    if !view.access().allows(&request.scope)
+        || has_outside_projection_records(snapshot, &request.scope, view.access())
+    {
+        return Err(Error::InvalidQuery(
+            "overlay view contains records outside the projection",
+        ));
+    }
+    let program = request.bundle.validate().map_err(Error::InvalidBundle)?;
+    let generation = snapshot.eligibility_generation;
+    let config = EvaluationConfig::default();
+    let build_id = config_build_id(
+        rules::build_id(rules::BuildIdContext {
+            revision: request.revision,
+            scope: &request.scope,
+            generation,
+            bundle: &program.bundle,
+            limits: &request.limits,
+            incomplete_extents: &request.incomplete_extents,
+            at: request.at,
+        }),
+        config,
+    );
+    let context = BuildContext {
+        requested_revision: request.revision,
+        served_revision: request.revision,
+        scope: request.scope.clone(),
+        schema_version: program.bundle.schema_version,
+        rule_bundle_id: program.bundle.id.clone(),
+        rule_bundle_version: program.bundle.version.clone(),
+        projection_build_id: build_id,
+        eligibility_generation: generation,
+        requested_was_head: false,
+        vaults: Vec::new(),
+    };
+    let evaluated = engine::build(
+        view,
+        &request,
+        &context,
+        &program,
+        engine::BuildEnvironment {
+            start,
+            current_sources: &engine::AvailabilityMap::new(),
+            config,
+        },
+    );
+    Ok(evaluated.eclasses)
+}
+
+/// Make a scoped snapshot only if an in-memory overlay has records outside
+/// the operational projection. `None` means the original can be used as-is.
+pub fn narrow_overlay_snapshot(
+    snapshot: &mneme_store::Snapshot,
+    scope: &mneme_core::ScopeId,
+    access: &mneme_memory::Access,
+) -> Option<mneme_store::Snapshot> {
+    if !has_outside_projection_records(snapshot, scope, access) {
+        return None;
+    }
+    Some(mneme_store::Snapshot {
+        revision: snapshot.revision,
+        sequence: snapshot.sequence,
+        parent: snapshot.parent,
+        manifest_digest: snapshot.manifest_digest,
+        eligibility_generation: snapshot.eligibility_generation,
+        index: snapshot.index.clone(),
+        records: snapshot
+            .records
+            .iter()
+            .filter(|record| projection_record_visible(record, scope, access))
+            .cloned()
+            .collect(),
+    })
+}
+
+fn has_outside_projection_records(
+    snapshot: &mneme_store::Snapshot,
+    scope: &mneme_core::ScopeId,
+    access: &mneme_memory::Access,
+) -> bool {
+    snapshot
+        .records
+        .iter()
+        .any(|record| !projection_record_visible(record, scope, access))
+}
+
 /// The records this build may see: exactly those visible under the kernel
 /// visibility rule for the build's scope and the caller's access.
 ///
@@ -1714,15 +1814,23 @@ pub(crate) fn visible_snapshot(
     scope: &mneme_core::ScopeId,
     access: &mneme_memory::Access,
 ) -> mneme_store::Snapshot {
-    snapshot.records.retain(|record| {
-        mneme_kernel::isolation::record_visible(&mneme_kernel::isolation::VisibilityFacts {
-            same_scope: record.scope == *scope,
-            record_class: record.scope.class().to_kernel(),
-            include_hypothetical: false,
-            record_scope_authorized: access.allows(&record.scope),
-        })
-    });
     snapshot
+        .records
+        .retain(|record| projection_record_visible(record, scope, access));
+    snapshot
+}
+
+fn projection_record_visible(
+    record: &mneme_core::RecordEnvelope,
+    scope: &mneme_core::ScopeId,
+    access: &mneme_memory::Access,
+) -> bool {
+    mneme_kernel::isolation::record_visible(&mneme_kernel::isolation::VisibilityFacts {
+        same_scope: record.scope == *scope,
+        record_class: record.scope.class().to_kernel(),
+        include_hypothetical: false,
+        record_scope_authorized: access.allows(&record.scope),
+    })
 }
 
 /// A view-context refusal, with a store refusal kept on its own variant.

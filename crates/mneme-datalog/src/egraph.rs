@@ -948,6 +948,16 @@ impl EClassTable {
         count
     }
 
+    /// Whether a value is known to the graph, without rewriting it to a representative.
+    pub fn contains_value(&self, value: &mneme_core::Value) -> bool {
+        self.proposed.value_to_id.contains_key(value)
+            || self
+                .accepted_enodes
+                .iter()
+                .chain(&self.proposed_enodes)
+                .any(|(node, out)| out == value || node.args.contains(value))
+    }
+
     /// All algebraic e-nodes belonging to `value`'s equivalence class in `stratum`.
     pub fn enodes_for_class(
         &self,
@@ -1020,7 +1030,55 @@ impl EClassTable {
         stratum: crate::EpistemicStatus,
         cost_model: &dyn CostModel,
     ) -> Option<ExtractedTerm> {
-        extract_from_table(self, target, stratum, cost_model)
+        extract_from_table(self, target, Some(target), stratum, cost_model, &mut |_| {
+            true
+        })
+    }
+
+    /// Extract for a ground expression without replacing its accepted witness
+    /// with a representative obtained using proposed equalities.
+    pub fn extract_expr(
+        &self,
+        target: &TermExpr,
+        stratum: crate::EpistemicStatus,
+        cost_model: &dyn CostModel,
+    ) -> Option<ExtractedTerm> {
+        self.extract_expr_with_work(target, stratum, cost_model, &mut |_| true)
+    }
+
+    pub(crate) fn extract_expr_with_work(
+        &self,
+        target: &TermExpr,
+        stratum: crate::EpistemicStatus,
+        cost_model: &dyn CostModel,
+        charge: &mut impl FnMut(u64) -> bool,
+    ) -> Option<ExtractedTerm> {
+        if stratum == crate::EpistemicStatus::Rejected {
+            return None;
+        }
+        if let TermExpr::Leaf(crate::Term::Constant(value)) = target {
+            return extract_from_table(self, value, Some(value), stratum, cost_model, charge);
+        }
+        let accepted_target = eval_ground_term(self, target, true, charge);
+        if stratum == crate::EpistemicStatus::Accepted {
+            return extract_from_table(
+                self,
+                accepted_target.as_ref()?,
+                None,
+                stratum,
+                cost_model,
+                charge,
+            );
+        }
+        let lookup = eval_ground_term(self, target, false, charge)?;
+        extract_from_table(
+            self,
+            &lookup,
+            accepted_target.as_ref(),
+            stratum,
+            cost_model,
+            charge,
+        )
     }
 
     fn into_prepared_for_rebuild(mut self) -> Self {
@@ -1229,6 +1287,7 @@ fn rebuild_enodes_tier(input: TierCongruenceInput) -> TierCongruenceOutput {
 
 struct ExtractCandidate {
     cost: u64,
+    size: u64,
     sexp: String,
     term: TermExpr,
     classes: std::collections::BTreeSet<mneme_core::Value>,
@@ -1246,19 +1305,25 @@ fn is_better_candidate(cand: &ExtractCandidate, current: &ExtractCandidate) -> b
 fn extract_from_table(
     table: &EClassTable,
     target: &mneme_core::Value,
+    accepted_target: Option<&mneme_core::Value>,
     stratum: crate::EpistemicStatus,
     cost_model: &dyn CostModel,
+    charge: &mut impl FnMut(u64) -> bool,
 ) -> Option<ExtractedTerm> {
     if stratum == crate::EpistemicStatus::Rejected {
         return None;
     }
     let is_accepted = stratum == crate::EpistemicStatus::Accepted;
-    let tier_enodes = collect_extraction_enodes(table, is_accepted);
-    let mut classes = if is_accepted {
-        table.accepted.classes()
+    let tier_enodes = collect_extraction_enodes(table, is_accepted, charge)?;
+    let tier = if is_accepted {
+        &table.accepted
     } else {
-        table.proposed.classes()
+        &table.proposed
     };
+    if !charge(tier.len().saturating_add(1)) {
+        return None;
+    }
+    let mut classes = tier.classes();
     let target_rep = tier_find(table, target, is_accepted);
     classes
         .entry(target_rep.clone())
@@ -1266,26 +1331,25 @@ fn extract_from_table(
         .insert(target.clone());
     classes = register_enode_classes(&tier_enodes, classes);
 
-    let mut best = seed_leaf_candidates(&classes, cost_model);
+    let mut best = seed_leaf_candidates(&classes, cost_model, charge)?;
     let max_rounds = classes.len().saturating_add(1);
     for _ in 0..max_rounds {
-        let (next_best, is_changed) = relax_extraction_round(&tier_enodes, cost_model, best);
-        best = next_best;
+        let is_changed = relax_extraction_round(&tier_enodes, cost_model, &mut best, charge)?;
         if !is_changed {
             break;
         }
     }
 
     let winner = best.remove(&target_rep)?;
-    let status = if is_accepted {
+    let is_witnessed = is_accepted
+        || accepted_target.is_some_and(|target| {
+            eval_ground_term(table, &winner.term, true, charge).as_ref()
+                == Some(table.find_accepted(target))
+        });
+    let status = if is_witnessed {
         crate::EpistemicStatus::Accepted
     } else {
-        let expected_acc = table.accepted.find(target);
-        if eval_accepted_term(table, &winner.term).as_ref() == Some(&expected_acc) {
-            crate::EpistemicStatus::Accepted
-        } else {
-            crate::EpistemicStatus::Proposed
-        }
+        crate::EpistemicStatus::Proposed
     };
     Some(ExtractedTerm {
         term: winner.term,
@@ -1309,10 +1373,14 @@ fn tier_find(
 fn collect_extraction_enodes(
     table: &EClassTable,
     is_accepted: bool,
-) -> Vec<(ENode, mneme_core::Value)> {
+    charge: &mut impl FnMut(u64) -> bool,
+) -> Option<Vec<(ENode, mneme_core::Value)>> {
     let mut unique = std::collections::BTreeSet::new();
     if is_accepted {
         for (node, out) in &table.accepted_enodes {
+            if !charge(enode_work(node)) {
+                return None;
+            }
             let canon_node = canonicalize_enode_accepted(table, node);
             let canon_out = table.accepted.find(out);
             unique.insert((canon_node, canon_out));
@@ -1323,12 +1391,19 @@ fn collect_extraction_enodes(
             .iter()
             .chain(table.accepted_enodes.iter())
         {
+            if !charge(enode_work(node)) {
+                return None;
+            }
             let canon_node = canonicalize_enode_proposed(table, node);
             let canon_out = table.proposed.find(out);
             unique.insert((canon_node, canon_out));
         }
     }
-    unique.into_iter().collect()
+    Some(unique.into_iter().collect())
+}
+
+fn enode_work(node: &ENode) -> u64 {
+    (node.args.len() as u64).saturating_add(1)
 }
 
 type ClassMemberMap =
@@ -1353,12 +1428,16 @@ fn register_enode_classes(
 fn seed_leaf_candidates(
     classes: &ClassMemberMap,
     cost_model: &dyn CostModel,
-) -> std::collections::BTreeMap<mneme_core::Value, ExtractCandidate> {
+    charge: &mut impl FnMut(u64) -> bool,
+) -> Option<std::collections::BTreeMap<mneme_core::Value, ExtractCandidate>> {
     let max_classes = classes.len();
     let mut best: std::collections::BTreeMap<mneme_core::Value, ExtractCandidate> =
         std::collections::BTreeMap::new();
     for (rep, members) in classes {
         for member in members {
+            if !charge(1) {
+                return None;
+            }
             if is_skolem_eclass_id(member) {
                 continue;
             }
@@ -1367,6 +1446,7 @@ fn seed_leaf_candidates(
             let sexp = term.display_sexp();
             let cand = ExtractCandidate {
                 cost,
+                size: 1,
                 sexp,
                 term,
                 classes: std::collections::BTreeSet::from([rep.clone()]),
@@ -1379,20 +1459,24 @@ fn seed_leaf_candidates(
             }
         }
     }
-    best
+    Some(best)
 }
 
 fn relax_extraction_round(
     enodes: &[(ENode, mneme_core::Value)],
     cost_model: &dyn CostModel,
-    mut best: std::collections::BTreeMap<mneme_core::Value, ExtractCandidate>,
-) -> (
-    std::collections::BTreeMap<mneme_core::Value, ExtractCandidate>,
-    bool,
-) {
+    best: &mut std::collections::BTreeMap<mneme_core::Value, ExtractCandidate>,
+    charge: &mut impl FnMut(u64) -> bool,
+) -> Option<bool> {
     let mut is_changed = false;
     for (node, out_rep) in enodes {
-        let Some(cand) = build_enode_candidate(node, out_rep, cost_model, &best) else {
+        if !charge(enode_work(node)) {
+            return None;
+        }
+        let Some(cand) = build_enode_candidate(node, out_rep, cost_model, best, charge) else {
+            if !charge(0) {
+                return None;
+            }
             continue;
         };
         let is_replace = best
@@ -1403,7 +1487,7 @@ fn relax_extraction_round(
             is_changed = true;
         }
     }
-    (best, is_changed)
+    Some(is_changed)
 }
 
 fn build_enode_candidate(
@@ -1411,15 +1495,21 @@ fn build_enode_candidate(
     out_rep: &mneme_core::Value,
     cost_model: &dyn CostModel,
     best: &std::collections::BTreeMap<mneme_core::Value, ExtractCandidate>,
+    charge: &mut impl FnMut(u64) -> bool,
 ) -> Option<ExtractCandidate> {
     let mut child_costs = Vec::with_capacity(node.args.len());
     let mut child_terms = Vec::with_capacity(node.args.len());
     let mut classes = std::collections::BTreeSet::from([out_rep.clone()]);
+    let mut size = 1_u64;
     for arg in &node.args {
         let child = best.get(arg)?;
         if child.classes.contains(out_rep) {
             return None;
         }
+        if !charge(child.size) {
+            return None;
+        }
+        size = size.saturating_add(child.size);
         child_costs.push(child.cost);
         child_terms.push(child.term.clone());
         classes.extend(child.classes.iter().cloned());
@@ -1429,76 +1519,101 @@ fn build_enode_candidate(
     let sexp = term.display_sexp();
     Some(ExtractCandidate {
         cost,
+        size,
         sexp,
         term,
         classes,
     })
 }
 
-enum AcceptedEvalFrame<'a> {
+enum GroundEvalFrame<'a> {
     Enter(&'a TermExpr),
     Combine { constructor: &'a str, arity: usize },
 }
 
-fn eval_accepted_term(table: &EClassTable, root: &TermExpr) -> Option<mneme_core::Value> {
+fn eval_ground_term(
+    table: &EClassTable,
+    root: &TermExpr,
+    is_accepted: bool,
+    charge: &mut impl FnMut(u64) -> bool,
+) -> Option<mneme_core::Value> {
     let mut stack = Vec::with_capacity(32);
     let mut values: Vec<mneme_core::Value> = Vec::with_capacity(32);
-    stack.push(AcceptedEvalFrame::Enter(root));
+    stack.push(GroundEvalFrame::Enter(root));
     for _ in 0..MAX_EXPR_WORKLIST {
         let Some(frame) = stack.pop() else {
             break;
         };
-        if let AcceptedEvalFrame::Enter(TermExpr::Leaf(crate::Term::Constant(val))) = frame {
-            values.push(table.accepted.find(val));
-        } else if let AcceptedEvalFrame::Enter(TermExpr::Leaf(crate::Term::Variable(_))) = frame {
+        if !charge(1) {
             return None;
-        } else if let AcceptedEvalFrame::Enter(TermExpr::Apply { constructor, args }) = frame {
-            stack.push(AcceptedEvalFrame::Combine {
+        }
+        if let GroundEvalFrame::Enter(TermExpr::Leaf(crate::Term::Constant(val))) = frame {
+            values.push(tier_find(table, val, is_accepted));
+        } else if let GroundEvalFrame::Enter(TermExpr::Leaf(crate::Term::Variable(_))) = frame {
+            return None;
+        } else if let GroundEvalFrame::Enter(TermExpr::Apply { constructor, args }) = frame {
+            if !charge(args.len() as u64) {
+                return None;
+            }
+            stack.push(GroundEvalFrame::Combine {
                 constructor: constructor.as_str(),
                 arity: args.len(),
             });
             for arg in args.iter().rev() {
-                stack.push(AcceptedEvalFrame::Enter(arg));
+                stack.push(GroundEvalFrame::Enter(arg));
             }
-        } else if let AcceptedEvalFrame::Combine { constructor, arity } = frame {
+        } else if let GroundEvalFrame::Combine { constructor, arity } = frame {
             if values.len() < arity {
                 return None;
             }
             let start = values.len().saturating_sub(arity);
             let arg_vals: Vec<mneme_core::Value> = values.drain(start..).collect();
-            let found = find_accepted_enode_output(table, constructor, &arg_vals)?;
+            let found = find_enode_output(table, constructor, arg_vals, is_accepted, charge)?;
             values.push(found);
         }
     }
-    if values.len() == 1 {
+    if stack.is_empty() && values.len() == 1 {
         values.pop()
     } else {
         None
     }
 }
 
-fn find_accepted_enode_output(
+fn find_enode_output(
     table: &EClassTable,
     constructor: &str,
-    canonical_args: &[mneme_core::Value],
+    canonical_args: Vec<mneme_core::Value>,
+    is_accepted: bool,
+    charge: &mut impl FnMut(u64) -> bool,
 ) -> Option<mneme_core::Value> {
     let lookup = ENode {
         constructor: constructor.to_owned(),
-        args: canonical_args.to_vec(),
+        args: canonical_args,
     };
-    if let Some(out) = table.accepted_enodes.get(&lookup) {
-        return Some(table.accepted.find(out));
+    let (enodes, tier) = if is_accepted {
+        (&table.accepted_enodes, &table.accepted)
+    } else {
+        (&table.proposed_enodes, &table.proposed)
+    };
+    if let Some(out) = enodes.get(&lookup) {
+        return Some(tier.find(out));
     }
-    for (node, out) in &table.accepted_enodes {
+    // A build can stop partway through a bounded rebuild, leaving keys in the
+    // old representatives. Proposed lookup also admits accepted nodes.
+    let inherited = (!is_accepted).then_some(&table.accepted_enodes);
+    for (node, out) in enodes.iter().chain(inherited.into_iter().flatten()) {
+        if !charge(enode_work(node)) {
+            return None;
+        }
         if node.constructor == constructor
-            && node.args.len() == canonical_args.len()
+            && node.args.len() == lookup.args.len()
             && node
                 .args
                 .iter()
-                .zip(canonical_args.iter())
-                .all(|(lhs, rhs)| table.accepted.find_ref(lhs) == rhs)
+                .zip(lookup.args.iter())
+                .all(|(lhs, rhs)| tier.find_ref(lhs) == rhs)
         {
-            return Some(table.accepted.find(out));
+            return Some(tier.find(out));
         }
     }
     None

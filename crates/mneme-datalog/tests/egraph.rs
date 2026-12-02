@@ -2141,7 +2141,7 @@ fn fresh_parity_bundle(rules: Vec<mneme_datalog::Rule>) -> mneme_datalog::RuleBu
 
 fn assert_repl_parity_with_fresh_build(
     harness: &mut Harness,
-    session: &mneme_datalog::ReplSession,
+    session: &mut mneme_datalog::ReplSession,
     predicates: &[&str],
     extract_targets: &[mneme_core::Value],
 ) -> u64 {
@@ -2190,7 +2190,13 @@ fn assert_repl_parity_with_fresh_build(
             mneme_datalog::EpistemicStatus::Proposed,
         ] {
             assert_eq!(
-                session.extract_term(target, stratum, &mneme_datalog::AstSizeCost),
+                session
+                    .extract_expr(
+                        &mneme_datalog::TermExpr::constant(target.clone()),
+                        stratum,
+                        &mneme_datalog::AstSizeCost,
+                    )
+                    .expect("extract within session limits"),
                 fresh.extract_term(target, stratum, &mneme_datalog::AstSizeCost),
                 "extract_term parity mismatch for {target:?} in {stratum:?}"
             );
@@ -2349,16 +2355,17 @@ fn repl_session_incremental_egraph_maintenance_parity_and_efficiency() {
     let sample_call_id =
         mneme_datalog::skolem_eclass_id("call", &[entities[0].to_value(), entities[5].to_value()]);
     let extracted_call = session
-        .extract_term(
-            &sample_call_id,
+        .extract_expr(
+            &mneme_datalog::TermExpr::constant(sample_call_id.clone()),
             mneme_datalog::EpistemicStatus::Accepted,
             &mneme_datalog::AstSizeCost,
         )
+        .expect("extract within session limits")
         .expect("extract call from live ReplSession");
     assert_eq!(extracted_call.cost, 3);
     assert_repl_parity_with_fresh_build(
         &mut harness,
-        &session,
+        &mut session,
         &["source_avail", "call_expr"],
         &[sample_call_id.clone(), entities[1].to_value()],
     );
@@ -2406,7 +2413,7 @@ fn repl_session_incremental_egraph_maintenance_parity_and_efficiency() {
         mneme_datalog::skolem_eclass_id("call", &[entities[0].to_value(), e_new1.to_value()]);
     let full_work = assert_repl_parity_with_fresh_build(
         &mut harness,
-        &session,
+        &mut session,
         &["source_avail", "call_expr"],
         &[sample_call_id.clone(), new_call_id.clone()],
     );
@@ -2445,7 +2452,7 @@ fn repl_session_incremental_egraph_maintenance_parity_and_efficiency() {
     );
     let full_work_union = assert_repl_parity_with_fresh_build(
         &mut harness,
-        &session,
+        &mut session,
         &["source_avail", "call_expr"],
         &[sample_call_id.clone(), new_call_id.clone()],
     );
@@ -2478,7 +2485,7 @@ fn repl_session_incremental_egraph_maintenance_parity_and_efficiency() {
     );
     let _ = assert_repl_parity_with_fresh_build(
         &mut harness,
-        &session,
+        &mut session,
         &["source_avail", "call_expr"],
         &[entities[21].to_value(), sample_call_id.clone()],
     );
@@ -2515,7 +2522,7 @@ fn repl_session_incremental_egraph_maintenance_parity_and_efficiency() {
     );
     let _ = assert_repl_parity_with_fresh_build(
         &mut harness,
-        &session,
+        &mut session,
         &["source_avail", "call_expr"],
         &[entities[1].to_value(), sample_call_id.clone()],
     );
@@ -2539,7 +2546,7 @@ fn repl_session_incremental_egraph_maintenance_parity_and_efficiency() {
     );
     let _ = assert_repl_parity_with_fresh_build(
         &mut harness,
-        &session,
+        &mut session,
         &["source_avail", "call_expr"],
         &[e_new1.to_value()],
     );
@@ -2549,5 +2556,5 @@ fn repl_session_incremental_egraph_maintenance_parity_and_efficiency() {
         .retract_rule("r-mk-call")
         .expect("retract make rule");
     assert!(session.eclasses().is_empty());
-    let _ = assert_repl_parity_with_fresh_build(&mut harness, &session, &["source_avail"], &[]);
+    let _ = assert_repl_parity_with_fresh_build(&mut harness, &mut session, &["source_avail"], &[]);
 }

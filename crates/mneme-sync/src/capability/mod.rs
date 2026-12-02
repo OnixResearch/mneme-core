@@ -927,33 +927,10 @@ impl RevocationSet {
 
     /// Load and cryptographically verify a persisted revocation set; empty if absent.
     pub fn load(path: &std::path::Path) -> crate::error::Result<Self> {
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::new()),
-            Err(error) => {
-                return Err(crate::error::Failure::Io(format!(
-                    "read revocation set {}: {error}",
-                    path.display()
-                )));
-            }
-        };
-        if bytes.len() as u64 > MAX_REVOCATION_SET_BYTES {
-            return Err(crate::error::Failure::SizeLimitExceeded {
-                actual_bytes: bytes.len() as u64,
-                limit_bytes: MAX_REVOCATION_SET_BYTES,
-            });
-        }
-        let doc: RevocationSetDocument = serde_json::from_slice(&bytes).map_err(|error| {
-            crate::error::Failure::InvalidConfig(format!("parse revocation set: {error}"))
-        })?;
-        if doc.schema != REVOCATION_SET_SCHEMA {
-            return Err(crate::error::Failure::InvalidConfig(format!(
-                "unsupported revocation set schema {}",
-                doc.schema
-            )));
-        }
         let mut set = Self::new();
-        let _ = set.merge_tombstones(&doc.tombstones)?;
+        if let Some(bytes) = crate::trust::read_policy_file(path, MAX_REVOCATION_SET_BYTES)? {
+            let _ = set.merge_tombstones(&decode_revocations(&bytes)?)?;
+        }
         Ok(set)
     }
 
@@ -974,6 +951,19 @@ impl RevocationSet {
         }
         crate::trust::write_atomic(path, &encoded)
     }
+}
+
+pub(crate) fn decode_revocations(bytes: &[u8]) -> crate::error::Result<Vec<RevocationTombstone>> {
+    let doc: RevocationSetDocument = serde_json::from_slice(bytes).map_err(|error| {
+        crate::error::Failure::InvalidConfig(format!("parse revocation set: {error}"))
+    })?;
+    if doc.schema != REVOCATION_SET_SCHEMA {
+        return Err(crate::error::Failure::InvalidConfig(format!(
+            "unsupported revocation set schema {}",
+            doc.schema
+        )));
+    }
+    Ok(doc.tombstones)
 }
 
 /// Thread-safe shared CRDT revocation set used by live sync endpoints.

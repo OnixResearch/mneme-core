@@ -298,7 +298,7 @@ pub struct ExtractionCandidate {
     pub occurrences: Vec<IncludeOccurrence>,
 }
 
-/// A request to import or save a document.
+/// A request to import, save or create a document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportRequest {
     pub actor: String,
@@ -1457,10 +1457,11 @@ pub struct Documents<'w> {
     workspace: &'w mut mneme_store::Workspace,
 }
 
-#[derive(Clone, Copy)]
-struct PreparationOptions {
-    publish: bool,
-    external_import: bool,
+enum SourceEffect {
+    CommitOnly,
+    Import,
+    Save,
+    Create,
 }
 
 impl<'w> Documents<'w> {
@@ -1517,15 +1518,7 @@ impl<'w> Documents<'w> {
         }
         let prepared = self.prepare_source(&request, &bytes)?;
         self.require_valid(&prepared)?;
-        self.commit_prepared(
-            request,
-            prepared,
-            PreparationOptions {
-                publish: false,
-                external_import: true,
-            },
-            fingerprint,
-        )
+        self.commit_prepared(request, prepared, SourceEffect::Import, fingerprint)
     }
 
     /// Import several managed working files as one committed revision.
@@ -1615,6 +1608,68 @@ impl<'w> Documents<'w> {
         )?)
     }
 
+    /// Create a document from exact supplied bytes, without updating a document
+    /// at the given path or replacing an existing working file.
+    ///
+    /// The document ID must be omitted and the path must be unused in the base
+    /// revision. An already-identical regular file is accepted for recovery.
+    /// Publication always expects absence, so the coordinator can recognize
+    /// identical bytes but cannot replace different bytes. A same-key retry
+    /// returns the original revision and its recorded publication state.
+    pub fn create_source(
+        &mut self,
+        request: ImportRequest,
+        bytes: &[u8],
+    ) -> Result<DocumentRevision> {
+        validate_import_request(&request)?;
+        if request.document_id.is_some() {
+            return Err(DocumentError::Invalid("creation cannot name a document id"));
+        }
+        if u64_field(bytes.len())? > mneme_store::payload::MAX_WORKING_FILE_BYTES {
+            return Err(DocumentError::Invalid(
+                "source is larger than a note may be",
+            ));
+        }
+        let fingerprint = document_request_fingerprint(&BoundDocumentRequest {
+            operation: "document-create",
+            scope: &request.scope,
+            target: None,
+            path: Some(&request.path),
+            source_digest: Some(mneme_core::ContentDigest::of_source_bytes(bytes)),
+            options: import_request_options(&request)?,
+        });
+        if let Some(outcome) = self.workspace.replay_outcome(
+            &request.actor,
+            &request.scope,
+            &request.idempotency_key,
+            &fingerprint,
+        )? {
+            return self.revision_from_outcome(&request.scope, None, &request.path, outcome);
+        }
+        let context = DocumentContext::load(self.workspace, Some(request.base_revision))?;
+        if context.paths.contains_key(&request.path) {
+            return Err(DocumentError::Conflict("a note already exists"));
+        }
+        self.require_available_working_file(&request.path, bytes)?;
+        let prepared = self.prepare_source_with(&context, &request, bytes)?;
+        self.commit_prepared(request, prepared, SourceEffect::Create, fingerprint)
+    }
+
+    fn require_available_working_file(&self, path: &str, bytes: &[u8]) -> Result<()> {
+        match mneme_store::payload::inspect_working_file(self.workspace.root(), path)? {
+            mneme_store::payload::WorkingEntry::Absent => Ok(()),
+            mneme_store::payload::WorkingEntry::Regular(existing)
+                if existing.as_slice() == bytes =>
+            {
+                Ok(())
+            }
+            mneme_store::payload::WorkingEntry::Regular(_)
+            | mneme_store::payload::WorkingEntry::NotRegular => {
+                Err(DocumentError::Conflict("a working file already exists"))
+            }
+        }
+    }
+
     /// Save supplied derived source bytes and publish them to the managed working file,
     /// recording `acquisition: derived(source, backend, backend-version)` and `derived-from`.
     pub fn save_derived_source(
@@ -1678,15 +1733,7 @@ impl<'w> Documents<'w> {
         let prepared =
             self.prepare_source_with_derivation(&context, &request, bytes, derivation)?;
         self.require_valid(&prepared)?;
-        self.commit_prepared(
-            request,
-            prepared,
-            PreparationOptions {
-                publish: true,
-                external_import: false,
-            },
-            fingerprint,
-        )
+        self.commit_prepared(request, prepared, SourceEffect::Save, fingerprint)
     }
 
     /// Move a document to a new logical path without changing identity or source.
@@ -1926,19 +1973,15 @@ impl<'w> Documents<'w> {
             Some(request.import.base_revision),
         )?;
         let patched = patch_entity_header(&request.import.path, &bytes, request.entity)?;
-        let is_publish = request.publish;
+        let effect = if request.publish {
+            SourceEffect::Save
+        } else {
+            SourceEffect::CommitOnly
+        };
         let import = request.import;
         let prepared = self.prepare_source(&import, &patched)?;
         self.require_valid(&prepared)?;
-        self.commit_prepared(
-            import,
-            prepared,
-            PreparationOptions {
-                publish: is_publish,
-                external_import: false,
-            },
-            fingerprint,
-        )
+        self.commit_prepared(import, prepared, effect, fingerprint)
     }
 
     /// Change one structured entity property without touching document bytes.
@@ -3109,29 +3152,20 @@ impl Documents<'_> {
         &mut self,
         request: ImportRequest,
         prepared: PreparedDocument,
-        options: PreparationOptions,
+        effect: SourceEffect,
         fingerprint: mneme_core::ContentDigest,
     ) -> Result<DocumentRevision> {
         if !prepared.validated.valid {
             return Err(DocumentError::Diagnostics(prepared.validated.diagnostics));
         }
-        let publications = if options.publish {
-            // An update may only replace the bytes the committed revision holds,
-            // so an edit made outside Mneme since that revision diverges instead
-            // of being overwritten. The expected bytes are always the committed
-            // source the candidate was prepared from, never the file as it is
-            // now; a new document has no committed source, so it expects the
-            // file already at its path, if any.
-            let working =
-                mneme_store::payload::read_working_file(self.workspace.root(), &request.path)?;
-            let expected_previous = match (prepared.existing_source, working) {
-                (Some(_), Some(_)) => Some(prepared.existing_digest.ok_or(
-                    DocumentError::Conflict("committed document source digest is unavailable"),
-                )??),
-                (Some(_), None) => None,
-                (None, working) => {
-                    working.map(|bytes| mneme_core::ContentDigest::of_source_bytes(&bytes))
-                }
+        let publications = if matches!(effect, SourceEffect::Create | SourceEffect::Save) {
+            let expected_previous = match effect {
+                SourceEffect::Save => self.save_expected_previous(
+                    &request.path,
+                    prepared.existing_source,
+                    prepared.existing_digest,
+                )?,
+                _ => None,
             };
             vec![mneme_store::PublicationDraft {
                 path: request.path.clone(),
@@ -3141,7 +3175,7 @@ impl Documents<'_> {
         } else {
             Vec::new()
         };
-        let import_candidates = if options.external_import {
+        let import_candidates = if matches!(effect, SourceEffect::Import) {
             vec![mneme_store::ImportCandidateDraft {
                 path: request.path.clone(),
                 bytes: prepared.source_blob.bytes.clone(),
@@ -3169,6 +3203,24 @@ impl Documents<'_> {
             &request.path,
             outcome,
         )
+    }
+
+    /// Compare an update with the committed source, not an external edit. An
+    /// ordinary save without a prior document uses the working file it saw.
+    fn save_expected_previous(
+        &self,
+        path: &str,
+        existing_source: Option<SourcePin>,
+        existing_digest: Option<Result<mneme_core::ContentDigest>>,
+    ) -> Result<Option<mneme_core::ContentDigest>> {
+        let working = mneme_store::payload::read_working_file(self.workspace.root(), path)?;
+        match (existing_source, working) {
+            (_, None) => Ok(None),
+            (Some(_), Some(_)) => Ok(Some(existing_digest.ok_or(DocumentError::Conflict(
+                "committed document source digest is unavailable",
+            ))??)),
+            (None, Some(bytes)) => Ok(Some(mneme_core::ContentDigest::of_source_bytes(&bytes))),
+        }
     }
 
     fn revision_from_outcome(

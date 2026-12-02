@@ -1040,6 +1040,7 @@ pub(crate) struct PublishedScopeEntry {
 /// Shared authorization bundle for capability-enforced ALPN handlers.
 #[derive(Clone)]
 pub(crate) struct CapabilityAuthorizer {
+    pub(crate) durable_policy: Option<std::sync::Arc<crate::policy::DurablePolicy>>,
     pub(crate) allowlist: crate::trust::SharedAllowlist,
     pub(crate) leases: crate::capability::SharedCapabilityLeases,
     pub(crate) trusted_roots: std::collections::BTreeSet<iroh::EndpointId>,
@@ -1050,6 +1051,29 @@ pub(crate) struct CapabilityAuthorizer {
 }
 
 impl CapabilityAuthorizer {
+    pub(crate) fn policy_peers(&self) -> crate::error::Result<crate::trust::SharedAllowlist> {
+        match &self.durable_policy {
+            Some(policy) => policy.refresh(&self.revocations),
+            None => Ok(self.allowlist.clone()),
+        }
+    }
+
+    fn control_policy(
+        &self,
+    ) -> std::result::Result<crate::trust::SharedAllowlist, SyncControlResponse> {
+        self.policy_peers().map_err(|error| {
+            tracing::debug!(%error, "sync policy unavailable");
+            SyncControlResponse::Refused {
+                reason: "sync policy unavailable".to_owned(),
+            }
+        })
+    }
+
+    fn is_allowlisted(&self, remote: iroh::EndpointId) -> bool {
+        self.policy_peers()
+            .is_ok_and(|peers| peers.is_allowed(remote))
+    }
+
     pub(crate) fn configured_vaults(&self) -> std::collections::BTreeSet<String> {
         let Ok(guard) = self.scopes.read() else {
             return std::collections::BTreeSet::new();
@@ -1064,9 +1088,12 @@ impl CapabilityAuthorizer {
             .unwrap_or(false)
     }
 
-    pub(crate) fn effective_revokers(&self) -> std::collections::BTreeSet<iroh::EndpointId> {
+    pub(crate) fn effective_revokers(
+        &self,
+        peers: &crate::trust::SharedAllowlist,
+    ) -> std::collections::BTreeSet<iroh::EndpointId> {
         self.authorized_issuers
-            .effective_revokers(&self.trusted_roots, &self.allowlist)
+            .effective_revokers(&self.trusted_roots, peers)
     }
 
     pub(crate) fn evict_inactive_leases(&self) {
@@ -1087,7 +1114,19 @@ impl CapabilityAuthorizer {
         remote: iroh::EndpointId,
         required: crate::capability::CapabilityAuthority,
     ) -> bool {
-        if self.allowlist.is_allowed(remote) {
+        let Ok(peers) = self.policy_peers() else {
+            return false;
+        };
+        self.permits_connection_with_peers(&peers, remote, required)
+    }
+
+    pub(crate) fn permits_connection_with_peers(
+        &self,
+        peers: &crate::trust::SharedAllowlist,
+        remote: iroh::EndpointId,
+        required: crate::capability::CapabilityAuthority,
+    ) -> bool {
+        if peers.is_allowed(remote) {
             return true;
         }
         let Ok(now_secs) = crate::capability::timestamp_to_epoch_secs(self.clock.now()) else {
@@ -1110,16 +1149,13 @@ impl CapabilityAuthorizer {
         self.permits_connection(remote, crate::capability::CapabilityAuthority::ReadOnly)
     }
 
-    pub(crate) fn permits_vault_scope(
+    pub(crate) fn has_scoped_lease(
         &self,
         remote: iroh::EndpointId,
         vault_id: &str,
         scope: &mneme_core::ScopeId,
         required: crate::capability::CapabilityAuthority,
     ) -> bool {
-        if self.allowlist.is_allowed(remote) {
-            return self.allowlist.allows_scope(remote, scope);
-        }
         let Ok(now_secs) = crate::capability::timestamp_to_epoch_secs(self.clock.now()) else {
             return false;
         };
@@ -1140,18 +1176,27 @@ impl CapabilityAuthorizer {
         remote: iroh::EndpointId,
         hash: iroh_blobs::Hash,
     ) -> bool {
+        let Ok(peers) = self.policy_peers() else {
+            return false;
+        };
         let Ok(guard) = self.scopes.read() else {
             return false;
         };
         for (scope, entry) in &guard.published {
-            if entry.authorized_hashes.contains(&hash)
-                && self.permits_vault_scope(
+            if !entry.authorized_hashes.contains(&hash) {
+                continue;
+            }
+            let permitted = if peers.is_allowed(remote) {
+                peers.allows_scope(remote, scope)
+            } else {
+                self.has_scoped_lease(
                     remote,
                     &entry.info.vault_id,
                     scope,
                     crate::capability::CapabilityAuthority::SyncPull,
                 )
-            {
+            };
+            if permitted {
                 return true;
             }
         }
@@ -1407,8 +1452,9 @@ impl SyncControlHandler {
                 }
             }
         };
-        if self.auth.allowlist.is_allowed(remote) {
-            if !self.auth.allowlist.allows_scope(remote, &parsed_scope) {
+        let peers = self.auth.control_policy()?;
+        if peers.is_allowed(remote) {
+            if !peers.allows_scope(remote, &parsed_scope) {
                 #[cfg(feature = "trace-spec")]
                 mneme_store::trace::emit(mneme_store::trace::Event::ScopeDenied {
                     scope: scope.to_owned(),
@@ -1439,8 +1485,7 @@ impl SyncControlHandler {
         remote: iroh::EndpointId,
         request_bytes: &[u8],
     ) -> crate::error::Result<Vec<u8>> {
-        let is_authorized =
-            self.auth.allowlist.is_allowed(remote) || self.auth.has_any_active_lease(remote);
+        let is_authorized = self.auth.has_any_active_lease(remote);
         let max_bytes = if is_authorized {
             MAX_CONTROL_MESSAGE_BYTES
         } else {
@@ -1758,8 +1803,9 @@ impl SyncControlHandler {
                 ),
             });
         }
-        if self.auth.allowlist.is_allowed(remote) {
-            if !self.auth.allowlist.allows_scope(remote, parsed_scope) {
+        let peers = self.auth.control_policy()?;
+        if peers.is_allowed(remote) {
+            if !peers.allows_scope(remote, parsed_scope) {
                 return Err(SyncControlResponse::Refused {
                     reason: format!("peer is not authorized for scope {}", announcement.scope),
                 });
@@ -1859,7 +1905,11 @@ impl SyncControlHandler {
                 ),
             };
         }
-        if !self.auth.allowlist.is_allowed(remote) {
+        let peers = match self.auth.control_policy() {
+            Ok(peers) => peers,
+            Err(response) => return response,
+        };
+        if !peers.is_allowed(remote) {
             let Some(token) = capability else {
                 return SyncControlResponse::Refused {
                     reason: "peer not allowlisted and no capability provided".to_owned(),
@@ -1869,7 +1919,7 @@ impl SyncControlHandler {
                 return response;
             }
         }
-        let authorized_revokers = self.auth.effective_revokers();
+        let authorized_revokers = self.auth.effective_revokers(&peers);
         if let Err(error) = self
             .auth
             .revocations
@@ -2114,8 +2164,7 @@ impl SyncControlHandler {
         recv: &mut iroh::endpoint::RecvStream,
         stream_timeout: std::time::Duration,
     ) -> std::result::Result<Vec<u8>, iroh::protocol::AcceptError> {
-        let is_pre_authenticated =
-            self.auth.allowlist.is_allowed(remote) || self.auth.has_any_active_lease(remote);
+        let is_pre_authenticated = self.auth.has_any_active_lease(remote);
         let read_limit = if is_pre_authenticated {
             MAX_CONTROL_MESSAGE_BYTES
         } else {
@@ -2158,7 +2207,7 @@ impl SyncControlHandler {
         let request: SyncControlRequest = match serde_json::from_slice(&request_bytes) {
             Ok(req) => req,
             Err(error) => {
-                if !self.auth.allowlist.is_allowed(remote) {
+                if !self.auth.is_allowlisted(remote) {
                     connection.close(
                         iroh::endpoint::VarInt::from_u32(UNAUTHORIZED_CLOSE_CODE),
                         b"peer not allowlisted",
@@ -2174,7 +2223,7 @@ impl SyncControlHandler {
                 return Ok(false);
             }
         };
-        if !self.auth.allowlist.is_allowed(remote) && request.capability().is_none() {
+        if request.capability().is_none() && !self.auth.is_allowlisted(remote) {
             connection.close(
                 iroh::endpoint::VarInt::from_u32(UNAUTHORIZED_CLOSE_CODE),
                 b"peer not allowlisted",
@@ -2184,12 +2233,11 @@ impl SyncControlHandler {
             ));
         }
         let response = self.resolve_request(remote, &request);
-        let should_close_after = !self.auth.allowlist.is_allowed(remote)
-            && matches!(
-                response,
-                SyncControlResponse::CapabilityDenied { .. }
-                    | SyncControlResponse::CapabilityRevoked { .. }
-            );
+        let should_close_after = matches!(
+            response,
+            SyncControlResponse::CapabilityDenied { .. }
+                | SyncControlResponse::CapabilityRevoked { .. }
+        ) && !self.auth.is_allowlisted(remote);
         write_control_response(&mut send, &response, stream_timeout).await?;
         if should_close_after {
             let _stopped =
@@ -2207,7 +2255,11 @@ impl iroh::protocol::ProtocolHandler for SyncControlHandler {
         connection: iroh::endpoint::Connection,
     ) -> std::result::Result<(), iroh::protocol::AcceptError> {
         let remote = connection.remote_id();
-        let is_allowlisted = self.auth.allowlist.is_allowed(remote);
+        let is_allowlisted = self
+            .auth
+            .policy_peers()
+            .map_err(iroh::protocol::AcceptError::from_err)?
+            .is_allowed(remote);
         if !is_allowlisted && self.auth.trusted_roots.is_empty() {
             connection.close(
                 iroh::endpoint::VarInt::from_u32(UNAUTHORIZED_CLOSE_CODE),

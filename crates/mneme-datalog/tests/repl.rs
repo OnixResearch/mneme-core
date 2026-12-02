@@ -393,6 +393,44 @@ fn invalid_rules_are_rejected_without_mutating_session_state() {
 }
 
 #[test]
+fn repl_extraction_charges_work_and_respects_cumulative_limit() {
+    let (_temp, mut workspace, revision) = setup_workspace();
+    let initial_work = open_session(
+        &mut workspace,
+        Some(revision),
+        mneme_datalog::ReplLimits::default(),
+    )
+    .total_work();
+    let mut session = open_session(
+        &mut workspace,
+        Some(revision),
+        mneme_datalog::ReplLimits {
+            max_total_work: initial_work.saturating_add(2),
+            ..mneme_datalog::ReplLimits::default()
+        },
+    );
+    let target = mneme_datalog::TermExpr::constant(mneme_core::Value::string("sample"));
+    let extracted = session
+        .extract_expr(
+            &target,
+            mneme_datalog::EpistemicStatus::Accepted,
+            &mneme_datalog::AstSizeCost,
+        )
+        .expect("fits exactly")
+        .expect("leaf extraction");
+    assert_eq!(extracted.term, target);
+    assert_eq!(session.summary().expect("summary").remaining_work, 0);
+    assert!(matches!(
+        session.extract_expr(
+            &target,
+            mneme_datalog::EpistemicStatus::Accepted,
+            &mneme_datalog::AstSizeCost
+        ),
+        Err(mneme_datalog::Error::LimitExceeded(_))
+    ));
+}
+
+#[test]
 fn repl_enforces_rule_work_and_row_limits_and_revision_pinning() {
     let (_temp, mut workspace, rev1) = setup_workspace();
 

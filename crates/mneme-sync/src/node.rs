@@ -79,12 +79,7 @@ pub struct PullOutcome {
 pub struct VaultGossipTopic {
     vault_id: String,
     secret_key: iroh::SecretKey,
-    allowlist: crate::trust::SharedAllowlist,
-    revocations: crate::capability::SharedRevocationSet,
-    trusted_roots: std::collections::BTreeSet<iroh::EndpointId>,
-    authorized_issuers: crate::capability::SharedAuthorizedIssuers,
-    leases: crate::capability::SharedCapabilityLeases,
-    clock: std::sync::Arc<dyn mneme_store::Clock>,
+    auth: crate::protocol::CapabilityAuthorizer,
     hlc: crate::protocol::SharedSyncHlc,
     tree_heads: crate::transparency::SharedTreeHeadTracker,
     high_water: std::collections::BTreeMap<(mneme_core::ScopeId, iroh::EndpointId), u64>,
@@ -171,6 +166,19 @@ impl VaultGossipTopic {
             let iroh_gossip::Event::Received(message) = event else {
                 continue;
             };
+            let Ok(peers) = self.auth.policy_peers() else {
+                continue;
+            };
+            let required = crate::capability::CapabilityAuthority::SyncPull;
+            if self.auth.durable_policy.is_some()
+                && !self.auth.permits_connection_with_peers(
+                    &peers,
+                    message.delivered_from,
+                    required,
+                )
+            {
+                continue;
+            }
             if message.content.len() <= crate::protocol::MAX_GOSSIP_MESSAGE_BYTES
                 && let Ok(eq_proof) =
                     crate::transparency::EquivocationProof::decode_verified(&message.content)
@@ -191,10 +199,12 @@ impl VaultGossipTopic {
                 >(&message.content)
                 && tombstone.vault_id == self.vault_id
             {
-                let revokers = self
-                    .authorized_issuers
-                    .effective_revokers(&self.trusted_roots, &self.allowlist);
-                if let Err(error) = self.revocations.insert_authorized(tombstone, &revokers) {
+                let revokers = self.auth.effective_revokers(&peers);
+                if let Err(error) = self
+                    .auth
+                    .revocations
+                    .insert_authorized(tombstone, &revokers)
+                {
                     tracing::debug!(%error, "ignoring untrusted or conflicting gossip revocation");
                 }
                 continue;
@@ -212,7 +222,11 @@ impl VaultGossipTopic {
             let Ok(scope) = crate::protocol::parse_scope_id(&announcement.scope) else {
                 continue;
             };
-            if !self.is_sender_authorized(origin, &scope) {
+            if !peers.allows_scope(origin, &scope)
+                && !self
+                    .auth
+                    .has_scoped_lease(origin, &self.vault_id, &scope, required)
+            {
                 continue;
             }
             if let Some(remote_hlc) = announcement.hlc
@@ -231,25 +245,6 @@ impl VaultGossipTopic {
         }
         Ok(None)
     }
-
-    fn is_sender_authorized(&self, sender: iroh::EndpointId, scope: &mneme_core::ScopeId) -> bool {
-        if self.allowlist.allows_scope(sender, scope) {
-            return true;
-        }
-        let Ok(now_secs) = crate::capability::timestamp_to_epoch_secs(self.clock.now()) else {
-            return false;
-        };
-        self.leases
-            .permits_vault_scope(&crate::capability::LeaseVaultScopeQuery {
-                peer: sender,
-                vault_id: &self.vault_id,
-                scope,
-                required: crate::capability::CapabilityAuthority::SyncPull,
-                now_secs,
-                trusted_roots: &self.trusted_roots,
-                revocations: &self.revocations,
-            })
-    }
 }
 
 /// Peer-to-peer Mneme sync node running over Iroh QUIC.
@@ -259,12 +254,7 @@ pub struct SyncNode {
     transport: crate::transport::IrohTransport,
     router: iroh::protocol::Router,
     memory_lookup: iroh::address_lookup::memory::MemoryLookup,
-    allowlist: crate::trust::SharedAllowlist,
-    revocations: crate::capability::SharedRevocationSet,
-    trusted_roots: std::collections::BTreeSet<iroh::EndpointId>,
-    authorized_issuers: crate::capability::SharedAuthorizedIssuers,
-    leases: crate::capability::SharedCapabilityLeases,
-    clock: std::sync::Arc<dyn mneme_store::Clock>,
+    auth: crate::protocol::CapabilityAuthorizer,
     hlc: crate::protocol::SharedSyncHlc,
     tree_heads: crate::transparency::SharedTreeHeadTracker,
     scopes: crate::protocol::SharedScopeTable,
@@ -281,27 +271,43 @@ impl std::fmt::Debug for SyncNode {
 impl SyncNode {
     /// Bind an Iroh endpoint and start capability-enforced blobs, gossip, and control protocols.
     pub async fn bind(config: SyncNodeConfig) -> crate::error::Result<Self> {
+        Self::bind_inner(config, None).await
+    }
+
+    /// Bind with a durable peer allowlist and revocation set rechecked at authorization boundaries.
+    /// The on-disk list takes precedence over `config.allowlist`; tombstones join `config.revocations`.
+    pub async fn bind_with_live_policy(
+        config: SyncNodeConfig,
+        paths: &crate::state::SyncPaths,
+    ) -> crate::error::Result<Self> {
+        let policy = crate::policy::DurablePolicy::open(paths, &config.revocations)?;
+        Self::bind_inner(config, Some(std::sync::Arc::new(policy))).await
+    }
+
+    async fn bind_inner(
+        config: SyncNodeConfig,
+        durable_policy: Option<std::sync::Arc<crate::policy::DurablePolicy>>,
+    ) -> crate::error::Result<Self> {
         let memory_lookup = iroh::address_lookup::memory::MemoryLookup::new();
         let mut trusted_roots = config.trusted_roots.clone();
         trusted_roots.insert(config.secret_key.public());
-        let endpoint = bind_iroh_endpoint(&config, &memory_lookup).await?;
 
-        let blobs = crate::blobstore::DiskBlobStore::new()?;
-        let gossip = iroh_gossip::Gossip::builder().spawn(endpoint.clone());
         let scopes: crate::protocol::SharedScopeTable = std::sync::Arc::new(
             std::sync::RwLock::new(crate::protocol::SyncScopeTable::new()),
         );
-        let leases = crate::capability::SharedCapabilityLeases::new();
-        let authorized_issuers = crate::capability::SharedAuthorizedIssuers::new();
         let auth = crate::protocol::CapabilityAuthorizer {
+            durable_policy,
             allowlist: config.allowlist.clone(),
-            leases: leases.clone(),
-            trusted_roots: trusted_roots.clone(),
+            leases: crate::capability::SharedCapabilityLeases::new(),
+            trusted_roots,
             revocations: config.revocations.clone(),
-            authorized_issuers: authorized_issuers.clone(),
+            authorized_issuers: crate::capability::SharedAuthorizedIssuers::new(),
             scopes: scopes.clone(),
             clock: std::sync::Arc::clone(&config.clock),
         };
+        let endpoint = bind_iroh_endpoint(&config, &memory_lookup, &auth).await?;
+        let blobs = crate::blobstore::DiskBlobStore::new()?;
+        let gossip = iroh_gossip::Gossip::builder().spawn(endpoint.clone());
 
         let blobs_events = crate::protocol::spawn_scoped_blobs_events(auth.clone());
         let blobs_handler = crate::protocol::CapabilityProtocol::new(
@@ -316,7 +322,7 @@ impl SyncNode {
         );
         let hlc = crate::protocol::SharedSyncHlc::new(std::sync::Arc::clone(&config.clock));
         let control_handler =
-            crate::protocol::SyncControlHandler::new(auth, scopes.clone(), hlc.clone());
+            crate::protocol::SyncControlHandler::new(auth.clone(), scopes.clone(), hlc.clone());
 
         let router = iroh::protocol::Router::builder(endpoint.clone())
             .accept(iroh_blobs::ALPN, blobs_handler)
@@ -331,12 +337,7 @@ impl SyncNode {
             transport,
             router,
             memory_lookup,
-            allowlist: config.allowlist,
-            revocations: config.revocations,
-            trusted_roots,
-            authorized_issuers,
-            leases,
-            clock: config.clock,
+            auth,
             hlc,
             tree_heads: crate::transparency::SharedTreeHeadTracker::new(),
             scopes,
@@ -373,19 +374,19 @@ impl SyncNode {
         self.memory_lookup.add_endpoint_info(addr);
     }
 
-    /// Access the live peer allowlist.
+    /// Access the in-memory allowlist (not used by nodes bound with durable policy).
     pub const fn allowlist(&self) -> &crate::trust::SharedAllowlist {
-        &self.allowlist
+        &self.auth.allowlist
     }
 
     /// Access the live convergent revocation set.
     pub const fn revocations(&self) -> &crate::capability::SharedRevocationSet {
-        &self.revocations
+        &self.auth.revocations
     }
 
     /// Access the configured trusted root capability issuers.
     pub const fn trusted_roots(&self) -> &std::collections::BTreeSet<iroh::EndpointId> {
-        &self.trusted_roots
+        &self.auth.trusted_roots
     }
 
     /// Access the underlying production [`crate::transport::IrohTransport`].
@@ -430,7 +431,7 @@ impl SyncNode {
 
     /// Access the live capability lease table (for inspection or tests).
     pub const fn leases(&self) -> &crate::capability::SharedCapabilityLeases {
-        &self.leases
+        &self.auth.leases
     }
 
     /// Export `scope` from `workspace` and publish its bundle, blobs, and RBSR index.
@@ -488,8 +489,9 @@ impl SyncNode {
         vault_id: &str,
         bootstrap: Vec<iroh::EndpointId>,
     ) -> crate::error::Result<VaultGossipTopic> {
+        let peers = self.auth.policy_peers()?;
         for peer in &bootstrap {
-            if !self.allowlist.is_allowed(*peer) {
+            if !peers.is_allowed(*peer) {
                 return Err(crate::error::Failure::UnauthorizedPeer(peer.to_string()));
             }
         }
@@ -506,12 +508,7 @@ impl SyncNode {
         Ok(VaultGossipTopic {
             vault_id: vault_id.to_owned(),
             secret_key: self.secret_key.clone(),
-            allowlist: self.allowlist.clone(),
-            revocations: self.revocations.clone(),
-            trusted_roots: self.trusted_roots.clone(),
-            authorized_issuers: self.authorized_issuers.clone(),
-            leases: self.leases.clone(),
-            clock: std::sync::Arc::clone(&self.clock),
+            auth: self.auth.clone(),
             hlc: self.hlc.clone(),
             tree_heads: self.tree_heads.clone(),
             high_water: std::collections::BTreeMap::new(),
@@ -792,13 +789,14 @@ impl SyncNode {
         peer: iroh::EndpointId,
         capability: Option<&crate::capability::CapabilityToken>,
     ) -> crate::error::Result<u64> {
-        if !self.allowlist.is_allowed(peer) && capability.is_none() {
+        let peers = self.auth.policy_peers()?;
+        if !peers.is_allowed(peer) && capability.is_none() {
             return Err(crate::error::Failure::UnauthorizedPeer(peer.to_string()));
         }
-        let local = self.revocations.snapshot()?;
+        let local = self.auth.revocations.snapshot()?;
         let all_local: Vec<crate::capability::RevocationTombstone> =
             local.tombstones().cloned().collect();
-        let authorized_revokers = self.revokers_for_sync(capability);
+        let authorized_revokers = self.revokers_for_sync(capability, &peers);
         let (mut merged_total, mut pull_cursor, mut has_more_pages) = self
             .push_revocation_chunks(peer, &all_local, capability, &authorized_revokers)
             .await?;
@@ -813,6 +811,7 @@ impl SyncNode {
                 .exchange_revocation_page(peer, Vec::new(), pull_cursor, capability)
                 .await?;
             let merged = self
+                .auth
                 .revocations
                 .merge_tombstones_authorized(&page, &authorized_revokers)?;
             merged_total = merged_total.saturating_add(merged);
@@ -828,10 +827,9 @@ impl SyncNode {
     fn revokers_for_sync(
         &self,
         capability: Option<&crate::capability::CapabilityToken>,
+        peers: &crate::trust::SharedAllowlist,
     ) -> std::collections::BTreeSet<iroh::EndpointId> {
-        let mut revokers = self
-            .authorized_issuers
-            .effective_revokers(&self.trusted_roots, &self.allowlist);
+        let mut revokers = self.auth.effective_revokers(peers);
         if let Some(token) = capability {
             for link in &token.links {
                 revokers.insert(link.issuer);
@@ -862,6 +860,7 @@ impl SyncNode {
                 .exchange_revocation_page(peer, chunk.to_vec(), pull_cursor, capability)
                 .await?;
             let merged = self
+                .auth
                 .revocations
                 .merge_tombstones_authorized(&page, authorized_revokers)?;
             merged_total = merged_total.saturating_add(merged);
@@ -1047,8 +1046,9 @@ impl SyncNode {
         scope: &mneme_core::ScopeId,
         required_authority: crate::capability::CapabilityAuthority,
     ) -> crate::error::Result<()> {
-        let now_secs = crate::capability::timestamp_to_epoch_secs(self.clock.now())?;
-        let revocations = self.revocations.snapshot()?;
+        let _peers = self.auth.policy_peers()?;
+        let now_secs = crate::capability::timestamp_to_epoch_secs(self.auth.clock.now())?;
+        let revocations = self.auth.revocations.snapshot()?;
         let _verified = crate::capability::verify_capability_with_policy(
             &crate::capability::VerificationRequest {
                 token: capability,
@@ -1057,7 +1057,7 @@ impl SyncNode {
                 scope,
                 required_authority,
                 now_secs,
-                trusted_roots: &self.trusted_roots,
+                trusted_roots: &self.auth.trusted_roots,
                 revocations: &revocations,
             },
             crate::capability::RootTrustPolicy::AllowAnySignedRoot,
@@ -1202,10 +1202,11 @@ impl SyncNode {
         peer: iroh::EndpointId,
         scope: &mneme_core::ScopeId,
     ) -> crate::error::Result<()> {
-        if !self.allowlist.is_allowed(peer) {
+        let peers = self.auth.policy_peers()?;
+        if !peers.is_allowed(peer) {
             return Err(crate::error::Failure::UnauthorizedPeer(peer.to_string()));
         }
-        if !self.allowlist.allows_scope(peer, scope) {
+        if !peers.allows_scope(peer, scope) {
             return Err(crate::error::Failure::ScopeDenied {
                 peer: peer.to_string(),
                 scope: scope.to_string(),
@@ -1820,14 +1821,44 @@ fn unexpected_control_response(
     }
 }
 
+struct GossipDialPolicy(crate::protocol::CapabilityAuthorizer);
+
+impl std::fmt::Debug for GossipDialPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GossipDialPolicy").finish_non_exhaustive()
+    }
+}
+
+impl iroh::endpoint::EndpointHooks for GossipDialPolicy {
+    async fn before_connect(
+        &self,
+        remote: &iroh::EndpointAddr,
+        alpn: &[u8],
+    ) -> iroh::endpoint::BeforeConnectOutcome {
+        use iroh::endpoint::BeforeConnectOutcome;
+        if alpn == iroh_gossip::ALPN
+            && !self
+                .0
+                .permits_connection(remote.id, crate::capability::CapabilityAuthority::SyncPull)
+        {
+            return BeforeConnectOutcome::Reject;
+        }
+        BeforeConnectOutcome::Accept
+    }
+}
+
 async fn bind_iroh_endpoint(
     config: &SyncNodeConfig,
     memory_lookup: &iroh::address_lookup::memory::MemoryLookup,
+    auth: &crate::protocol::CapabilityAuthorizer,
 ) -> crate::error::Result<iroh::Endpoint> {
     let mut builder = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
         .secret_key(config.secret_key.clone())
         .relay_mode(config.relay.clone().into_iroh())
         .address_lookup(memory_lookup.clone());
+    if auth.durable_policy.is_some() {
+        builder = builder.hooks(GossipDialPolicy(auth.clone()));
+    }
     if matches!(
         config.discovery,
         crate::protocol::DiscoveryMode::MdnsOnly | crate::protocol::DiscoveryMode::MdnsAndDht

@@ -274,14 +274,7 @@ impl ReplSession {
         mut query: crate::Query,
     ) -> Result<crate::QueryResult, crate::Error> {
         let requested_revision = if let Some(workspace) = workspace {
-            let current_generation = workspace.eligibility_generation()?;
-            if current_generation != self.build.context.eligibility_generation {
-                return Err(mneme_store::Failure::BarrierAdvanced {
-                    pinned: self.build.context.eligibility_generation,
-                    current: current_generation,
-                }
-                .into());
-            }
+            self.verify_eligibility(workspace)?;
             let current_revision = workspace.current_revision()?;
             if self.build.context.requested_was_head {
                 current_revision
@@ -327,20 +320,61 @@ impl ReplSession {
         &self.build.eclasses
     }
 
-    /// Extract the lowest-cost algebraic term representing `target` from this session's
-    /// e-graph within the requested epistemic `stratum`.
-    pub fn extract_term(
-        &self,
-        target: &mneme_core::Value,
+    /// Extract the lowest-cost term representing a ground expression, charging
+    /// work to the same per-step and cumulative budgets as rule evaluation.
+    pub fn extract_expr(
+        &mut self,
+        target: &crate::TermExpr,
         stratum: crate::EpistemicStatus,
         cost_model: &dyn crate::CostModel,
-    ) -> Option<crate::ExtractedTerm> {
-        self.build.extract_term(target, stratum, cost_model)
+    ) -> Result<Option<crate::ExtractedTerm>, crate::Error> {
+        let remaining = self.remaining_total_work()?;
+        let mut limits = self.repl_limits.per_step.clone();
+        limits.max_work = limits.max_work.min(remaining);
+        let mut budget = crate::engine::Budget {
+            limits: &limits,
+            work: 0,
+            stored_rows: 0,
+            start: crate::engine::evaluation_start(),
+            cancellation: None,
+            status: crate::ExecutionStatus::Complete,
+            limit_reached: false,
+            support_truncated: false,
+            max_intervals_per_fact: 0,
+        };
+        let result = self.build.eclasses.extract_expr_with_work(
+            target,
+            stratum,
+            cost_model,
+            &mut |amount| budget.is_active() && budget.charge(amount),
+        );
+        let completed_in_budget = budget.is_active() && budget.charge(0);
+        self.total_work = self.total_work.saturating_add(budget.work);
+        if !completed_in_budget {
+            return Err(crate::Error::LimitExceeded(
+                "extraction work or time budget exhausted".to_owned(),
+            ));
+        }
+        Ok(result)
     }
 
     /// Pinned evaluation context for this session.
     pub fn context(&self) -> &crate::BuildContext {
         &self.build.context
+    }
+
+    /// Reject cached state from before a retention barrier. Ordinary head
+    /// movement is not an eligibility change for a pinned session.
+    pub fn verify_eligibility(
+        &self,
+        workspace: &mneme_store::Workspace,
+    ) -> Result<(), crate::Error> {
+        let pinned = self.context().eligibility_generation;
+        let current = workspace.eligibility_generation()?;
+        if current != pinned {
+            return Err(mneme_store::Failure::BarrierAdvanced { pinned, current }.into());
+        }
+        Ok(())
     }
 
     /// Active rules in this session.

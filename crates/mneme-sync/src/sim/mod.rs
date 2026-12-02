@@ -1901,6 +1901,7 @@ fn build_node_protocol_stack(
         guard.configured_vaults.insert(ctx.vault_id.to_owned());
     }
     let auth = crate::protocol::CapabilityAuthorizer {
+        durable_policy: None,
         allowlist,
         leases: crate::capability::SharedCapabilityLeases::new(),
         trusted_roots,
@@ -2507,6 +2508,7 @@ fn build_wired_transport(
     }
     let clock_arc: std::sync::Arc<dyn mneme_store::Clock> = std::sync::Arc::new(mesh.clock.clone());
     let auth_a = crate::protocol::CapabilityAuthorizer {
+        durable_policy: None,
         allowlist: allow_a,
         leases: crate::capability::SharedCapabilityLeases::new(),
         trusted_roots,

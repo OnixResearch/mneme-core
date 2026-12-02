@@ -14,7 +14,7 @@ use std::io::Write;
 use std::str::FromStr;
 
 const ALLOWLIST_SCHEMA: &str = "mneme.sync-peers.v1";
-const MAX_ALLOWLIST_BYTES: u64 = 256 * 1024;
+pub(crate) const MAX_ALLOWLIST_BYTES: u64 = 256 * 1024;
 const SECRET_KEY_LEN: usize = 32;
 
 /// Scopes accepted from or served to a trusted peer.
@@ -115,23 +115,14 @@ impl PeerAllowlist {
 
     /// Load a persisted allowlist; returns an empty deny-by-default list if absent.
     pub fn load(path: &std::path::Path) -> crate::error::Result<Self> {
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::new()),
-            Err(error) => {
-                return Err(crate::error::Failure::Io(format!(
-                    "read allowlist {}: {error}",
-                    path.display()
-                )));
-            }
-        };
-        if bytes.len() as u64 > MAX_ALLOWLIST_BYTES {
-            return Err(crate::error::Failure::SizeLimitExceeded {
-                actual_bytes: bytes.len() as u64,
-                limit_bytes: MAX_ALLOWLIST_BYTES,
-            });
+        match read_policy_file(path, MAX_ALLOWLIST_BYTES)? {
+            Some(bytes) => Self::decode(&bytes),
+            None => Ok(Self::new()),
         }
-        let doc: AllowlistDocument = serde_json::from_slice(&bytes).map_err(|error| {
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> crate::error::Result<Self> {
+        let doc: AllowlistDocument = serde_json::from_slice(bytes).map_err(|error| {
             crate::error::Failure::InvalidConfig(format!("parse allowlist: {error}"))
         })?;
         if doc.schema != ALLOWLIST_SCHEMA {
@@ -169,6 +160,7 @@ impl PeerAllowlist {
         let encoded = serde_json::to_vec_pretty(&doc).map_err(|error| {
             crate::error::Failure::InvalidConfig(format!("encode allowlist: {error}"))
         })?;
+        check_policy_size(encoded.len() as u64, MAX_ALLOWLIST_BYTES)?;
         write_atomic(path, &encoded)
     }
 }
@@ -279,6 +271,63 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
+pub(crate) fn read_policy_file(
+    path: &std::path::Path,
+    limit_bytes: u64,
+) -> crate::error::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    Ok(read_policy_file_into(path, limit_bytes, &mut bytes)?.then_some(bytes))
+}
+
+pub(crate) fn read_policy_file_into(
+    path: &std::path::Path,
+    limit_bytes: u64,
+    bytes: &mut Vec<u8>,
+) -> crate::error::Result<bool> {
+    use std::io::Read;
+
+    let io_error =
+        |error| crate::error::Failure::Io(format!("read sync policy {}: {error}", path.display()));
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            return Err(crate::error::Failure::InvalidConfig(format!(
+                "sync policy {} is not a regular file",
+                path.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(io_error(error)),
+    }
+    let file = std::fs::File::open(path).map_err(io_error)?;
+    let metadata = file.metadata().map_err(io_error)?;
+    if !metadata.is_file() {
+        return Err(crate::error::Failure::InvalidConfig(format!(
+            "sync policy {} is not a regular file",
+            path.display()
+        )));
+    }
+    check_policy_size(metadata.len(), limit_bytes)?;
+    bytes.clear();
+    // Allow the EOF check without growing the buffer on a full file.
+    bytes.reserve(metadata.len().saturating_add(1) as usize);
+    file.take(limit_bytes.saturating_add(1))
+        .read_to_end(bytes)
+        .map_err(io_error)?;
+    check_policy_size(bytes.len() as u64, limit_bytes)?;
+    Ok(true)
+}
+
+fn check_policy_size(actual_bytes: u64, limit_bytes: u64) -> crate::error::Result<()> {
+    if actual_bytes > limit_bytes {
+        return Err(crate::error::Failure::SizeLimitExceeded {
+            actual_bytes,
+            limit_bytes,
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> crate::error::Result<()> {
     let parent = path
         .parent()
@@ -297,6 +346,12 @@ pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> crate::error
     temp.persist(path).map_err(|error| {
         crate::error::Failure::Io(format!("persist {}: {}", path.display(), error.error))
     })?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| {
+            crate::error::Failure::Io(format!("sync directory {}: {error}", parent.display()))
+        })?;
     Ok(())
 }
 

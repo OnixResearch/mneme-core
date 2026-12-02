@@ -54,6 +54,35 @@ impl SyncPaths {
     pub fn revocations_path(&self) -> std::path::PathBuf {
         self.state_dir.join("revocations.json")
     }
+
+    pub(crate) fn policy_initialized_path(&self) -> std::path::PathBuf {
+        self.state_dir.join(".policy-initialized")
+    }
+
+    /// Serialize policy read-modify-write transactions. Hold the returned file until publication.
+    pub fn lock_policy(&self) -> crate::error::Result<std::fs::File> {
+        let path = self.state_dir.join(".policy.lock");
+        let io_error = |error| {
+            crate::error::Failure::Io(format!("lock sync policy {}: {error}", path.display()))
+        };
+        std::fs::create_dir_all(&self.state_dir).map_err(io_error)?;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(io_error)?;
+        lock.lock().map_err(io_error)?;
+        if crate::policy::exists(&self.policy_initialized_path())? {
+            for path in [self.allowlist_path(), self.revocations_path()] {
+                if !crate::policy::exists(&path)? {
+                    return Err(crate::policy::missing_policy(&path));
+                }
+            }
+        }
+        Ok(lock)
+    }
 }
 
 /// Persisted receipt of the most recent verified pull for a `(scope, peer)`.
