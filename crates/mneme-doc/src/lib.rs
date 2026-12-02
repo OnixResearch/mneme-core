@@ -1611,11 +1611,10 @@ impl<'w> Documents<'w> {
     /// Create a document from exact supplied bytes, without updating a document
     /// at the given path or replacing an existing working file.
     ///
-    /// The document ID must be omitted and the path must be unused in the base
-    /// revision. An already-identical regular file is accepted for recovery.
-    /// Publication always expects absence, so the coordinator can recognize
-    /// identical bytes but cannot replace different bytes. A same-key retry
-    /// returns the original revision and its recorded publication state.
+    /// The document ID must be omitted and the path must be unused in both the
+    /// base revision and the working tree. Publication never replaces a file
+    /// that appears after the absence check. A same-key retry returns the
+    /// original revision and its recorded publication state.
     pub fn create_source(
         &mut self,
         request: ImportRequest,
@@ -1650,23 +1649,24 @@ impl<'w> Documents<'w> {
         if context.paths.contains_key(&request.path) {
             return Err(DocumentError::Conflict("a note already exists"));
         }
-        self.require_available_working_file(&request.path, bytes)?;
+        self.require_absent_working_file(&request.path)?;
         let prepared = self.prepare_source_with(&context, &request, bytes)?;
         self.commit_prepared(request, prepared, SourceEffect::Create, fingerprint)
     }
 
-    fn require_available_working_file(&self, path: &str, bytes: &[u8]) -> Result<()> {
-        match mneme_store::payload::inspect_working_file(self.workspace.root(), path)? {
-            mneme_store::payload::WorkingEntry::Absent => Ok(()),
-            mneme_store::payload::WorkingEntry::Regular(existing)
-                if existing.as_slice() == bytes =>
-            {
-                Ok(())
-            }
-            mneme_store::payload::WorkingEntry::Regular(_)
-            | mneme_store::payload::WorkingEntry::NotRegular => {
-                Err(DocumentError::Conflict("a working file already exists"))
-            }
+    fn require_absent_working_file(&self, path: &str) -> Result<()> {
+        let root = self.workspace.root();
+        let tree = mneme_store::payload::WorkingTree::of(root)?;
+        let relative = std::path::Path::new(path);
+        if !tree.admits(relative) {
+            return Err(mneme_store::Failure::PathEscapes(path.to_owned()).into());
+        }
+        let mut target = tree.directory(root);
+        target.push(relative);
+        match std::fs::symlink_metadata(&target) {
+            Ok(_) => Err(DocumentError::Conflict("a working file already exists")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(mneme_store::Failure::io(target, error).into()),
         }
     }
 

@@ -1189,21 +1189,31 @@ fn create_source_cannot_update_the_winner_of_a_stale_base() {
     let source = b"# New note\n\nAuthored text.\n";
     let first = harness.request("create-first", None, path, None);
     let stale = harness.request("create-stale", None, path, None);
-    let created = mneme_doc::Documents::new(&mut harness.workspace)
+    harness.reopen_with(Box::new(mneme_store::FaultAt(
+        mneme_store::FaultPoint::AfterCommit,
+    )));
+    let publication_interrupted = mneme_doc::Documents::new(&mut harness.workspace)
         .create_source(first, source)
-        .expect("first creation");
+        .expect_err("first creation committed without publication");
+    assert!(matches!(
+        publication_interrupted,
+        mneme_doc::DocumentError::Store(mneme_store::Failure::InjectedFault(
+            mneme_store::FaultPoint::AfterCommit
+        ))
+    ));
+    harness.reopen_with(Box::new(mneme_store::NoFaults));
+    let head = harness.workspace.current_revision().expect("head");
+    assert_ne!(head, stale.base_revision);
+    assert_eq!(harness.working_file(path), None);
     let error = mneme_doc::Documents::new(&mut harness.workspace)
         .create_source(stale, source)
-        .expect_err("stale base even with identical working bytes");
+        .expect_err("stale base even before the winning note is published");
     assert!(matches!(
         error,
         mneme_doc::DocumentError::Store(mneme_store::Failure::StaleBase { .. })
     ));
-    assert_eq!(
-        harness.workspace.current_revision().expect("head"),
-        created.workspace_revision
-    );
-    assert_eq!(harness.working_file(path), Some(source.to_vec()));
+    assert_eq!(harness.workspace.current_revision().expect("head"), head);
+    assert_eq!(harness.working_file(path), None);
 }
 
 #[test]
