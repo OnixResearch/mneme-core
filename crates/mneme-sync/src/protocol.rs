@@ -1040,7 +1040,7 @@ pub(crate) struct PublishedScopeEntry {
 /// Shared authorization bundle for capability-enforced ALPN handlers.
 #[derive(Clone)]
 pub(crate) struct CapabilityAuthorizer {
-    pub(crate) durable_policy: Option<std::sync::Arc<crate::policy::DurablePolicy>>,
+    pub(crate) durable_policy: Option<std::sync::Arc<crate::capability::policy::LiveAuthorization>>,
     pub(crate) allowlist: crate::trust::SharedAllowlist,
     pub(crate) leases: crate::capability::SharedCapabilityLeases,
     pub(crate) trusted_roots: std::collections::BTreeSet<iroh::EndpointId>,
@@ -1186,7 +1186,7 @@ impl CapabilityAuthorizer {
             if !entry.authorized_hashes.contains(&hash) {
                 continue;
             }
-            let permitted = if peers.is_allowed(remote) {
+            let is_permitted = if peers.is_allowed(remote) {
                 peers.allows_scope(remote, scope)
             } else {
                 self.has_scoped_lease(
@@ -1196,7 +1196,7 @@ impl CapabilityAuthorizer {
                     crate::capability::CapabilityAuthority::SyncPull,
                 )
             };
-            if permitted {
+            if is_permitted {
                 return true;
             }
         }

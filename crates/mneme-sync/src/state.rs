@@ -74,10 +74,10 @@ impl SyncPaths {
             .open(&path)
             .map_err(io_error)?;
         lock.lock().map_err(io_error)?;
-        if crate::policy::exists(&self.policy_initialized_path())? {
+        if crate::capability::policy::exists(&self.policy_initialized_path())? {
             for path in [self.allowlist_path(), self.revocations_path()] {
-                if !crate::policy::exists(&path)? {
-                    return Err(crate::policy::missing_policy(&path));
+                if !crate::capability::policy::exists(&path)? {
+                    return Err(crate::capability::policy::absent_authorization_file(&path));
                 }
             }
         }

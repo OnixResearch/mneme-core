@@ -15,6 +15,8 @@
 
 use std::str::FromStr;
 
+pub(crate) mod policy;
+
 /// Schema tag for persisted standalone capability tokens.
 pub const CAPABILITY_SCHEMA: &str = "mneme.sync-capability.v1";
 /// Schema tag for persisted local capability stores.

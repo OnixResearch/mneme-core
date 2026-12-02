@@ -3159,13 +3159,14 @@ impl Documents<'_> {
             return Err(DocumentError::Diagnostics(prepared.validated.diagnostics));
         }
         let publications = if matches!(effect, SourceEffect::Create | SourceEffect::Save) {
-            let expected_previous = match effect {
-                SourceEffect::Save => self.save_expected_previous(
+            let expected_previous = if matches!(effect, SourceEffect::Save) {
+                self.save_expected_previous(
                     &request.path,
                     prepared.existing_source,
                     prepared.existing_digest,
-                )?,
-                _ => None,
+                )?
+            } else {
+                None
             };
             vec![mneme_store::PublicationDraft {
                 path: request.path.clone(),

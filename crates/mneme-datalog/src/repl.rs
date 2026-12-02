@@ -342,15 +342,15 @@ impl ReplSession {
             support_truncated: false,
             max_intervals_per_fact: 0,
         };
-        let result = self.build.eclasses.extract_expr_with_work(
-            target,
-            stratum,
-            cost_model,
-            &mut |amount| budget.is_active() && budget.charge(amount),
-        );
-        let completed_in_budget = budget.is_active() && budget.charge(0);
+        let result =
+            self.build
+                .eclasses
+                .extract_expr_with_work(target, stratum, cost_model, |amount| {
+                    budget.is_active() && budget.charge(amount)
+                });
+        let is_completed_in_budget = budget.is_active() && budget.charge(0);
         self.total_work = self.total_work.saturating_add(budget.work);
-        if !completed_in_budget {
+        if !is_completed_in_budget {
             return Err(crate::Error::LimitExceeded(
                 "extraction work or time budget exhausted".to_owned(),
             ));

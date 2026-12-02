@@ -1030,9 +1030,16 @@ impl EClassTable {
         stratum: crate::EpistemicStatus,
         cost_model: &dyn CostModel,
     ) -> Option<ExtractedTerm> {
-        extract_from_table(self, target, Some(target), stratum, cost_model, &mut |_| {
-            true
-        })
+        extract_from_table(
+            self,
+            ExtractInput {
+                target,
+                accepted_target: Some(target),
+                stratum,
+                cost_model,
+            },
+            |_| true,
+        )
     }
 
     /// Extract for a ground expression without replacing its accepted witness
@@ -1043,7 +1050,7 @@ impl EClassTable {
         stratum: crate::EpistemicStatus,
         cost_model: &dyn CostModel,
     ) -> Option<ExtractedTerm> {
-        self.extract_expr_with_work(target, stratum, cost_model, &mut |_| true)
+        self.extract_expr_with_work(target, stratum, cost_model, |_| true)
     }
 
     pub(crate) fn extract_expr_with_work(
@@ -1051,33 +1058,46 @@ impl EClassTable {
         target: &TermExpr,
         stratum: crate::EpistemicStatus,
         cost_model: &dyn CostModel,
-        charge: &mut impl FnMut(u64) -> bool,
+        mut charge: impl FnMut(u64) -> bool,
     ) -> Option<ExtractedTerm> {
         if stratum == crate::EpistemicStatus::Rejected {
             return None;
         }
         if let TermExpr::Leaf(crate::Term::Constant(value)) = target {
-            return extract_from_table(self, value, Some(value), stratum, cost_model, charge);
+            return extract_from_table(
+                self,
+                ExtractInput {
+                    target: value,
+                    accepted_target: Some(value),
+                    stratum,
+                    cost_model,
+                },
+                &mut charge,
+            );
         }
-        let accepted_target = eval_ground_term(self, target, true, charge);
+        let accepted_target = eval_ground_term(self, target, true, &mut charge);
         if stratum == crate::EpistemicStatus::Accepted {
             return extract_from_table(
                 self,
-                accepted_target.as_ref()?,
-                None,
-                stratum,
-                cost_model,
-                charge,
+                ExtractInput {
+                    target: accepted_target.as_ref()?,
+                    accepted_target: None,
+                    stratum,
+                    cost_model,
+                },
+                &mut charge,
             );
         }
-        let lookup = eval_ground_term(self, target, false, charge)?;
+        let lookup = eval_ground_term(self, target, false, &mut charge)?;
         extract_from_table(
             self,
-            &lookup,
-            accepted_target.as_ref(),
-            stratum,
-            cost_model,
-            charge,
+            ExtractInput {
+                target: &lookup,
+                accepted_target: accepted_target.as_ref(),
+                stratum,
+                cost_model,
+            },
+            &mut charge,
         )
     }
 
@@ -1302,19 +1322,30 @@ fn is_better_candidate(cand: &ExtractCandidate, current: &ExtractCandidate) -> b
     mneme_kernel::egraph::is_strictly_better_extraction(cand.cost, cand_tie, current.cost, cur_tie)
 }
 
+/// One extraction query: target, optional accepted witness, and cost policy.
+struct ExtractInput<'a> {
+    target: &'a mneme_core::Value,
+    accepted_target: Option<&'a mneme_core::Value>,
+    stratum: crate::EpistemicStatus,
+    cost_model: &'a dyn CostModel,
+}
+
 fn extract_from_table(
     table: &EClassTable,
-    target: &mneme_core::Value,
-    accepted_target: Option<&mneme_core::Value>,
-    stratum: crate::EpistemicStatus,
-    cost_model: &dyn CostModel,
-    charge: &mut impl FnMut(u64) -> bool,
+    input: ExtractInput<'_>,
+    mut charge: impl FnMut(u64) -> bool,
 ) -> Option<ExtractedTerm> {
+    let ExtractInput {
+        target,
+        accepted_target,
+        stratum,
+        cost_model,
+    } = input;
     if stratum == crate::EpistemicStatus::Rejected {
         return None;
     }
     let is_accepted = stratum == crate::EpistemicStatus::Accepted;
-    let tier_enodes = collect_extraction_enodes(table, is_accepted, charge)?;
+    let tier_enodes = collect_extraction_enodes(table, is_accepted, &mut charge)?;
     let tier = if is_accepted {
         &table.accepted
     } else {
@@ -1331,10 +1362,12 @@ fn extract_from_table(
         .insert(target.clone());
     classes = register_enode_classes(&tier_enodes, classes);
 
-    let mut best = seed_leaf_candidates(&classes, cost_model, charge)?;
+    let mut best = seed_leaf_candidates(&classes, cost_model, &mut charge)?;
     let max_rounds = classes.len().saturating_add(1);
     for _ in 0..max_rounds {
-        let is_changed = relax_extraction_round(&tier_enodes, cost_model, &mut best, charge)?;
+        let (next_best, is_changed) =
+            relax_extraction_round(&tier_enodes, cost_model, best, &mut charge)?;
+        best = next_best;
         if !is_changed {
             break;
         }
@@ -1343,7 +1376,7 @@ fn extract_from_table(
     let winner = best.remove(&target_rep)?;
     let is_witnessed = is_accepted
         || accepted_target.is_some_and(|target| {
-            eval_ground_term(table, &winner.term, true, charge).as_ref()
+            eval_ground_term(table, &winner.term, true, &mut charge).as_ref()
                 == Some(table.find_accepted(target))
         });
     let status = if is_witnessed {
@@ -1373,7 +1406,7 @@ fn tier_find(
 fn collect_extraction_enodes(
     table: &EClassTable,
     is_accepted: bool,
-    charge: &mut impl FnMut(u64) -> bool,
+    mut charge: impl FnMut(u64) -> bool,
 ) -> Option<Vec<(ENode, mneme_core::Value)>> {
     let mut unique = std::collections::BTreeSet::new();
     if is_accepted {
@@ -1428,7 +1461,7 @@ fn register_enode_classes(
 fn seed_leaf_candidates(
     classes: &ClassMemberMap,
     cost_model: &dyn CostModel,
-    charge: &mut impl FnMut(u64) -> bool,
+    mut charge: impl FnMut(u64) -> bool,
 ) -> Option<std::collections::BTreeMap<mneme_core::Value, ExtractCandidate>> {
     let max_classes = classes.len();
     let mut best: std::collections::BTreeMap<mneme_core::Value, ExtractCandidate> =
@@ -1465,15 +1498,19 @@ fn seed_leaf_candidates(
 fn relax_extraction_round(
     enodes: &[(ENode, mneme_core::Value)],
     cost_model: &dyn CostModel,
-    best: &mut std::collections::BTreeMap<mneme_core::Value, ExtractCandidate>,
-    charge: &mut impl FnMut(u64) -> bool,
-) -> Option<bool> {
+    mut best: std::collections::BTreeMap<mneme_core::Value, ExtractCandidate>,
+    mut charge: impl FnMut(u64) -> bool,
+) -> Option<(
+    std::collections::BTreeMap<mneme_core::Value, ExtractCandidate>,
+    bool,
+)> {
     let mut is_changed = false;
     for (node, out_rep) in enodes {
         if !charge(enode_work(node)) {
             return None;
         }
-        let Some(cand) = build_enode_candidate(node, out_rep, cost_model, best, charge) else {
+        let Some(cand) = build_enode_candidate(node, out_rep, cost_model, &best, &mut charge)
+        else {
             if !charge(0) {
                 return None;
             }
@@ -1487,7 +1524,7 @@ fn relax_extraction_round(
             is_changed = true;
         }
     }
-    Some(is_changed)
+    Some((best, is_changed))
 }
 
 fn build_enode_candidate(
@@ -1495,7 +1532,7 @@ fn build_enode_candidate(
     out_rep: &mneme_core::Value,
     cost_model: &dyn CostModel,
     best: &std::collections::BTreeMap<mneme_core::Value, ExtractCandidate>,
-    charge: &mut impl FnMut(u64) -> bool,
+    mut charge: impl FnMut(u64) -> bool,
 ) -> Option<ExtractCandidate> {
     let mut child_costs = Vec::with_capacity(node.args.len());
     let mut child_terms = Vec::with_capacity(node.args.len());
@@ -1535,7 +1572,7 @@ fn eval_ground_term(
     table: &EClassTable,
     root: &TermExpr,
     is_accepted: bool,
-    charge: &mut impl FnMut(u64) -> bool,
+    mut charge: impl FnMut(u64) -> bool,
 ) -> Option<mneme_core::Value> {
     let mut stack = Vec::with_capacity(32);
     let mut values: Vec<mneme_core::Value> = Vec::with_capacity(32);
@@ -1568,7 +1605,7 @@ fn eval_ground_term(
             }
             let start = values.len().saturating_sub(arity);
             let arg_vals: Vec<mneme_core::Value> = values.drain(start..).collect();
-            let found = find_enode_output(table, constructor, arg_vals, is_accepted, charge)?;
+            let found = find_enode_output(table, constructor, arg_vals, is_accepted, &mut charge)?;
             values.push(found);
         }
     }
@@ -1584,7 +1621,7 @@ fn find_enode_output(
     constructor: &str,
     canonical_args: Vec<mneme_core::Value>,
     is_accepted: bool,
-    charge: &mut impl FnMut(u64) -> bool,
+    mut charge: impl FnMut(u64) -> bool,
 ) -> Option<mneme_core::Value> {
     let lookup = ENode {
         constructor: constructor.to_owned(),

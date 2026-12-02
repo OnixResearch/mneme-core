@@ -166,84 +166,121 @@ impl VaultGossipTopic {
             let iroh_gossip::Event::Received(message) = event else {
                 continue;
             };
-            let Ok(peers) = self.auth.policy_peers() else {
-                continue;
-            };
-            let required = crate::capability::CapabilityAuthority::SyncPull;
-            if self.auth.durable_policy.is_some()
-                && !self.auth.permits_connection_with_peers(
-                    &peers,
-                    message.delivered_from,
-                    required,
-                )
-            {
-                continue;
+            if let Some(announcement) = self.accept_gossip(&message) {
+                return Ok(Some(announcement));
             }
-            if message.content.len() <= crate::protocol::MAX_GOSSIP_MESSAGE_BYTES
-                && let Ok(eq_proof) =
-                    crate::transparency::EquivocationProof::decode_verified(&message.content)
-                && eq_proof.sth_first.vault_id == self.vault_id
-            {
-                if self
-                    .tree_heads
-                    .record_verified_equivocation(eq_proof)
-                    .is_err()
-                {
-                    // Already validated by `decode_verified`; ignore duplicate/lock error.
-                }
-                continue;
-            }
-            if message.content.len() <= crate::protocol::MAX_GOSSIP_MESSAGE_BYTES
-                && let Ok(tombstone) = serde_json::from_slice::<
-                    crate::capability::RevocationTombstone,
-                >(&message.content)
-                && tombstone.vault_id == self.vault_id
-            {
-                let revokers = self.auth.effective_revokers(&peers);
-                if let Err(error) = self
-                    .auth
-                    .revocations
-                    .insert_authorized(tombstone, &revokers)
-                {
-                    tracing::debug!(%error, "ignoring untrusted or conflicting gossip revocation");
-                }
-                continue;
-            }
-            let Ok(announcement) = crate::protocol::HeadAnnouncement::decode(&message.content)
-            else {
-                continue;
-            };
-            let Ok(origin) = announcement.verify_signature() else {
-                continue;
-            };
-            if announcement.vault_id != self.vault_id {
-                continue;
-            }
-            let Ok(scope) = crate::protocol::parse_scope_id(&announcement.scope) else {
-                continue;
-            };
-            if !peers.allows_scope(origin, &scope)
-                && !self
-                    .auth
-                    .has_scoped_lease(origin, &self.vault_id, &scope, required)
-            {
-                continue;
-            }
-            if let Some(remote_hlc) = announcement.hlc
-                && self.hlc.observe(remote_hlc).is_err()
-            {
-                continue;
-            }
-            let key = (scope, origin);
-            if let Some(&prev_seq) = self.high_water.get(&key)
-                && announcement.seq <= prev_seq
-            {
-                continue;
-            }
-            self.high_water.insert(key, announcement.seq);
-            return Ok(Some((origin, announcement)));
         }
         Ok(None)
+    }
+
+    /// Classify one gossip message, consuming equivocations and revocations first.
+    fn accept_gossip(
+        &mut self,
+        message: &iroh_gossip::Message,
+    ) -> Option<(iroh::EndpointId, crate::protocol::HeadAnnouncement)> {
+        let peers = self.auth.policy_peers().ok()?;
+        let required = crate::capability::CapabilityAuthority::SyncPull;
+        if self.auth.durable_policy.is_some()
+            && !self
+                .auth
+                .permits_connection_with_peers(&peers, message.delivered_from, required)
+        {
+            return None;
+        }
+        if self.consume_equivocation(&message.content) {
+            return None;
+        }
+        if self.consume_revocation(&message.content, &peers) {
+            return None;
+        }
+        self.accept_announcement(&message.content, &peers)
+    }
+
+    /// Record a verified equivocation proof for this vault; malformed or
+    /// foreign proofs fall through to revocation and announcement handling.
+    fn consume_equivocation(&mut self, content: &[u8]) -> bool {
+        if content.len() > crate::protocol::MAX_GOSSIP_MESSAGE_BYTES {
+            return false;
+        }
+        let Ok(proof) = crate::transparency::EquivocationProof::decode_verified(content) else {
+            return false;
+        };
+        if proof.sth_first.vault_id != self.vault_id {
+            return false;
+        }
+        if self.tree_heads.record_verified_equivocation(proof).is_err() {
+            // Already validated by `decode_verified`; ignore duplicate/lock error.
+        }
+        true
+    }
+
+    /// Merge an authorized revocation tombstone for this vault.
+    fn consume_revocation(
+        &mut self,
+        content: &[u8],
+        peers: &crate::trust::SharedAllowlist,
+    ) -> bool {
+        if content.len() > crate::protocol::MAX_GOSSIP_MESSAGE_BYTES {
+            return false;
+        }
+        let Ok(tombstone) =
+            serde_json::from_slice::<crate::capability::RevocationTombstone>(content)
+        else {
+            return false;
+        };
+        if tombstone.vault_id != self.vault_id {
+            return false;
+        }
+        let revokers = self.auth.effective_revokers(peers);
+        if let Err(error) = self
+            .auth
+            .revocations
+            .insert_authorized(tombstone, &revokers)
+        {
+            tracing::debug!(%error, "ignoring untrusted or conflicting gossip revocation");
+        }
+        true
+    }
+
+    /// Accept a signed, authorized, strictly monotonic announcement.
+    fn accept_announcement(
+        &mut self,
+        content: &[u8],
+        peers: &crate::trust::SharedAllowlist,
+    ) -> Option<(iroh::EndpointId, crate::protocol::HeadAnnouncement)> {
+        let Ok(announcement) = crate::protocol::HeadAnnouncement::decode(content) else {
+            return None;
+        };
+        let Ok(origin) = announcement.verify_signature() else {
+            return None;
+        };
+        if announcement.vault_id != self.vault_id {
+            return None;
+        }
+        let Ok(scope) = crate::protocol::parse_scope_id(&announcement.scope) else {
+            return None;
+        };
+        let required = crate::capability::CapabilityAuthority::SyncPull;
+        if !peers.allows_scope(origin, &scope)
+            && !self
+                .auth
+                .has_scoped_lease(origin, &self.vault_id, &scope, required)
+        {
+            return None;
+        }
+        if let Some(remote_hlc) = announcement.hlc
+            && self.hlc.observe(remote_hlc).is_err()
+        {
+            return None;
+        }
+        let key = (scope, origin);
+        if let Some(&prev_seq) = self.high_water.get(&key)
+            && announcement.seq <= prev_seq
+        {
+            return None;
+        }
+        self.high_water.insert(key, announcement.seq);
+        Some((origin, announcement))
     }
 }
 
@@ -280,13 +317,14 @@ impl SyncNode {
         config: SyncNodeConfig,
         paths: &crate::state::SyncPaths,
     ) -> crate::error::Result<Self> {
-        let policy = crate::policy::DurablePolicy::open(paths, &config.revocations)?;
+        let policy =
+            crate::capability::policy::LiveAuthorization::open(paths, &config.revocations)?;
         Self::bind_inner(config, Some(std::sync::Arc::new(policy))).await
     }
 
     async fn bind_inner(
         config: SyncNodeConfig,
-        durable_policy: Option<std::sync::Arc<crate::policy::DurablePolicy>>,
+        durable_policy: Option<std::sync::Arc<crate::capability::policy::LiveAuthorization>>,
     ) -> crate::error::Result<Self> {
         let memory_lookup = iroh::address_lookup::memory::MemoryLookup::new();
         let mut trusted_roots = config.trusted_roots.clone();
@@ -1835,15 +1873,14 @@ impl iroh::endpoint::EndpointHooks for GossipDialPolicy {
         remote: &iroh::EndpointAddr,
         alpn: &[u8],
     ) -> iroh::endpoint::BeforeConnectOutcome {
-        use iroh::endpoint::BeforeConnectOutcome;
         if alpn == iroh_gossip::ALPN
             && !self
                 .0
                 .permits_connection(remote.id, crate::capability::CapabilityAuthority::SyncPull)
         {
-            return BeforeConnectOutcome::Reject;
+            return iroh::endpoint::BeforeConnectOutcome::Reject;
         }
-        BeforeConnectOutcome::Accept
+        iroh::endpoint::BeforeConnectOutcome::Accept
     }
 }
 

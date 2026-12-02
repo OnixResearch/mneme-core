@@ -310,7 +310,14 @@ pub(crate) fn read_policy_file_into(
     check_policy_size(metadata.len(), limit_bytes)?;
     bytes.clear();
     // Allow the EOF check without growing the buffer on a full file.
-    bytes.reserve(metadata.len().saturating_add(1) as usize);
+    let reserve_bytes_u64 = metadata.len().saturating_add(1);
+    let reserve_bytes = usize::try_from(reserve_bytes_u64).map_err(|_| {
+        crate::error::Failure::InvalidConfig(format!(
+            "sync policy {} size {reserve_bytes_u64} exceeds platform address space",
+            path.display()
+        ))
+    })?;
+    bytes.reserve(reserve_bytes);
     file.take(limit_bytes.saturating_add(1))
         .read_to_end(bytes)
         .map_err(io_error)?;
