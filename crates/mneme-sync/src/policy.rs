@@ -128,7 +128,7 @@ mod tests {
     const VAULT: &str = "fixture-vault";
 
     fn authorizer(paths: &SyncPaths, issuer: iroh::EndpointId) -> CapabilityAuthorizer {
-        let revocations = SharedRevocationSet::new();
+        let revocations = SharedRevocationSet::default();
         let policy = DurablePolicy::open(paths, &revocations).unwrap();
         let mut scopes = SyncScopeTable::new();
         scopes.configured_vaults.insert(VAULT.to_owned());
