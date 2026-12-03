@@ -3,10 +3,60 @@
 
 use rusqlite::OptionalExtension;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ValidationMode {
+#[derive(Clone, Copy)]
+enum ValidationMode<'a> {
     Strict,
     MerkleDag,
+    VerifiedBase(&'a super::Snapshot),
+}
+
+/// An ordinary commit's verified base, borrowed from the originating handle.
+/// Only the store can issue one. The shared snapshot cannot be mutated while
+/// this handle can use it for validation.
+pub struct BoundCommitBase<'a> {
+    workspace: &'a mut super::Workspace,
+    scope: &'a mneme_core::ScopeId,
+    snapshot: std::sync::Arc<super::Snapshot>,
+}
+
+impl BoundCommitBase<'_> {
+    /// Read the workspace while assembling the command.
+    pub fn workspace(&self) -> &super::Workspace {
+        self.workspace
+    }
+
+    /// Share the verified base with the adapter preparing this command.
+    pub fn snapshot(&self) -> std::sync::Arc<super::Snapshot> {
+        std::sync::Arc::clone(&self.snapshot)
+    }
+
+    /// Commit once using this base; normal validation and publication still run.
+    pub fn commit(
+        self,
+        command: crate::requests::CommitCommand,
+        fingerprint: mneme_core::ContentDigest,
+    ) -> crate::error::Result<super::CommitOutcome> {
+        if command.base != self.snapshot.revision {
+            return Err(crate::error::Failure::InvalidCommand(
+                "command does not name its verified base revision".to_owned(),
+            ));
+        }
+        if &command.scope != self.scope {
+            return Err(crate::error::Failure::InvalidCommand(
+                "command does not name its verified base scope".to_owned(),
+            ));
+        }
+        if command.retention.is_some() {
+            return Err(crate::error::Failure::InvalidCommand(
+                "retention commands cannot reuse a verified base".to_owned(),
+            ));
+        }
+        self.workspace.commit_command(
+            command,
+            Some(fingerprint),
+            ValidationMode::VerifiedBase(&self.snapshot),
+        )
+    }
 }
 
 struct SourceStageContext<'a> {
@@ -17,6 +67,22 @@ struct SourceStageContext<'a> {
 }
 
 impl super::Workspace {
+    /// Read and hold a base for one ordinary commit, at the current eligibility
+    /// generation. The command must use the same scope and base revision; the
+    /// coordinator rechecks the head and generation before admitting a write.
+    pub fn bound_commit_base<'a>(
+        &'a mut self,
+        revision: mneme_core::WorkspaceRevisionId,
+        scope: &'a mneme_core::ScopeId,
+    ) -> crate::error::Result<BoundCommitBase<'a>> {
+        let snapshot = std::sync::Arc::new(self.snapshot_at(revision, None)?);
+        Ok(BoundCommitBase {
+            workspace: self,
+            scope,
+            snapshot,
+        })
+    }
+
     /// Commit one command through the serialized coordinator.
     ///
     /// The command carries no adapter fingerprint, so its idempotency key
@@ -58,7 +124,7 @@ impl super::Workspace {
         &mut self,
         command: crate::requests::CommitCommand,
         fingerprint: Option<mneme_core::ContentDigest>,
-        mode: ValidationMode,
+        mode: ValidationMode<'_>,
     ) -> crate::error::Result<super::CommitOutcome> {
         self.require_restore_suppression()?;
         super::validation::validate_command(&command)?;
@@ -252,7 +318,7 @@ impl super::Workspace {
         command: &crate::requests::CommitCommand,
         request_digest: mneme_core::ContentDigest,
         fingerprint: Option<mneme_core::ContentDigest>,
-        mode: ValidationMode,
+        mode: ValidationMode<'_>,
     ) -> crate::error::Result<super::PreparedCommit> {
         let base = self.current_revision()?;
         if command.base != base {
@@ -281,7 +347,7 @@ impl super::Workspace {
         let recorded = mneme_core::RecordedTime::new(self.clock.now(), next_sequence);
         let hlc = self.tick_hlc()?;
         self.ensure_not_suppressed(command)?;
-        let prior = self.prior_snapshot_for_commit()?;
+        let prior = self.commit_base_snapshot(mode, generation)?;
         let new_records = self.validate_commit_records(command, recorded, &prior, mode)?;
         let (staged, record_files) = self.stage_commit_blobs(command, &new_records)?;
         crate::injectors::check(
@@ -314,6 +380,27 @@ impl super::Workspace {
         })
     }
 
+    fn commit_base_snapshot<'a>(
+        &self,
+        mode: ValidationMode<'a>,
+        generation: u64,
+    ) -> crate::error::Result<std::borrow::Cow<'a, super::Snapshot>> {
+        match mode {
+            ValidationMode::Strict | ValidationMode::MerkleDag => self
+                .prior_snapshot_for_commit()
+                .map(std::borrow::Cow::Owned),
+            ValidationMode::VerifiedBase(snapshot) => {
+                if snapshot.eligibility_generation != generation {
+                    return Err(crate::error::Failure::BarrierAdvanced {
+                        pinned: snapshot.eligibility_generation,
+                        current: generation,
+                    });
+                }
+                Ok(std::borrow::Cow::Borrowed(snapshot))
+            }
+        }
+    }
+
     /// The current snapshot as a commit needs it.
     ///
     /// A commit validates its batch against this snapshot and derives the new
@@ -339,7 +426,7 @@ impl super::Workspace {
         command: &crate::requests::CommitCommand,
         recorded: mneme_core::RecordedTime,
         prior: &super::Snapshot,
-        mode: ValidationMode,
+        mode: ValidationMode<'_>,
     ) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
         let envelopes: Vec<mneme_core::RecordEnvelope> = command
             .records
@@ -347,7 +434,7 @@ impl super::Workspace {
             .into_iter()
             .map(|draft| draft.into_envelope(recorded))
             .collect();
-        let new_records = if mode == ValidationMode::MerkleDag {
+        let new_records = if matches!(mode, ValidationMode::MerkleDag) {
             validate_merkle_dag_batch(&envelopes, &prior.index)?
         } else {
             let values: Vec<mneme_core::Value> = envelopes

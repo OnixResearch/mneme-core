@@ -658,22 +658,31 @@ impl DocumentContext {
     ) -> Result<Self> {
         let revision = revision.unwrap_or(workspace.current_revision()?);
         let snapshot = workspace.snapshot_at(revision, None)?;
+        Self::from_snapshot(workspace, snapshot.into())
+    }
+
+    /// Build document indices over a snapshot already checked by this workspace.
+    fn from_snapshot(
+        workspace: &mneme_store::Workspace,
+        snapshot: mneme_memory::beliefs::ViewSnapshot,
+    ) -> Result<Self> {
+        let base = snapshot.as_ref();
         let max_context_records = 1_000_000;
-        if snapshot.records.len() > max_context_records {
+        if base.records.len() > max_context_records {
             return Err(DocumentError::Invalid(
                 "document context exceeds the 1M record bound",
             ));
         }
-        let (documents, paths, entities) = index_documents(&snapshot, max_context_records)?;
-        let history = document_history(workspace, &snapshot, &documents, max_context_records)?;
+        let (documents, paths, entities) = index_documents(base, max_context_records)?;
+        let history = document_history(workspace, base, &documents, max_context_records)?;
         if history.len() > max_context_records {
             return Err(DocumentError::Invalid(
                 "document history exceeds the 1M revision bound",
             ));
         }
         let suppressions = workspace.active_suppressions()?;
-        let sequences = std::collections::BTreeMap::from([(snapshot.revision, snapshot.sequence)]);
-        let generation = snapshot.eligibility_generation;
+        let sequences = std::collections::BTreeMap::from([(base.revision, base.sequence)]);
+        let generation = base.eligibility_generation;
         let view = mneme_memory::View::with_retention(
             snapshot,
             workspace.root(),
@@ -1729,11 +1738,29 @@ impl<'w> Documents<'w> {
                 outcome,
             );
         }
-        let context = DocumentContext::load(self.workspace, Some(request.base_revision))?;
-        let prepared =
-            self.prepare_source_with_derivation(&context, &request, bytes, derivation)?;
-        self.require_valid(&prepared)?;
-        self.commit_prepared(request, prepared, SourceEffect::Save, fingerprint)
+        self.commit_new_save(request, bytes, derivation, fingerprint)
+    }
+
+    /// Reuse the exact base validated during source preparation in the commit.
+    fn commit_new_save(
+        &mut self,
+        request: ImportRequest,
+        bytes: &[u8],
+        derivation: Option<&mneme_core::DerivedAcquisition>,
+        fingerprint: mneme_core::ContentDigest,
+    ) -> Result<DocumentRevision> {
+        let scope = request.scope.clone();
+        let base = self
+            .workspace
+            .bound_commit_base(request.base_revision, &scope)?;
+        let prepared = {
+            let snapshot = mneme_memory::beliefs::ViewSnapshot::Shared(base.snapshot());
+            let context = DocumentContext::from_snapshot(base.workspace(), snapshot)?;
+            Self::prepare_source_with_derivation(&context, &request, bytes, derivation)?
+        };
+        let commit = source_commit(base.workspace(), request, prepared, SourceEffect::Save)?;
+        let outcome = base.commit(commit.command, fingerprint)?;
+        self.revision_from_outcome(&scope, Some(commit.document_id), &commit.path, outcome)
     }
 
     /// Move a document to a new logical path without changing identity or source.
@@ -2061,12 +2088,11 @@ impl<'w> Documents<'w> {
         request: &ImportRequest,
         bytes: &[u8],
     ) -> Result<PreparedDocument> {
-        self.prepare_source_with_derivation(context, request, bytes, None)
+        Self::prepare_source_with_derivation(context, request, bytes, None)
     }
 
     /// Prepare one candidate against an already loaded base context, with optional derivation.
     fn prepare_source_with_derivation(
-        &self,
         context: &DocumentContext,
         request: &ImportRequest,
         bytes: &[u8],
@@ -2109,7 +2135,7 @@ impl<'w> Documents<'w> {
                 }));
             }
         };
-        self.prepare_valid_source(SourcePreparation {
+        Self::prepare_valid_source(SourcePreparation {
             request,
             bytes,
             text,
@@ -2127,7 +2153,7 @@ impl<'w> Documents<'w> {
         })
     }
 
-    fn prepare_valid_source(&self, preparation: SourcePreparation<'_>) -> Result<PreparedDocument> {
+    fn prepare_valid_source(preparation: SourcePreparation<'_>) -> Result<PreparedDocument> {
         let (title, entity, diagnostics) = source_header(&preparation);
         let (deadline, resolved, anchors, diagnostics) =
             source_dependencies(&preparation, diagnostics)?;
@@ -3118,6 +3144,88 @@ fn document_anchor_payload(
     mneme_core::Payload::new(entries)
 }
 
+struct SourceCommit {
+    command: mneme_store::CommitCommand,
+    document_id: mneme_core::RecordId,
+    path: String,
+}
+
+fn source_commit(
+    workspace: &mneme_store::Workspace,
+    request: ImportRequest,
+    mut prepared: PreparedDocument,
+    effect: SourceEffect,
+) -> Result<SourceCommit> {
+    if !prepared.validated.valid {
+        return Err(DocumentError::Diagnostics(prepared.validated.diagnostics));
+    }
+    let publications = source_publications(workspace, &request.path, &mut prepared, &effect)?;
+    let import_candidates = if matches!(effect, SourceEffect::Import) {
+        vec![mneme_store::ImportCandidateDraft {
+            path: request.path.clone(),
+            bytes: prepared.source_blob.bytes.clone(),
+        }]
+    } else {
+        Vec::new()
+    };
+    Ok(SourceCommit {
+        command: mneme_store::CommitCommand {
+            base: request.base_revision,
+            actor: request.actor,
+            scope: request.scope,
+            idempotency_key: request.idempotency_key,
+            records: prepared.records,
+            source_blobs: vec![prepared.source_blob],
+            publications,
+            import_candidates,
+            retention: None,
+        },
+        document_id: prepared.document_id,
+        path: request.path,
+    })
+}
+
+fn source_publications(
+    workspace: &mneme_store::Workspace,
+    path: &str,
+    prepared: &mut PreparedDocument,
+    effect: &SourceEffect,
+) -> Result<Vec<mneme_store::PublicationDraft>> {
+    let expected_previous = match effect {
+        SourceEffect::Create => None,
+        SourceEffect::Save => save_expected_previous(
+            workspace,
+            path,
+            prepared.existing_source,
+            prepared.existing_digest.take(),
+        )?,
+        SourceEffect::Import | SourceEffect::CommitOnly => return Ok(Vec::new()),
+    };
+    Ok(vec![mneme_store::PublicationDraft {
+        path: path.to_owned(),
+        expected_previous,
+        bytes: prepared.source_blob.bytes.clone(),
+    }])
+}
+
+/// Compare an update with the committed source, not an external edit. An
+/// ordinary save without a prior document uses the working file it saw.
+fn save_expected_previous(
+    workspace: &mneme_store::Workspace,
+    path: &str,
+    existing_source: Option<SourcePin>,
+    existing_digest: Option<Result<mneme_core::ContentDigest>>,
+) -> Result<Option<mneme_core::ContentDigest>> {
+    let working = mneme_store::payload::read_working_file(workspace.root(), path)?;
+    match (existing_source, working) {
+        (_, None) => Ok(None),
+        (Some(_), Some(_)) => Ok(Some(existing_digest.ok_or(DocumentError::Conflict(
+            "committed document source digest is unavailable",
+        ))??)),
+        (None, Some(bytes)) => Ok(Some(mneme_core::ContentDigest::of_source_bytes(&bytes))),
+    }
+}
+
 impl Documents<'_> {
     fn require_valid(&self, prepared: &PreparedDocument) -> Result<()> {
         if prepared.validated.valid {
@@ -3155,73 +3263,10 @@ impl Documents<'_> {
         effect: SourceEffect,
         fingerprint: mneme_core::ContentDigest,
     ) -> Result<DocumentRevision> {
-        if !prepared.validated.valid {
-            return Err(DocumentError::Diagnostics(prepared.validated.diagnostics));
-        }
-        let publications = if matches!(effect, SourceEffect::Create | SourceEffect::Save) {
-            let expected_previous = if matches!(effect, SourceEffect::Save) {
-                self.save_expected_previous(
-                    &request.path,
-                    prepared.existing_source,
-                    prepared.existing_digest,
-                )?
-            } else {
-                None
-            };
-            vec![mneme_store::PublicationDraft {
-                path: request.path.clone(),
-                expected_previous,
-                bytes: prepared.source_blob.bytes.clone(),
-            }]
-        } else {
-            Vec::new()
-        };
-        let import_candidates = if matches!(effect, SourceEffect::Import) {
-            vec![mneme_store::ImportCandidateDraft {
-                path: request.path.clone(),
-                bytes: prepared.source_blob.bytes.clone(),
-            }]
-        } else {
-            Vec::new()
-        };
-        let outcome = self.workspace.commit_bound(
-            mneme_store::CommitCommand {
-                base: request.base_revision,
-                actor: request.actor,
-                scope: request.scope.clone(),
-                idempotency_key: request.idempotency_key,
-                records: prepared.records,
-                source_blobs: vec![prepared.source_blob],
-                publications,
-                import_candidates,
-                retention: None,
-            },
-            fingerprint,
-        )?;
-        self.revision_from_outcome(
-            &request.scope,
-            Some(prepared.document_id),
-            &request.path,
-            outcome,
-        )
-    }
-
-    /// Compare an update with the committed source, not an external edit. An
-    /// ordinary save without a prior document uses the working file it saw.
-    fn save_expected_previous(
-        &self,
-        path: &str,
-        existing_source: Option<SourcePin>,
-        existing_digest: Option<Result<mneme_core::ContentDigest>>,
-    ) -> Result<Option<mneme_core::ContentDigest>> {
-        let working = mneme_store::payload::read_working_file(self.workspace.root(), path)?;
-        match (existing_source, working) {
-            (_, None) => Ok(None),
-            (Some(_), Some(_)) => Ok(Some(existing_digest.ok_or(DocumentError::Conflict(
-                "committed document source digest is unavailable",
-            ))??)),
-            (None, Some(bytes)) => Ok(Some(mneme_core::ContentDigest::of_source_bytes(&bytes))),
-        }
+        let scope = request.scope.clone();
+        let commit = source_commit(self.workspace, request, prepared, effect)?;
+        let outcome = self.workspace.commit_bound(commit.command, fingerprint)?;
+        self.revision_from_outcome(&scope, Some(commit.document_id), &commit.path, outcome)
     }
 
     fn revision_from_outcome(

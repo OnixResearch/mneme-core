@@ -49,6 +49,7 @@ use crate::timekeeper::Clock;
 use crate::injectors::FaultInjector;
 
 mod commit;
+pub use commit::BoundCommitBase;
 pub(crate) mod custody;
 mod history;
 mod index;

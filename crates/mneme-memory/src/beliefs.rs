@@ -259,10 +259,34 @@ impl SourceStatus {
     }
 }
 
+/// A pinned snapshot owned by one reader or shared with a commit coordinator.
+#[derive(Clone, Debug)]
+pub enum ViewSnapshot {
+    /// Owned outright; ordinary reads need no shared allocation.
+    Owned(mneme_store::Snapshot),
+    /// Shared without copying snapshot records or their index.
+    Shared(std::sync::Arc<mneme_store::Snapshot>),
+}
+
+impl AsRef<mneme_store::Snapshot> for ViewSnapshot {
+    fn as_ref(&self) -> &mneme_store::Snapshot {
+        match self {
+            ViewSnapshot::Owned(snapshot) => snapshot,
+            ViewSnapshot::Shared(snapshot) => snapshot.as_ref(),
+        }
+    }
+}
+
+impl From<mneme_store::Snapshot> for ViewSnapshot {
+    fn from(snapshot: mneme_store::Snapshot) -> Self {
+        ViewSnapshot::Owned(snapshot)
+    }
+}
+
 /// A read-only policy view over one committed snapshot.
 #[derive(Clone, Debug)]
 pub struct View {
-    snapshot: mneme_store::Snapshot,
+    snapshot: ViewSnapshot,
     root: std::path::PathBuf,
     records: std::collections::BTreeMap<mneme_core::RecordId, mneme_core::RecordEnvelope>,
     history: std::collections::BTreeMap<
@@ -309,7 +333,7 @@ impl View {
 
     /// Construct a view with the current retention suppressions in force.
     pub fn with_retention(
-        snapshot: mneme_store::Snapshot,
+        snapshot: impl Into<ViewSnapshot>,
         root: impl Into<std::path::PathBuf>,
         history: std::collections::BTreeMap<
             (mneme_core::RecordId, mneme_core::RevisionId),
@@ -318,7 +342,9 @@ impl View {
         revision_sequences: std::collections::BTreeMap<mneme_core::WorkspaceRevisionId, u64>,
         suppressions: Vec<mneme_store::RetentionSuppression>,
     ) -> Self {
+        let snapshot = snapshot.into();
         let records = snapshot
+            .as_ref()
             .records
             .iter()
             .map(|record| (record.record_id, record.clone()))
@@ -382,17 +408,17 @@ impl View {
 
     /// The pinned revision.
     pub fn revision(&self) -> mneme_core::WorkspaceRevisionId {
-        self.snapshot.revision
+        self.snapshot().revision
     }
 
     /// The pinned snapshot's index.
     pub fn index(&self) -> &mneme_core::SnapshotIndex {
-        &self.snapshot.index
+        &self.snapshot().index
     }
 
     /// The underlying snapshot.
     pub fn snapshot(&self) -> &mneme_store::Snapshot {
-        &self.snapshot
+        self.snapshot.as_ref()
     }
 
     pub(crate) fn envelope(
@@ -1458,8 +1484,8 @@ impl View {
         if recorded == 0 {
             // A record examined before the coordinator assigns its sequence is
             // committed in the next revision, replacing the pinned one.
-            return decision.input_revision == self.snapshot.revision
-                && input_sequence == self.snapshot.sequence;
+            return decision.input_revision == self.revision()
+                && input_sequence == self.snapshot().sequence;
         }
         recorded
             .checked_sub(1)
@@ -1647,7 +1673,7 @@ impl View {
         let Some(evaluated) = self.revision_sequences.get(&derivation.evaluation_revision) else {
             return false;
         };
-        *evaluated <= self.snapshot.sequence
+        *evaluated <= self.snapshot().sequence
     }
 
     /// Whether one assertion currently has a complete grounded justification.
@@ -1857,7 +1883,7 @@ impl View {
         let is_arg_truncated = argumentation.is_truncated;
         Ok(Explanation {
             assertion,
-            workspace_revision: self.snapshot.revision,
+            workspace_revision: self.revision(),
             decisions,
             evidence,
             derivations,

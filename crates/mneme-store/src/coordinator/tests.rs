@@ -84,6 +84,69 @@ fn replace_entity_as(workspace: &mut super::Workspace, serial: u8, actor: &str) 
 }
 
 #[test]
+fn bound_commit_base_refuses_a_barrier_with_the_same_head() {
+    let temp = tempfile::tempdir().expect("temp");
+    let mut workspace = super::Workspace::create(temp.path(), config()).expect("create");
+    let mut other = super::Workspace::open(temp.path(), config()).expect("open");
+    let revision = workspace.current_revision().expect("head");
+    let scope = scope();
+    let base = workspace.bound_commit_base(revision, &scope).expect("base");
+    let pinned = base.snapshot().eligibility_generation;
+    let current = other.advance_eligibility_barrier().expect("barrier");
+    assert_eq!(other.current_revision().expect("head"), revision);
+    let command = fixture_command(revision, "after-barrier");
+    let fingerprint = command.request_digest();
+    let error = base
+        .commit(command, fingerprint)
+        .expect_err("stale generation");
+    assert!(
+        matches!(error, crate::Failure::BarrierAdvanced { pinned: before, current: after }
+        if before == pinned && after == current)
+    );
+    assert_eq!(workspace.current_revision().expect("head"), revision);
+}
+
+#[test]
+fn bound_commit_base_refuses_a_different_scope() {
+    let temp = tempfile::tempdir().expect("temp");
+    let mut workspace = super::Workspace::create(temp.path(), config()).expect("create");
+    let revision = workspace.current_revision().expect("head");
+    let other_scope =
+        mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "ash").expect("other scope");
+    let base = workspace
+        .bound_commit_base(revision, &other_scope)
+        .expect("base");
+    let command = fixture_command(revision, "cross-scope");
+    let fingerprint = command.request_digest();
+    let error = base
+        .commit(command, fingerprint)
+        .expect_err("different scope");
+    assert!(matches!(error, crate::Failure::InvalidCommand(message)
+        if message == "command does not name its verified base scope"));
+    assert_eq!(workspace.current_revision().expect("head"), revision);
+}
+
+#[test]
+fn bound_commit_base_refuses_an_advanced_head() {
+    let temp = tempfile::tempdir().expect("temp");
+    let mut workspace = super::Workspace::create(temp.path(), config()).expect("create");
+    let mut other = super::Workspace::open(temp.path(), config()).expect("open");
+    let revision = workspace.current_revision().expect("head");
+    let scope = scope();
+    let base = workspace.bound_commit_base(revision, &scope).expect("base");
+    let head = other
+        .commit(fixture_command(revision, "winner"))
+        .expect("winner")
+        .revision;
+    let command = fixture_command(revision, "stale");
+    let fingerprint = command.request_digest();
+    let error = base.commit(command, fingerprint).expect_err("stale base");
+    assert!(matches!(error, crate::Failure::StaleBase { base, current }
+        if base == revision && current == head));
+    assert_eq!(workspace.current_revision().expect("head"), head);
+}
+
+#[test]
 fn history_bound_refuses_before_decoding_an_over_budget_payload() {
     let temp = tempfile::tempdir().expect("temp");
     let mut workspace = committed_workspace(temp.path());
