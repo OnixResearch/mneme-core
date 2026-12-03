@@ -13,13 +13,13 @@ enum ValidationMode<'a> {
 /// An ordinary commit's verified base, borrowed from the originating handle.
 /// Only the store can issue one. The shared snapshot cannot be mutated while
 /// this handle can use it for validation.
-pub struct BoundCommitBase<'a> {
+pub struct BoundBase<'a> {
     workspace: &'a mut super::Workspace,
     scope: &'a mneme_core::ScopeId,
     snapshot: std::sync::Arc<super::Snapshot>,
 }
 
-impl BoundCommitBase<'_> {
+impl BoundBase<'_> {
     /// Read the workspace while assembling the command.
     pub fn workspace(&self) -> &super::Workspace {
         self.workspace
@@ -74,9 +74,9 @@ impl super::Workspace {
         &'a mut self,
         revision: mneme_core::WorkspaceRevisionId,
         scope: &'a mneme_core::ScopeId,
-    ) -> crate::error::Result<BoundCommitBase<'a>> {
+    ) -> crate::error::Result<BoundBase<'a>> {
         let snapshot = std::sync::Arc::new(self.snapshot_at(revision, None)?);
-        Ok(BoundCommitBase {
+        Ok(BoundBase {
             workspace: self,
             scope,
             snapshot,
@@ -385,20 +385,18 @@ impl super::Workspace {
         mode: ValidationMode<'a>,
         generation: u64,
     ) -> crate::error::Result<std::borrow::Cow<'a, super::Snapshot>> {
-        match mode {
-            ValidationMode::Strict | ValidationMode::MerkleDag => self
+        let ValidationMode::VerifiedBase(snapshot) = mode else {
+            return self
                 .prior_snapshot_for_commit()
-                .map(std::borrow::Cow::Owned),
-            ValidationMode::VerifiedBase(snapshot) => {
-                if snapshot.eligibility_generation != generation {
-                    return Err(crate::error::Failure::BarrierAdvanced {
-                        pinned: snapshot.eligibility_generation,
-                        current: generation,
-                    });
-                }
-                Ok(std::borrow::Cow::Borrowed(snapshot))
-            }
+                .map(std::borrow::Cow::Owned);
+        };
+        if snapshot.eligibility_generation != generation {
+            return Err(crate::error::Failure::BarrierAdvanced {
+                pinned: snapshot.eligibility_generation,
+                current: generation,
+            });
         }
+        Ok(std::borrow::Cow::Borrowed(snapshot))
     }
 
     /// The current snapshot as a commit needs it.

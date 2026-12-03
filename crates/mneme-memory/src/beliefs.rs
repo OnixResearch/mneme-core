@@ -261,6 +261,7 @@ impl SourceStatus {
 
 /// A pinned snapshot owned by one reader or shared with a commit coordinator.
 #[derive(Clone, Debug)]
+#[cfg_attr(dylint_lib = "octet", octet::sealed_enum)]
 pub enum ViewSnapshot {
     /// Owned outright; ordinary reads need no shared allocation.
     Owned(mneme_store::Snapshot),

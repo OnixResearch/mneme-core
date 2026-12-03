@@ -10,7 +10,7 @@
     "profile_hash": "b3:c2dde83cf9d9a07e31e137df6db33ed749739d41f8079a9c37a0fbfe40855576",
     "config_hash": "b3:4fcf56f78265e5e468520293d94da306281cb534c2d708c9d0bd710e7770eb84"
   },
-  "baseline_hash": "b3:0d9e7c12e79c0179197094981821ef3c42356fc7a3beac9b427dc9b1893983b8",
+  "baseline_hash": "b3:0983c50ce9099fb72a50d9f26af9039039153292b373b6984067d4b243e78b78",
   "findings": [
     {
       "stable_id": "b3:0180858cc4e2017d",
@@ -364,6 +364,19 @@
       "crate_name": "documents"
     },
     {
+      "stable_id": "b3:36776a208622e14e",
+      "semantic_id": "b3:36776a208622e14e",
+      "identity_status": "computed",
+      "lint": "type_accumulation",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-doc/src/lib.rs",
+      "line": 1,
+      "column": 1,
+      "message": "module exposes 44 public items (limit: 12) — split unrelated public surface into focused modules",
+      "crate_name": "mneme_doc"
+    },
+    {
       "stable_id": "b3:3f3f1ff92cac2881",
       "semantic_id": "b3:3f3f1ff92cac2881",
       "identity_status": "computed",
@@ -644,7 +657,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-doc/src/lib.rs",
-      "line": 3802,
+      "line": 3850,
       "column": 18,
       "message": "unprotected unsigned subtraction may overflow",
       "crate_name": "mneme_doc"
@@ -657,7 +670,7 @@
       "group": "tigerstyle::performance",
       "severity": "warning",
       "file": "crates/mneme-doc/src/lib.rs",
-      "line": 982,
+      "line": 991,
       "column": 49,
       "message": "String allocation constructor runs inside a loop",
       "crate_name": "mneme_doc"
@@ -761,7 +774,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-doc/src/lib.rs",
-      "line": 929,
+      "line": 938,
       "column": 13,
       "message": "foreign enum `mneme_core::Reference` uses a `_` catch-all arm; handle new variants explicitly or document the fallback",
       "crate_name": "mneme_doc"
@@ -852,7 +865,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-doc/src/lib.rs",
-      "line": 705,
+      "line": 714,
       "column": 13,
       "message": "foreign enum `mneme_memory::SourceStatus` uses a `_` catch-all arm; handle new variants explicitly or document the fallback",
       "crate_name": "mneme_doc"
@@ -904,7 +917,7 @@
       "group": "tigerstyle::performance",
       "severity": "warning",
       "file": "crates/mneme-doc/src/lib.rs",
-      "line": 997,
+      "line": 1006,
       "column": 13,
       "message": "String allocation constructor runs inside a loop",
       "crate_name": "mneme_doc"
@@ -985,19 +998,6 @@
       "line": 637,
       "column": 25,
       "message": "unprotected unsigned subtraction may overflow",
-      "crate_name": "mneme_doc"
-    },
-    {
-      "stable_id": "b3:bb15906e167b9aeb",
-      "semantic_id": "b3:bb15906e167b9aeb",
-      "identity_status": "computed",
-      "lint": "type_accumulation",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "crates/mneme-doc/src/lib.rs",
-      "line": 1,
-      "column": 1,
-      "message": "module exposes 44 public items (limit: 12) — split unrelated public surface into focused modules",
       "crate_name": "mneme_doc"
     },
     {
@@ -1164,7 +1164,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-doc/src/lib.rs",
-      "line": 1376,
+      "line": 1385,
       "column": 46,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "mneme_doc"
@@ -1177,7 +1177,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-doc/src/lib.rs",
-      "line": 3710,
+      "line": 3758,
       "column": 17,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "mneme_doc"
@@ -1216,7 +1216,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-doc/src/lib.rs",
-      "line": 3449,
+      "line": 3497,
       "column": 30,
       "message": "function `render_preview_artifact` is 85 lines (limit: 70)",
       "crate_name": "mneme_doc"

@@ -3191,15 +3191,18 @@ fn source_publications(
     prepared: &mut PreparedDocument,
     effect: &SourceEffect,
 ) -> Result<Vec<mneme_store::PublicationDraft>> {
-    let expected_previous = match effect {
-        SourceEffect::Create => None,
-        SourceEffect::Save => save_expected_previous(
+    if !matches!(effect, SourceEffect::Create | SourceEffect::Save) {
+        return Ok(Vec::new());
+    }
+    let expected_previous = if matches!(effect, SourceEffect::Save) {
+        save_expected_previous(
             workspace,
             path,
             prepared.existing_source,
             prepared.existing_digest.take(),
-        )?,
-        SourceEffect::Import | SourceEffect::CommitOnly => return Ok(Vec::new()),
+        )?
+    } else {
+        None
     };
     Ok(vec![mneme_store::PublicationDraft {
         path: path.to_owned(),

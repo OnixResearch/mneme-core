@@ -10,6 +10,11 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 #![allow(unknown_lints)] // Octet custom lint names are unknown to rustc
+#![allow(
+    unexpected_cfgs,
+    reason = "Dylint supplies the optional library selector"
+)]
+#![cfg_attr(dylint_lib = "octet", feature(register_tool), register_tool(octet))]
 
 pub mod authorization;
 pub mod beliefs;
