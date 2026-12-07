@@ -2726,3 +2726,322 @@ async fn incremental_sync_propagates_forget_barrier_and_converges_with_concurren
     node_a.shutdown().await.expect("shutdown a");
     node_b.shutdown().await.expect("shutdown b");
 }
+
+const RELAY_DIAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
+const RELAY_SETTLE_WINDOW: std::time::Duration = std::time::Duration::from_millis(1500);
+const RELAY_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+const RELAY_POLL_ATTEMPTS: u32 = 150;
+
+fn relay(text: &str) -> iroh::RelayUrl {
+    text.parse().expect("relay url")
+}
+
+fn private_only(url: iroh::RelayUrl) -> mneme_sync::RelayPreference {
+    mneme_sync::RelayPreference::PrivateOnly(
+        mneme_sync::PrivateRelayAllowlist::new([url]).expect("private relay allowlist"),
+    )
+}
+
+/// Plain-HTTP TCP listener recording the request line of every accepted connection.
+///
+/// The acceptor thread blocks in `accept` for the rest of the test process, so its handle is
+/// held rather than joined.
+struct RelayProbeListener {
+    port: u16,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    _acceptor: std::thread::JoinHandle<()>,
+}
+
+impl RelayProbeListener {
+    fn spawn() -> Self {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind relay listener");
+        let port = listener.local_addr().expect("relay listener addr").port();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&requests);
+        let acceptor = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                record_relay_request(stream, &sink);
+            }
+        });
+        Self {
+            port,
+            requests,
+            _acceptor: acceptor,
+        }
+    }
+
+    fn url(&self, base_path: &str) -> iroh::RelayUrl {
+        relay(&format!("http://127.0.0.1:{}{base_path}", self.port))
+    }
+
+    fn request_lines(&self) -> Vec<String> {
+        self.requests.lock().expect("relay requests lock").clone()
+    }
+
+    async fn wait_for_request(&self, needle: &str) -> bool {
+        for _ in 0..RELAY_POLL_ATTEMPTS {
+            if self
+                .request_lines()
+                .iter()
+                .any(|line| line.contains(needle))
+            {
+                return true;
+            }
+            tokio::time::sleep(RELAY_POLL_INTERVAL).await;
+        }
+        false
+    }
+}
+
+fn record_relay_request(mut stream: std::net::TcpStream, sink: &std::sync::Mutex<Vec<String>>) {
+    use std::io::{Read, Write};
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .expect("relay read timeout");
+    let mut head = [0_u8; 4096];
+    let read = stream.read(&mut head).unwrap_or(0);
+    let request = String::from_utf8_lossy(head.get(..read).unwrap_or(&[]));
+    let line = request
+        .lines()
+        .next()
+        .unwrap_or("<no request line>")
+        .to_owned();
+    sink.lock().expect("relay requests lock").push(line);
+    stream
+        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+        .ok();
+}
+
+async fn bind_relay_node(
+    seed: u8,
+    relay: mneme_sync::RelayPreference,
+    discovery: mneme_sync::DiscoveryMode,
+) -> mneme_sync::Result<mneme_sync::SyncNode> {
+    mneme_sync::SyncNode::bind(mneme_sync::SyncNodeConfig {
+        secret_key: deterministic_secret_key(seed),
+        allowlist: mneme_sync::SharedAllowlist::new(mneme_sync::PeerAllowlist::new()),
+        revocations: mneme_sync::SharedRevocationSet::new(mneme_sync::RevocationSet::new()),
+        trusted_roots: std::collections::BTreeSet::new(),
+        clock: fixed_sync_clock(),
+        discovery,
+        relay,
+        bind_addrs: vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))],
+    })
+    .await
+}
+
+/// Register a fake peer reachable only through `relay_url`, then dial it by identity.
+async fn dial_peer_behind_relay(
+    node: &mneme_sync::SyncNode,
+    peer_seed: u8,
+    relay_url: iroh::RelayUrl,
+) {
+    let peer = deterministic_secret_key(peer_seed).public();
+    node.add_peer_addr(iroh::EndpointAddr::new(peer).with_relay_url(relay_url));
+    let dial = tokio::time::timeout(
+        RELAY_DIAL_WINDOW,
+        node.endpoint().connect(peer, mneme_sync::SYNC_CONTROL_ALPN),
+    )
+    .await;
+    assert!(!matches!(dial, Ok(Ok(_))), "fake peer must never connect");
+}
+
+#[test]
+fn private_relay_map_disables_quic_address_discovery() {
+    let primary = relay("https://relay.example.com/private/");
+    let default_config = iroh::RelayConfig::from(primary.clone());
+    assert!(
+        default_config.quic.is_some(),
+        "iroh's RelayUrl conversion enables UDP 7842 QAD"
+    );
+
+    let allowlist =
+        mneme_sync::PrivateRelayAllowlist::new([primary, relay("https://relay-b.example.com/")])
+            .expect("private relay allowlist");
+    let configs: Vec<std::sync::Arc<iroh::RelayConfig>> = allowlist.relay_map().relays();
+    assert_eq!(configs.len(), 2);
+    for config in &configs {
+        assert!(config.quic.is_none(), "{} must not enable QAD", config.url);
+    }
+}
+
+#[test]
+fn private_relay_allowlist_matches_canonical_scheme_host_port_and_base_path() {
+    let allowlist =
+        mneme_sync::PrivateRelayAllowlist::new([relay("https://relay.example.com/private/")])
+            .expect("private relay allowlist");
+    assert!(allowlist.permits(&relay("HTTPS://Relay.Example.COM.:443/private")));
+    for refused in [
+        "https://relay.example.com/other/",
+        "https://relay.example.com/",
+        "https://relay.example.com/private/nested/",
+        "http://relay.example.com/private/",
+        "https://relay.example.com:8443/private/",
+        "https://evil.example.com/private/",
+        "https://user@relay.example.com/private/",
+        "https://relay.example.com/private/?token=1",
+    ] {
+        assert!(
+            !allowlist.permits(&relay(refused)),
+            "{refused} must be refused"
+        );
+    }
+}
+
+#[test]
+fn private_relay_allowlist_refuses_unsafe_configuration() {
+    let empty = mneme_sync::PrivateRelayAllowlist::new(Vec::new());
+    assert!(matches!(empty, Err(mneme_sync::Failure::InvalidConfig(_))));
+    for unsafe_url in [
+        "ws://relay.example.com/",
+        "https://relay.example.com/?token=1",
+        "https://user:secret@relay.example.com/",
+        "https://relay.example.com/#fragment",
+    ] {
+        let built = mneme_sync::PrivateRelayAllowlist::new([relay(unsafe_url)]);
+        assert!(
+            matches!(built, Err(mneme_sync::Failure::InvalidConfig(_))),
+            "{unsafe_url} must be refused"
+        );
+    }
+    let too_many = (0..=mneme_sync::MAX_PRIVATE_RELAYS)
+        .map(|index| relay(&format!("https://relay-{index}.example.com/")));
+    let built = mneme_sync::PrivateRelayAllowlist::new(too_many);
+    assert!(matches!(built, Err(mneme_sync::Failure::InvalidConfig(_))));
+}
+
+#[test]
+fn private_relay_allowlist_strips_unlisted_relays_and_keeps_ip_paths() {
+    let allowed = relay("https://relay.example.com/private/");
+    let allowlist =
+        mneme_sync::PrivateRelayAllowlist::new([allowed.clone()]).expect("private relay allowlist");
+    let ip = std::net::SocketAddr::from(([127, 0, 0, 1], 4433));
+    let advertised = iroh::EndpointAddr::new(deterministic_secret_key(40).public())
+        .with_relay_url(allowed.clone())
+        .with_relay_url(relay("https://relay.example.com/other/"))
+        .with_relay_url(relay("https://evil.example.com/private/"))
+        .with_ip_addr(ip);
+    assert!(!allowlist.permits_endpoint_addr(&advertised));
+
+    let admitted = allowlist.retain_permitted(advertised);
+    assert_eq!(
+        admitted.relay_urls().cloned().collect::<Vec<_>>(),
+        vec![allowed]
+    );
+    assert_eq!(admitted.ip_addrs().copied().collect::<Vec<_>>(), vec![ip]);
+}
+
+#[tokio::test]
+async fn private_only_relays_refuse_ambient_mdns_and_dht_discovery() {
+    for discovery in [
+        mneme_sync::DiscoveryMode::MdnsOnly,
+        mneme_sync::DiscoveryMode::MdnsAndDht,
+    ] {
+        let relay_policy = private_only(relay("http://127.0.0.1:9/private/"));
+        let bound = bind_relay_node(41, relay_policy, discovery).await;
+        assert!(
+            matches!(bound, Err(mneme_sync::Failure::InvalidConfig(_))),
+            "{discovery:?} must be refused under PrivateOnly"
+        );
+    }
+}
+
+#[tokio::test]
+async fn private_only_never_dials_a_peer_relay_on_an_unlisted_origin() {
+    let allowed = RelayProbeListener::spawn();
+    let unlisted = RelayProbeListener::spawn();
+    let node = bind_relay_node(
+        42,
+        private_only(allowed.url("/private/")),
+        mneme_sync::DiscoveryMode::OfflineLoopback,
+    )
+    .await
+    .expect("bind private-only node");
+    assert!(
+        allowed.wait_for_request(" /private/").await,
+        "the allowlisted relay must observe the endpoint's HTTPS latency probe"
+    );
+
+    dial_peer_behind_relay(&node, 43, unlisted.url("/private/")).await;
+    let peer = deterministic_secret_key(43).public();
+    let advertised = iroh::EndpointAddr::new(peer).with_relay_url(unlisted.url("/private/"));
+    let direct = tokio::time::timeout(
+        RELAY_DIAL_WINDOW,
+        node.endpoint()
+            .connect(advertised, mneme_sync::SYNC_CONTROL_ALPN),
+    )
+    .await
+    .expect("the dial hook refuses before the dial window closes");
+    assert!(
+        direct.is_err(),
+        "connect with an unlisted relay must be refused"
+    );
+
+    tokio::time::sleep(RELAY_SETTLE_WINDOW).await;
+    assert_eq!(unlisted.request_lines(), Vec::<String>::new());
+    node.shutdown().await.expect("shutdown private-only node");
+}
+
+#[tokio::test]
+async fn custom_relay_control_dials_the_unlisted_origin_private_only_refuses() {
+    let allowed = RelayProbeListener::spawn();
+    let unlisted = RelayProbeListener::spawn();
+    let node = bind_relay_node(
+        44,
+        mneme_sync::RelayPreference::Custom(allowed.url("/private/")),
+        mneme_sync::DiscoveryMode::OfflineLoopback,
+    )
+    .await
+    .expect("bind custom-relay node");
+
+    dial_peer_behind_relay(&node, 45, unlisted.url("/private/")).await;
+    assert!(
+        unlisted.wait_for_request(" /private/relay").await,
+        "the control must observe the relay dial PrivateOnly prevents"
+    );
+    node.shutdown().await.expect("shutdown custom-relay node");
+}
+
+#[tokio::test]
+async fn private_only_never_dials_another_base_path_on_the_allowlisted_origin() {
+    let origin = RelayProbeListener::spawn();
+    let node = bind_relay_node(
+        46,
+        private_only(origin.url("/private/")),
+        mneme_sync::DiscoveryMode::OfflineLoopback,
+    )
+    .await
+    .expect("bind private-only node");
+    assert!(
+        origin.wait_for_request(" /private/").await,
+        "the allowlisted base path must observe the endpoint's HTTPS latency probe"
+    );
+
+    dial_peer_behind_relay(&node, 47, origin.url("/other/")).await;
+    tokio::time::sleep(RELAY_SETTLE_WINDOW).await;
+    let requests = origin.request_lines();
+    assert!(
+        requests.iter().all(|line| !line.contains(" /other/")),
+        "unlisted base path was dialed: {requests:?}"
+    );
+    node.shutdown().await.expect("shutdown private-only node");
+}
+
+#[tokio::test]
+async fn custom_relay_control_dials_the_base_path_private_only_refuses() {
+    let origin = RelayProbeListener::spawn();
+    let node = bind_relay_node(
+        48,
+        mneme_sync::RelayPreference::Custom(origin.url("/private/")),
+        mneme_sync::DiscoveryMode::OfflineLoopback,
+    )
+    .await
+    .expect("bind custom-relay node");
+
+    dial_peer_behind_relay(&node, 49, origin.url("/other/")).await;
+    assert!(
+        origin.wait_for_request(" /other/relay").await,
+        "the control must observe the base-path dial PrivateOnly prevents"
+    );
+    node.shutdown().await.expect("shutdown custom-relay node");
+}
