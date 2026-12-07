@@ -112,7 +112,7 @@ impl Closure {
 
     /// The work building or copying this closure costs: one unit per element,
     /// plus one.
-    fn cost(&self) -> Result<u64, Exhausted> {
+    pub(crate) fn cost(&self) -> Result<u64, Exhausted> {
         u64::try_from(self.elements().saturating_add(1)).map_err(|_| Exhausted)
     }
 }
@@ -613,10 +613,11 @@ where
 /// Closures of re-keyed facts, keyed by the caller's borrowed names.
 type RekeyedClosures<'r> = std::collections::BTreeMap<FactSlot<'r>, std::rc::Rc<Closure>>;
 
-/// Closures of the `rekeyed` facts some stored premise names; a re-keyed row
-/// no premise names needs no fold.
+/// Closures of the `rekeyed` facts some stored premise or some justification
+/// in `graph` names; a re-keyed row no premise names needs no fold.
 fn rekeyed_closures<'r, M: Meter + ?Sized>(
     facts: &std::collections::BTreeMap<String, crate::engine::FactStore>,
+    graph: &crate::JustificationGraph,
     rekeyed: &'r std::collections::BTreeSet<crate::FactRef>,
     meter: &mut M,
 ) -> Result<RekeyedClosures<'r>, Exhausted> {
@@ -629,12 +630,19 @@ fn rekeyed_closures<'r, M: Meter + ?Sized>(
         .enumerate()
         .map(|(position, name)| (*name, position))
         .collect::<std::collections::BTreeMap<FactSlot<'r>, usize>>();
-    let named = facts
+    let mut named = facts
         .values()
         .flat_map(|store| store.rows.values())
         .flat_map(|data| data.supports.iter().flat_map(premise_slots))
         .filter_map(|slot| positions.get(&slot).copied())
         .collect::<std::collections::BTreeSet<usize>>();
+    named.extend(
+        rekeyed
+            .iter()
+            .enumerate()
+            .filter(|(_, fact)| graph.names_premise(fact))
+            .map(|(position, _)| position),
+    );
     let mut resolver = Resolver::over(facts);
     named
         .into_iter()
@@ -649,7 +657,8 @@ fn rekeyed_closures<'r, M: Meter + ?Sized>(
 }
 
 /// Copy the transitive provenance of every fact in `rekeyed` into each stored
-/// premise that names it, before e-graph canonicalization re-keys those rows.
+/// premise and each justification premise edge in `graph` that names it,
+/// before e-graph canonicalization re-keys those rows.
 ///
 /// A premise names its fact by the terms it had when it fired; once the row
 /// moves to its canonical key, the lazy fold can no longer find it. Only the
@@ -657,13 +666,14 @@ fn rekeyed_closures<'r, M: Meter + ?Sized>(
 /// round that re-keys nothing does no lineage work.
 pub(crate) fn materialize_rekeyed<M: Meter + ?Sized>(
     facts: &mut std::collections::BTreeMap<String, crate::engine::FactStore>,
+    graph: &mut crate::JustificationGraph,
     rekeyed: &std::collections::BTreeSet<crate::FactRef>,
     meter: &mut M,
 ) -> Result<(), Exhausted> {
     if rekeyed.is_empty() {
         return Ok(());
     }
-    let closures = rekeyed_closures(facts, rekeyed, meter)?;
+    let closures = rekeyed_closures(facts, graph, rekeyed, meter)?;
     if closures.is_empty() {
         return Ok(());
     }
@@ -689,6 +699,11 @@ pub(crate) fn materialize_rekeyed<M: Meter + ?Sized>(
                 .extend(closure.roots.iter().copied());
             premise.sources.extend(closure.sources.iter().copied());
             support.sources.extend(closure.sources.iter().copied());
+        }
+    }
+    for fact in rekeyed {
+        if let Some(closure) = closures.get(&(fact.0.as_str(), fact.1.as_slice())) {
+            graph.materialize_premise(fact, closure, meter)?;
         }
     }
     Ok(())

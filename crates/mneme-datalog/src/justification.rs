@@ -412,6 +412,47 @@ impl Hypergraph {
         }
     }
 
+    /// Whether some stored justification names `fact` as a premise.
+    pub(crate) fn names_premise(&self, fact: &FactRef) -> bool {
+        self.dependents.contains_key(fact)
+    }
+
+    /// Copy `closure`, the transitive provenance of `fact`, into every present
+    /// premise edge naming `fact` and into the sources of the justification
+    /// holding it, charging `meter` one copy of `closure` per edge.
+    ///
+    /// E-graph canonicalization calls this before it re-keys `fact`: the edges
+    /// keep naming the fact by its original terms, which no longer have nodes.
+    pub(crate) fn materialize_premise<M: crate::lineage::Meter + ?Sized>(
+        &mut self,
+        fact: &FactRef,
+        closure: &crate::lineage::Closure,
+        meter: &mut M,
+    ) -> Result<(), crate::lineage::Exhausted> {
+        let Some(ids) = self.dependents.get(fact) else {
+            return Ok(());
+        };
+        let cost = closure.cost()?;
+        for id in ids {
+            let Some(node) = self.nodes.get_mut(id) else {
+                continue;
+            };
+            let edges = node
+                .premises
+                .iter_mut()
+                .filter(|edge| !edge.absent && edge.predicate == fact.0 && edge.terms == fact.1);
+            for edge in edges {
+                if !meter.charge(cost) {
+                    return Err(crate::lineage::Exhausted);
+                }
+                edge.canonical_roots.extend(closure.roots.iter().copied());
+                edge.sources.extend(closure.sources.iter().copied());
+                node.sources.extend(closure.sources.iter().copied());
+            }
+        }
+        Ok(())
+    }
+
     /// Project up to `max_supports` derivations for `fact` back into [`crate::Derivation`].
     ///
     /// Every fact premise carries the transitive canonical roots and sources

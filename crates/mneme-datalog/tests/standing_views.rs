@@ -471,6 +471,156 @@ fn confidential() -> mneme_core::ScopeId {
     mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "confidential").expect("scope")
 }
 
+/// Refresh the confidential view and require it to equal the reference build
+/// at head, returning how the refresh happened.
+fn refreshed_like_reference(
+    views: &mut mneme_datalog::StandingViews,
+    vault: &mut Vault,
+    request: &mneme_datalog::StandingViewRequest,
+) -> mneme_datalog::StandingViewRefresh {
+    let (outcome, rows) = standing_rows(views, vault, request, "reach");
+    let head = vault.workspace.current_revision().expect("head");
+    assert_eq!(outcome.context.served_revision, head);
+    let mut service = mneme_datalog::Service::new(&mut vault.workspace);
+    let build = service
+        .build(build_request(request, head))
+        .expect("reference build");
+    let reference = service
+        .query_build(&build, mneme_datalog::Query::all("reach", 0))
+        .expect("reference query");
+    assert_eq!(rows, normalized(reference.rows));
+    outcome.refresh
+}
+
+#[test]
+fn encrypted_scope_commits_advance_and_punctures_drop_the_view() {
+    let secret = confidential();
+    let in_secret = |draft: mneme_store::RecordDraft| mneme_store::RecordDraft {
+        scope: secret.clone(),
+        ..draft
+    };
+    let mut vault = Vault::new();
+    let mut records = (0..6).map(node_draft).map(in_secret).collect::<Vec<_>>();
+    records
+        .extend((0..3).map(|index| in_secret(edge_draft(index, 0, "depends", index, index + 1))));
+    vault.commit_in(&secret, records);
+    let tree = mneme_store::keytree::db_path(&vault.root(), &secret);
+    assert!(tree.is_file(), "a confidential scope keeps a key tree");
+    let request = mneme_datalog::StandingViewRequest {
+        scope: secret.clone(),
+        ..request(direct_bundle())
+    };
+    let mut views = mneme_datalog::StandingViews::new(mneme_datalog::StandingViewLimits::default());
+    assert_eq!(
+        refreshed_like_reference(&mut views, &mut vault, &request),
+        mneme_datalog::StandingViewRefresh::Rebuilt
+    );
+
+    // Each commit allocates key slots and rewrites the key tree; neither is a
+    // custody change, so the view advances by the delta.
+    for index in 3..5 {
+        let slots_before = mneme_store::PuncturableTree::open_existing(&vault.root(), &secret)
+            .expect("open key tree")
+            .expect("key tree")
+            .slots_for_record(edge(index), None)
+            .expect("slots");
+        assert!(slots_before.is_empty());
+        vault.commit_in(
+            &secret,
+            vec![in_secret(edge_draft(index, 0, "depends", index, index + 1))],
+        );
+        let slots_after = mneme_store::PuncturableTree::open_existing(&vault.root(), &secret)
+            .expect("open key tree")
+            .expect("key tree")
+            .slots_for_record(edge(index), None)
+            .expect("slots");
+        assert!(!slots_after.is_empty(), "the commit allocated a key slot");
+        assert_eq!(
+            refreshed_like_reference(&mut views, &mut vault, &request),
+            mneme_datalog::StandingViewRefresh::Advanced
+        );
+    }
+    assert_eq!(
+        refreshed_like_reference(&mut views, &mut vault, &request),
+        mneme_datalog::StandingViewRefresh::Reused
+    );
+
+    // A puncture barrier on a slot no record uses changes custody without
+    // making any record unreadable: the view is evaluated again.
+    let generation = vault
+        .workspace
+        .eligibility_generation()
+        .expect("generation");
+    let _report = vault
+        .workspace
+        .apply_key_puncture_barrier(&mneme_store::KeyPunctureBarrier {
+            scope: secret.clone(),
+            key_slot: 1_000_000,
+            generation,
+            digest: None,
+            signer_key_id: None,
+            signature_hex: None,
+        })
+        .expect("barrier puncture");
+    assert_eq!(
+        refreshed_like_reference(&mut views, &mut vault, &request),
+        mneme_datalog::StandingViewRefresh::Rebuilt
+    );
+    assert_eq!(
+        refreshed_like_reference(&mut views, &mut vault, &request),
+        mneme_datalog::StandingViewRefresh::Reused
+    );
+
+    // A direct puncture records no ledger barrier; the tree's record of it is
+    // read while the puncturing handle is still open.
+    let mut puncturer = mneme_store::PuncturableTree::open_existing(&vault.root(), &secret)
+        .expect("open key tree")
+        .expect("key tree");
+    let _report = puncturer
+        .puncture_slot(2_000_000, generation)
+        .expect("direct puncture");
+    assert_eq!(
+        refreshed_like_reference(&mut views, &mut vault, &request),
+        mneme_datalog::StandingViewRefresh::Rebuilt
+    );
+    drop(puncturer);
+    assert_eq!(
+        refreshed_like_reference(&mut views, &mut vault, &request),
+        mneme_datalog::StandingViewRefresh::Reused
+    );
+
+    // A key tree replaced by another file is a custody change too.
+    let moved = tree.with_extension("moved");
+    std::fs::copy(&tree, &moved).expect("copy key tree");
+    std::fs::rename(&moved, &tree).expect("replace key tree");
+    assert_eq!(
+        refreshed_like_reference(&mut views, &mut vault, &request),
+        mneme_datalog::StandingViewRefresh::Rebuilt
+    );
+}
+
+#[test]
+fn reopened_workspace_handles_reuse_the_cached_view() {
+    let vault = graph_vault();
+    let Vault {
+        _temp: temp,
+        workspace,
+        ..
+    } = vault;
+    let mut workspace = workspace;
+    let request = request(graph_bundle("reopened"));
+    let mut views = mneme_datalog::StandingViews::new(mneme_datalog::StandingViewLimits::default());
+    let opened = views.refresh(&mut workspace, &request).expect("open");
+    assert_eq!(opened.refresh, mneme_datalog::StandingViewRefresh::Rebuilt);
+    for _ in 0..3 {
+        drop(workspace);
+        workspace = mneme_store::Workspace::open(temp.path(), config()).expect("reopen");
+        let again = views.refresh(&mut workspace, &request).expect("refresh");
+        assert_eq!(again.refresh, mneme_datalog::StandingViewRefresh::Reused);
+        assert_eq!(views.view_count(), 1);
+    }
+}
+
 #[test]
 fn punctured_key_slot_invalidates_a_warm_view() {
     let secret = confidential();

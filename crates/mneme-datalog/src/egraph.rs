@@ -2089,6 +2089,8 @@ pub(crate) struct RebuildOutput {
     pub facts: std::collections::BTreeMap<String, crate::engine::FactStore>,
     pub round_deltas: std::collections::BTreeMap<String, crate::engine::FactStore>,
     pub changed_predicates: std::collections::BTreeSet<String>,
+    /// Keys of the rows the pass rewrote, re-keyed rows' new keys included.
+    pub changed_rows: ChangedRows,
     pub stratum_rebuild_rounds: u64,
     pub stored_rows: u64,
     pub steps: u64,
@@ -2098,6 +2100,10 @@ pub(crate) struct RebuildOutput {
     pub is_union_limit_hit: bool,
     pub outcome: RebuildOutcome,
 }
+
+/// Row keys by predicate.
+pub(crate) type ChangedRows =
+    std::collections::BTreeMap<String, std::collections::BTreeSet<crate::engine::FactKey>>;
 
 /// Run metered congruence closure (`rebuild`) across algebraic e-nodes, materialized tables,
 /// and `FactTrie`s whenever new unions or lattice-headed rows arrived in a round.
@@ -2127,6 +2133,7 @@ fn passthrough_rebuild(
         facts: input.facts,
         round_deltas: input.round_deltas,
         changed_predicates: std::collections::BTreeSet::new(),
+        changed_rows: ChangedRows::new(),
         stratum_rebuild_rounds: input.stratum_rebuild_rounds,
         stored_rows,
         steps: 0,
@@ -2157,6 +2164,7 @@ fn execute_rebuild_pass(input: RebuildInput<'_>, is_unions_dirty: bool) -> Rebui
             facts: input.facts,
             round_deltas: input.round_deltas,
             changed_predicates: std::collections::BTreeSet::new(),
+            changed_rows: ChangedRows::new(),
             stratum_rebuild_rounds: next_stratum_rounds,
             steps: cong.steps,
             is_support_truncated: false,
@@ -2177,6 +2185,7 @@ fn execute_rebuild_pass(input: RebuildInput<'_>, is_unions_dirty: bool) -> Rebui
             facts,
             round_deltas: input.round_deltas,
             changed_predicates: std::collections::BTreeSet::new(),
+            changed_rows: ChangedRows::new(),
             stratum_rebuild_rounds: next_stratum_rounds,
             steps: cong.steps,
             is_support_truncated: false,
@@ -2274,6 +2283,7 @@ fn rebuild_all_predicates(input: AllPredicatesRebuildInput<'_>) -> RebuildOutput
     let mut round_deltas = input.round_deltas;
     let mut changed_predicates = std::collections::BTreeSet::new();
     let predicates: Vec<String> = facts.keys().cloned().collect();
+    let mut changed_rows = Vec::with_capacity(predicates.len());
     let mut steps = input.prior_steps;
     let mut is_any_changed = input.is_prior_changed;
     let mut is_support_truncated = false;
@@ -2306,6 +2316,7 @@ fn rebuild_all_predicates(input: AllPredicatesRebuildInput<'_>) -> RebuildOutput
                 &pred_result.store,
                 &pred_result.changed_keys,
             );
+            changed_rows.push((predicate.clone(), pred_result.changed_keys));
         }
         facts.insert(predicate, pred_result.store);
         if pred_result.is_timeout {
@@ -2327,6 +2338,7 @@ fn rebuild_all_predicates(input: AllPredicatesRebuildInput<'_>) -> RebuildOutput
         facts,
         round_deltas,
         changed_predicates,
+        changed_rows: changed_rows.into_iter().collect(),
         stratum_rebuild_rounds: input.next_stratum_rounds,
         stored_rows,
         steps,
@@ -2921,10 +2933,13 @@ pub(crate) struct RebuildRoundStatus {
     pub is_changed: bool,
 }
 
-/// Copies the provenance of rows about to be re-keyed into the premises that
-/// name them, charging the evaluation budget.
+/// Copies the provenance of rows about to be re-keyed into the premises and
+/// justification premise edges that name them, charging the evaluation budget,
+/// and remembers which rows it was.
 struct LineageRekeyHook<'b, 'l> {
     budget: &'b mut crate::engine::Budget<'l>,
+    justifications: &'b mut crate::JustificationGraph,
+    rekeyed: std::collections::BTreeSet<crate::FactRef>,
 }
 
 impl RekeyHook for LineageRekeyHook<'_, '_> {
@@ -2933,8 +2948,59 @@ impl RekeyHook for LineageRekeyHook<'_, '_> {
         facts: &mut std::collections::BTreeMap<String, crate::engine::FactStore>,
         rekeyed: &std::collections::BTreeSet<crate::FactRef>,
     ) -> bool {
-        crate::lineage::materialize_rekeyed(facts, rekeyed, self.budget).is_ok()
+        let is_materialized =
+            crate::lineage::materialize_rekeyed(facts, self.justifications, rekeyed, self.budget)
+                .is_ok();
+        if is_materialized {
+            self.rekeyed.clone_from(rekeyed);
+        }
+        is_materialized
     }
+}
+
+/// Move the justifications of the rows a rebuild pass re-keyed to the keys
+/// those rows now have.
+///
+/// The nodes of each re-keyed row's old key are dropped once no row is stored
+/// there, and every support of each rewritten row is interned under its new
+/// key, with the premise provenance the hook materialized. A pass that
+/// re-keyed nothing does no graph work. Each interned support is charged one
+/// unit; `false` reports the budget spent.
+fn reintern_rekeyed(
+    evaluation: &mut crate::engine::Evaluation<'_>,
+    rekeyed: &std::collections::BTreeSet<crate::FactRef>,
+    changed_rows: &ChangedRows,
+) -> bool {
+    for fact in rekeyed {
+        let is_vacated = evaluation
+            .facts
+            .get(&fact.0)
+            .is_none_or(|store| !store.rows.contains_key(&fact.1));
+        if is_vacated {
+            evaluation.justifications.clear_fact(fact);
+        }
+    }
+    for (predicate, keys) in changed_rows {
+        let Some(store) = evaluation.facts.get(predicate) else {
+            continue;
+        };
+        for key in keys {
+            let Some(data) = store.rows.get(key).filter(|data| data.is_active()) else {
+                continue;
+            };
+            for support in &data.supports {
+                if !evaluation.budget.charge(1) {
+                    return false;
+                }
+                let _ = evaluation.justifications.intern_fact_support(
+                    (predicate.clone(), key.clone()),
+                    data,
+                    support,
+                );
+            }
+        }
+    }
+    true
 }
 
 pub(crate) fn run_rebuild_round(
@@ -2944,9 +3010,12 @@ pub(crate) fn run_rebuild_round(
     rebuild_rounds: u64,
 ) -> RebuildRoundStatus {
     // Canonicalization re-keys rows that premises name by their original
-    // terms; the hook copies those rows' provenance into the premises first.
+    // terms; the hook copies those rows' provenance into the premises first,
+    // and their justifications move to the new keys afterwards.
     let mut hook = LineageRekeyHook {
         budget: &mut evaluation.budget,
+        justifications: &mut evaluation.justifications,
+        rekeyed: std::collections::BTreeSet::new(),
     };
     let remaining_steps = hook.budget.remaining_steps();
     let max_supports = hook.budget.limits.max_supports_per_fact;
@@ -2964,11 +3033,14 @@ pub(crate) fn run_rebuild_round(
         remaining_steps,
         before_rekey: &mut hook,
     });
+    let rekeyed = hook.rekeyed;
     evaluation.eclasses = r.eclasses;
     evaluation.facts = r.facts;
     evaluation.budget.stored_rows = r.stored_rows;
     evaluation.budget.support_truncated |= r.is_support_truncated;
-    let is_changed = if r.steps > 0 && !evaluation.budget.charge(r.steps) {
+    let is_budget_spent = (r.steps > 0 && !evaluation.budget.charge(r.steps))
+        || (!rekeyed.is_empty() && !reintern_rekeyed(evaluation, &rekeyed, &r.changed_rows));
+    let is_changed = if is_budget_spent {
         false
     } else if r.is_timeout {
         evaluation.budget.stop(crate::ExecutionStatus::Timeout);

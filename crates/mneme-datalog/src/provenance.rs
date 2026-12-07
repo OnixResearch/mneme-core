@@ -1044,7 +1044,7 @@ enum GroundCheck {
 }
 
 fn check_ground_literal(
-    state: &ExplainState<'_>,
+    state: &mut ExplainState<'_>,
     rule: &crate::Rule,
     literal: &crate::Literal,
     binding: &Binding,
@@ -1112,7 +1112,7 @@ fn missing_base_fact_reason(
 }
 
 fn check_ground_negative(
-    state: &ExplainState<'_>,
+    state: &mut ExplainState<'_>,
     rule: &crate::Rule,
     atom: &crate::Atom,
     binding: &Binding,
@@ -1153,13 +1153,19 @@ fn check_ground_negative(
             .cancellation
             .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
     });
-    let blocker_supports = match crate::lineage::FactResolver::over(&facts).resolved_supports(
+    let resolved = crate::lineage::FactResolver::over(&facts).resolved_supports(
         (&atom.predicate, &terms),
         blocker_supports.clone(),
         &mut meter,
-    ) {
+    );
+    // Unresolved blocker supports lack transitive provenance: like
+    // `check_present`, the explanation is then marked truncated.
+    let blocker_supports = match resolved {
         Ok(resolved) => resolved,
-        Err(_) => blocker_supports,
+        Err(_) => {
+            state.truncated = true;
+            blocker_supports
+        }
     };
     GroundCheck::Failed(blocking_negation_reason(
         rule,

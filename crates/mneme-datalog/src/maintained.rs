@@ -1,12 +1,12 @@
 //! Standing Datalog views kept by long-lived processes (issue #61).
 //!
 //! A view is one rule bundle evaluated over one scope of one workspace for one
-//! caller. It is keyed by the workspace's identity (genesis revision and
-//! canonical root), the bundle digest, scope, caller access, valid-time
+//! caller. It is keyed by the workspace's identity (genesis revision, canonical
+//! root and the root's device and inode), the bundle digest, scope, caller access, valid-time
 //! instant, incomplete extents and limits, and it records the retention
 //! custody its facts were computed under: the eligibility generation, active
-//! suppressions, key-puncture barriers of every scope its records come from,
-//! and stamps of the workspace key tree.
+//! suppressions, and for every scope its records come from the key-puncture
+//! barriers, punctured key slots and the identity of its key tree file.
 //!
 //! - The same revision under the same custody reuses the evaluated view.
 //! - A later revision under the same custody advances the view by the revision
@@ -90,22 +90,29 @@ pub struct StandingQuery {
     pub result: crate::QueryResult,
 }
 
-/// Which workspace a view was evaluated over.
+/// Which workspace a view was evaluated over: its genesis revision, canonical
+/// root and the root directory's device and inode.
+///
+/// The root's length and change times are not part of it: opening and closing
+/// a handle creates and removes lock and log files in the root, and a view
+/// must survive a reopened handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WorkspaceIdentity {
     genesis: mneme_core::WorkspaceRevisionId,
     root: std::path::PathBuf,
-    file: FileStamp,
+    file: FileIdentity,
 }
 
 impl WorkspaceIdentity {
     fn of(workspace: &mneme_store::Workspace) -> Result<Self, crate::Error> {
+        // Every handle canonicalizes its root when it opens.
         let root = workspace.root().to_path_buf();
-        let file = FileStamp::identity(&root)?;
+        let metadata = std::fs::metadata(&root)
+            .map_err(|error| crate::Error::Store(mneme_store::Failure::io(&root, error)))?;
         Ok(WorkspaceIdentity {
             genesis: workspace.genesis_revision()?,
+            file: FileIdentity::of(&metadata),
             root,
-            file,
         })
     }
 }
@@ -138,75 +145,59 @@ impl ViewKey {
     }
 }
 
-/// Identity and change stamp of one file or directory.
+/// Device and inode of one file or directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct FileStamp {
+struct FileIdentity {
     device: u64,
     inode: u64,
-    length: u64,
-    modified_ns: i128,
-    changed_ns: i128,
 }
 
-impl FileStamp {
+impl FileIdentity {
+    #[cfg(unix)]
     fn of(metadata: &std::fs::Metadata) -> Self {
-        let (device, inode, modified_ns, changed_ns) = unix_identity(metadata);
-        FileStamp {
-            device,
-            inode,
-            length: metadata.len(),
-            modified_ns,
-            changed_ns,
+        use std::os::unix::fs::MetadataExt as _;
+        FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
         }
     }
 
-    /// The stamp of `path`, which must exist.
-    fn identity(path: &std::path::Path) -> Result<Self, crate::Error> {
-        let metadata = std::fs::metadata(path)
-            .map_err(|error| crate::Error::Store(mneme_store::Failure::io(path, error)))?;
-        Ok(FileStamp::of(&metadata))
+    #[cfg(not(unix))]
+    fn of(_metadata: &std::fs::Metadata) -> Self {
+        FileIdentity {
+            device: 0,
+            inode: 0,
+        }
     }
 }
 
-#[cfg(unix)]
-fn unix_identity(metadata: &std::fs::Metadata) -> (u64, u64, i128, i128) {
-    use std::os::unix::fs::MetadataExt as _;
-    let nanos = |seconds: i64, nanoseconds: i64| {
-        i128::from(seconds)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(i128::from(nanoseconds))
-    };
-    (
-        metadata.dev(),
-        metadata.ino(),
-        nanos(metadata.mtime(), metadata.mtime_nsec()),
-        nanos(metadata.ctime(), metadata.ctime_nsec()),
-    )
-}
-
-#[cfg(not(unix))]
-fn unix_identity(_metadata: &std::fs::Metadata) -> (u64, u64, i128, i128) {
-    (0, 0, -1, -1)
-}
-
-/// The stamp of `path`, or `None` when it does not exist.
-fn optional_stamp(path: &std::path::Path) -> Result<Option<FileStamp>, crate::Error> {
-    match std::fs::metadata(path) {
-        Ok(metadata) => Ok(Some(FileStamp::of(&metadata))),
+/// The identity of the regular file at `path`, or `None` when nothing is
+/// there. A symbolic link or any other kind of file is refused: a key tree is
+/// only ever a regular file the store created.
+fn regular_file_identity(path: &std::path::Path) -> Result<Option<FileIdentity>, crate::Error> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(Some(FileIdentity::of(&metadata))),
+        Ok(_) => Err(crate::Error::Failed(format!(
+            "key tree {} is not a regular file",
+            path.display()
+        ))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(crate::Error::Store(mneme_store::Failure::io(path, error))),
     }
 }
 
-/// The key custody of one scope: its key tree's database and write-ahead log
-/// stamps and the slots the tree records as punctured.
+/// The key custody of one scope: which key tree file holds its keys, the
+/// slots that tree records as punctured, and the puncture barriers the ledger
+/// records.
 ///
-/// An empty log is the state every reader leaves behind, so it stamps as
-/// absent; a log with frames holds key writes not yet checkpointed.
+/// The tree's length, change times and write-ahead log are not part of it:
+/// every commit to an encrypted scope allocates a key slot and rewrites the
+/// tree, and must still advance a view. Deleting or replacing the tree changes
+/// its presence or inode, and every puncture, checkpointed or still in the
+/// log, records its slot in the tree, which is read through SQLite.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct KeyCustody {
-    database: Option<FileStamp>,
-    log: Option<FileStamp>,
+    database: Option<FileIdentity>,
     punctured: Vec<(u32, u64)>,
     barriers: Vec<mneme_store::KeyPunctureBarrier>,
 }
@@ -216,20 +207,26 @@ impl KeyCustody {
         custody: &mneme_store::Workspace,
         scope: &mneme_core::ScopeId,
     ) -> Result<Self, crate::Error> {
-        // Closing the tree may checkpoint its log, so the files are stamped
-        // only after it is read and closed.
-        let punctured = match mneme_store::PuncturableTree::open_existing(custody.root(), scope)? {
-            Some(tree) => tree.punctured_slots()?,
+        let path = mneme_store::keytree::db_path(custody.root(), scope);
+        // The identity is taken before the tree is opened, so a symbolic link
+        // is refused rather than followed.
+        let database = regular_file_identity(&path)?;
+        let punctured = match database {
+            Some(_) => match mneme_store::PuncturableTree::open_existing(custody.root(), scope)? {
+                Some(tree) => tree.punctured_slots()?,
+                None => Vec::new(),
+            },
             None => Vec::new(),
         };
-        let database = mneme_store::keytree::db_path(custody.root(), scope);
-        let mut log_path = database.clone().into_os_string();
-        log_path.push("-wal");
-        let log = optional_stamp(std::path::Path::new(&log_path))?.filter(|stamp| stamp.length > 0);
-        let database_stamp = optional_stamp(&database)?;
+        // A tree swapped while it was read changes identity under the reader.
+        if regular_file_identity(&path)? != database {
+            return Err(crate::Error::Failed(format!(
+                "key tree {} changed while its custody was read",
+                path.display()
+            )));
+        }
         Ok(KeyCustody {
-            database: database_stamp,
-            log,
+            database,
             punctured,
             barriers: custody.key_puncture_barriers(scope)?,
         })

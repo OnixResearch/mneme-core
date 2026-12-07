@@ -528,6 +528,290 @@ fn kind(name: &str) -> mneme_datalog::Term {
     mneme_datalog::Term::constant(mneme_core::Value::symbol(name))
 }
 
+/// Transitive `cc` and two-hop `far` over `calls`, with `alias_of` endpoints
+/// unified in the e-graph.
+fn aliased_reach_bundle() -> mneme_datalog::RuleBundle {
+    let cc = |left: &str, right: &str| literal("cc", vec![var(left), var(right)]);
+    mneme_datalog::RuleBundle::new(mneme_datalog::RuleBundleOptions {
+        id: "aliased-reach".to_owned(),
+        version: "1".to_owned(),
+        schema_version: 3,
+        base_predicates: std::collections::BTreeMap::from([
+            ("entity".to_owned(), 3),
+            ("relation".to_owned(), 3),
+        ]),
+        complete_predicates: std::collections::BTreeSet::from(["relation".to_owned()]),
+        rules: vec![
+            mneme_datalog::Rule::union(
+                "alias",
+                var("a"),
+                var("b"),
+                vec![literal(
+                    "relation",
+                    vec![kind("alias_of"), var("a"), var("b")],
+                )],
+            ),
+            mneme_datalog::Rule::new(
+                "cc_edge",
+                atom("cc", vec![var("x"), var("y")]),
+                vec![calls("x", "y")],
+            ),
+            mneme_datalog::Rule::new(
+                "cc_step",
+                atom("cc", vec![var("x"), var("z")]),
+                vec![calls("x", "y"), cc("y", "z")],
+            ),
+            mneme_datalog::Rule::new(
+                "far",
+                atom("far", vec![var("x"), var("z")]),
+                vec![cc("x", "y"), cc("y", "z")],
+            ),
+        ],
+    })
+}
+
+type PremiseLineage = (
+    String,
+    Vec<mneme_core::Value>,
+    std::collections::BTreeSet<mneme_core::RecordId>,
+    std::collections::BTreeSet<mneme_datalog::SourceKey>,
+);
+
+type SupportLineage = (
+    String,
+    Vec<PremiseLineage>,
+    std::collections::BTreeSet<mneme_datalog::SourceKey>,
+);
+
+/// Every support's rule, premises with their resolved roots and sources, and
+/// sources, in a stable order.
+fn lineage(supports: &[mneme_datalog::Derivation]) -> Vec<SupportLineage> {
+    let mut lineage = supports
+        .iter()
+        .map(|support| {
+            let premises = support
+                .premises
+                .iter()
+                .map(|premise| {
+                    (
+                        premise.predicate.clone(),
+                        premise.terms.clone(),
+                        premise.canonical_roots.clone(),
+                        premise.sources.clone(),
+                    )
+                })
+                .collect();
+            (support.rule_id.clone(), premises, support.sources.clone())
+        })
+        .collect::<Vec<_>>();
+    lineage.sort();
+    lineage
+}
+
+/// The subsumption-minimal canonical record sets the supports rest on.
+fn minimal_environments(
+    supports: &[mneme_datalog::Derivation],
+) -> Vec<std::collections::BTreeSet<mneme_core::RecordId>> {
+    minimal_sets(
+        supports
+            .iter()
+            .map(|support| {
+                support
+                    .premises
+                    .iter()
+                    .flat_map(|premise| premise.canonical_roots.iter().copied())
+                    .collect()
+            })
+            .collect(),
+    )
+}
+
+/// The aliased fixture's calls over canonical functions: the e-graph folds
+/// `f6` into `f5`, the smaller of the pair.
+struct AliasedCalls {
+    edges: Vec<(u32, u32, mneme_core::RecordId)>,
+}
+
+impl AliasedCalls {
+    fn canonical(function: u32) -> u32 {
+        if function == 6 { 5 } else { function }
+    }
+
+    /// Whether a path of at least one call leads from `from` to `to`.
+    fn reaches(&self, from: u32, to: u32) -> bool {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut frontier = vec![from];
+        while let Some(at) = frontier.pop() {
+            for &(caller, callee, _) in &self.edges {
+                if caller == at && seen.insert(callee) {
+                    frontier.push(callee);
+                }
+            }
+        }
+        seen.contains(&to)
+    }
+
+    /// Every call on any path from `from` to `to`: the transitive roots of
+    /// `cc(from, to)`.
+    fn path_roots(&self, from: u32, to: u32) -> std::collections::BTreeSet<mneme_core::RecordId> {
+        self.edges
+            .iter()
+            .filter(|(caller, callee, _)| {
+                (*caller == from || self.reaches(from, *caller))
+                    && (*callee == to || self.reaches(*callee, to))
+            })
+            .map(|(_, _, record)| *record)
+            .collect()
+    }
+
+    /// The minimal environments of `predicate(from, to)`, one per support.
+    fn environments(
+        &self,
+        predicate: &str,
+        from: u32,
+        to: u32,
+    ) -> Vec<std::collections::BTreeSet<mneme_core::RecordId>> {
+        let supports = match predicate {
+            "cc" => self
+                .edges
+                .iter()
+                .filter(|(caller, _, _)| *caller == from)
+                .filter_map(|&(_, callee, record)| {
+                    let mut roots = std::collections::BTreeSet::from([record]);
+                    if callee == to {
+                        return Some(roots);
+                    }
+                    self.reaches(callee, to).then(|| {
+                        roots.extend(self.path_roots(callee, to));
+                        roots
+                    })
+                })
+                .collect::<Vec<_>>(),
+            _ => (0..12)
+                .filter(|&mid| self.reaches(from, mid) && self.reaches(mid, to))
+                .map(|mid| {
+                    let mut roots = self.path_roots(from, mid);
+                    roots.extend(self.path_roots(mid, to));
+                    roots
+                })
+                .collect(),
+        };
+        minimal_sets(supports)
+    }
+}
+
+/// The subsumption-minimal sets of `environments`, smallest first.
+fn minimal_sets(
+    mut environments: Vec<std::collections::BTreeSet<mneme_core::RecordId>>,
+) -> Vec<std::collections::BTreeSet<mneme_core::RecordId>> {
+    environments.sort_by(|left, right| left.len().cmp(&right.len()).then_with(|| left.cmp(right)));
+    let mut minimal: Vec<std::collections::BTreeSet<mneme_core::RecordId>> =
+        Vec::with_capacity(environments.len());
+    for environment in environments {
+        if !minimal.iter().any(|kept| kept.is_subset(&environment)) {
+            minimal.push(environment);
+        }
+    }
+    minimal
+}
+
+#[test]
+fn rekeyed_egraph_rows_keep_complete_lineage_in_every_read() {
+    // f0 -> ... -> f5 ~ f6 -> ... -> f11 with shortcuts f3 -> f9 and f1 -> f7:
+    // twelve functions and thirteen edges, one of them the alias.
+    let relation_root = |tag: u32| mneme_core::RecordId::from_bytes(tagged(0xa1, tag));
+    let mut chain = chain(6);
+    let mut records = (6..12).map(function_draft).collect::<Vec<_>>();
+    records.extend((6..11).map(|from| relation_draft(from - 5, "calls", from, from + 1)));
+    records.push(relation_draft(6, "calls", 3, 9));
+    records.push(relation_draft(7, "calls", 1, 7));
+    records.push(relation_draft(0, "alias_of", 5, 6));
+    commit(&mut chain, "aliased", records);
+    let mut edges = (0..5)
+        .map(|from| (from, from + 1, call_id(from)))
+        .collect::<Vec<_>>();
+    edges.extend((6..11).map(|from| (from, from + 1, relation_root(from - 5))));
+    edges.push((3, 9, relation_root(6)));
+    edges.push((1, 7, relation_root(7)));
+    let reference = AliasedCalls {
+        edges: edges
+            .into_iter()
+            .map(|(from, to, record)| {
+                (
+                    AliasedCalls::canonical(from),
+                    AliasedCalls::canonical(to),
+                    record,
+                )
+            })
+            .collect(),
+    };
+    let function_of = (0..12)
+        .map(|index| (function_id(index).to_value(), index))
+        .collect::<std::collections::BTreeMap<_, _>>();
+
+    let limits = mneme_datalog::Limits {
+        max_supports_per_fact: 256,
+        ..limits()
+    };
+    let build = build_with(&mut chain, aliased_reach_bundle(), limits);
+    assert_eq!(build.status(), mneme_datalog::ExecutionStatus::Complete);
+    assert!(build.eclasses().rebuild_rounds() >= 1);
+    let graph = build.justifications();
+    let revision = build.context().served_revision;
+
+    for predicate in ["cc", "far"] {
+        let result = mneme_datalog::Service::new(&mut chain.workspace)
+            .query_build(&build, mneme_datalog::Query::all(predicate, 0))
+            .expect("query");
+        assert!(result.exhaustive);
+        let expected_pairs = (0..12)
+            .flat_map(|from| (0..12).map(move |to| (from, to)))
+            .filter(|&(from, to)| match predicate {
+                "cc" => reference.reaches(from, to),
+                _ => (0..12).any(|mid| reference.reaches(from, mid) && reference.reaches(mid, to)),
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        let pairs = result
+            .rows
+            .iter()
+            .map(|row| (function_of[&row.values[0]], function_of[&row.values[1]]))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(pairs, expected_pairs, "{predicate}");
+        for row in result.rows {
+            let fact = (predicate.to_owned(), row.values.clone());
+            let (from, to) = (function_of[&row.values[0]], function_of[&row.values[1]]);
+            let full = reference.environments(predicate, from, to);
+            assert_eq!(minimal_environments(&row.supports), full, "{fact:?}");
+            let expected = lineage(&row.supports);
+
+            let explained = build
+                .explain_missing(
+                    predicate,
+                    row.values.clone(),
+                    mneme_datalog::ExplainLimits::default(),
+                )
+                .expect("explain");
+            assert_eq!(explained.status, mneme_datalog::MissingStatus::Present);
+            assert!(!explained.truncated);
+            assert_eq!(lineage(&explained.present_supports), expected, "{fact:?}");
+
+            let (projected, is_truncated) =
+                graph.project_derivations(&fact, revision, &build.context().scope, 256);
+            assert!(!is_truncated);
+            assert_eq!(lineage(&projected), expected, "{fact:?}");
+
+            let environments = graph.minimal_environments(&fact, 256);
+            assert!(
+                environments
+                    .iter()
+                    .all(|environment| !environment.is_empty()),
+                "{fact:?} has an empty environment"
+            );
+            assert_eq!(environments, full, "{fact:?}");
+        }
+    }
+}
+
 #[test]
 fn aggregate_roots_past_the_premise_bound_reach_every_projection() {
     let mut chain = chain(1);
