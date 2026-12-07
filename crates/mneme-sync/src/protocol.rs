@@ -62,9 +62,10 @@ pub enum RelayPreference {
     /// - refuses mDNS and Mainline DHT discovery and installs no n0 DNS lookup;
     /// - rewrites every registered peer relay URL to the exact configured URL it canonically
     ///   matches and strips the rest;
-    /// - rejects connects whose target carries a relay URL that is not exactly configured,
-    ///   and connects while the endpoint's address-lookup registry holds any service besides
-    ///   the node's filtered peer-address lookup or resolves the peer outside the allowlist.
+    /// - confines the endpoint's address-lookup registry to the node's filtered peer-address
+    ///   lookup before the node is returned, and never exposes the endpoint, so no other
+    ///   lookup can be registered;
+    /// - rejects connects whose target carries a relay URL that is not exactly configured.
     ///
     /// Iroh 1.5 still resolves relay host names through the system DNS resolver; it exposes
     /// no builder knob that pins relay addresses.

@@ -942,7 +942,6 @@ async fn rbsr_control_handler_refuses_malformed_requests_fail_closed() {
         .expect("publish");
 
     let conn = node_b
-        .endpoint()
         .connect(node_a.node_id(), mneme_sync::SYNC_CONTROL_ALPN)
         .await
         .expect("connect control");
@@ -1185,10 +1184,7 @@ async fn delegated_capabilities_enforce_attenuation_readonly_pull_push_and_expir
     assert!(!dest_d.exists());
 
     // Even direct iroh-blobs connection from D after ReadOnly auth must fail closed.
-    let blob_conn_d = node_d
-        .endpoint()
-        .connect(node_a.node_id(), iroh_blobs::ALPN)
-        .await;
+    let blob_conn_d = node_d.connect(node_a.node_id(), iroh_blobs::ALPN).await;
     if let Ok(conn) = blob_conn_d {
         let closed = conn.closed().await;
         assert!(matches!(
@@ -1652,10 +1648,7 @@ async fn offline_crdt_revocation_converges_deterministically_and_blocks_sync() {
     ));
 
     // Also verify existing iroh-blobs lease is invalidated immediately upon revocation.
-    let blob_conn_c = node_c
-        .endpoint()
-        .connect(node_a.node_id(), iroh_blobs::ALPN)
-        .await;
+    let blob_conn_c = node_c.connect(node_a.node_id(), iroh_blobs::ALPN).await;
     if let Ok(conn) = blob_conn_c {
         let closed = conn.closed().await;
         assert!(matches!(
@@ -1821,7 +1814,6 @@ async fn cross_scope_blob_exfiltration_and_hashseq_traversal_fail_closed() {
     // scope_b's bundle hash AND scope_b's source blob hash — BOTH must fail closed!
     let client_store = iroh_blobs::store::mem::MemStore::new();
     let conn = node_b
-        .endpoint()
         .connect(node_a.node_id(), iroh_blobs::ALPN)
         .await
         .expect("blobs conn for scope_a lease");
@@ -2459,7 +2451,6 @@ async fn multi_mib_blake3_blob_transfers_zero_rehash_via_sidecar_and_enforces_li
 
     // 4. Streaming download budget enforcement refuses before reading payload when max_bytes < size.
     let conn = node_b
-        .endpoint()
         .connect(node_a.node_id(), iroh_blobs::ALPN)
         .await
         .expect("connect blobs");
@@ -2507,7 +2498,6 @@ async fn multi_mib_blake3_blob_transfers_zero_rehash_via_sidecar_and_enforces_li
     corrupt_sidecar[0] ^= 0xff;
     std::fs::write(&sidecar_path, &corrupt_sidecar).expect("corrupt sidecar");
     let conn_corrupt = node_b
-        .endpoint()
         .connect(node_a.node_id(), iroh_blobs::ALPN)
         .await
         .expect("connect blobs corrupt");
@@ -2869,7 +2859,7 @@ async fn dial_peer_behind_relay(
     node.add_peer_addr(iroh::EndpointAddr::new(peer).with_relay_url(relay_url));
     let dial = tokio::time::timeout(
         RELAY_DIAL_WINDOW,
-        node.endpoint().connect(peer, mneme_sync::SYNC_CONTROL_ALPN),
+        node.connect(peer, mneme_sync::SYNC_CONTROL_ALPN),
     )
     .await;
     assert!(!matches!(dial, Ok(Ok(_))), "fake peer must never connect");
@@ -3045,14 +3035,14 @@ async fn private_only_never_dials_a_peer_relay_on_an_unlisted_origin() {
     let advertised = iroh::EndpointAddr::new(peer).with_relay_url(unlisted.url("/private/"));
     let direct = tokio::time::timeout(
         RELAY_DIAL_WINDOW,
-        node.endpoint()
-            .connect(advertised, mneme_sync::SYNC_CONTROL_ALPN),
+        node.connect(advertised, mneme_sync::SYNC_CONTROL_ALPN),
     )
     .await
     .expect("the dial hook refuses before the dial window closes");
+    let refusal = direct.expect_err("connect with an unlisted relay must be refused");
     assert!(
-        direct.is_err(),
-        "connect with an unlisted relay must be refused"
+        refusal.to_string().contains("rejected locally"),
+        "unexpected direct dial failure: {refusal}"
     );
 
     tokio::time::sleep(RELAY_SETTLE_WINDOW).await;
@@ -3125,98 +3115,6 @@ async fn custom_relay_control_dials_the_base_path_private_only_refuses() {
     node.shutdown().await.expect("shutdown custom-relay node");
 }
 
-/// Register a lookup outside the node's control that resolves `peer` through `relay_url`.
-fn injected_lookup(
-    peer: iroh::EndpointId,
-    relay_url: iroh::RelayUrl,
-) -> iroh::address_lookup::memory::MemoryLookup {
-    let injected = iroh::address_lookup::memory::MemoryLookup::new();
-    injected.add_endpoint_info(iroh::EndpointAddr::new(peer).with_relay_url(relay_url));
-    injected
-}
-
-async fn assert_bare_dials_locally_rejected(node: &mneme_sync::SyncNode, peer: iroh::EndpointId) {
-    let control_error =
-        tokio::time::timeout(RELAY_DIAL_WINDOW, node.transport().connect_control(peer))
-            .await
-            .expect("the dial hook refuses before the dial window closes")
-            .expect_err("a bare sync dial resolved outside the allowlist must be refused");
-    assert!(
-        control_error.to_string().contains("rejected locally"),
-        "unexpected control dial failure: {control_error}"
-    );
-    let direct_error = tokio::time::timeout(
-        RELAY_DIAL_WINDOW,
-        node.endpoint().connect(peer, mneme_sync::SYNC_CONTROL_ALPN),
-    )
-    .await
-    .expect("the dial hook refuses before the dial window closes")
-    .expect_err("a bare endpoint dial resolved outside the allowlist must be refused");
-    assert!(
-        direct_error.to_string().contains("rejected locally"),
-        "unexpected endpoint dial failure: {direct_error}"
-    );
-}
-
-#[tokio::test]
-async fn private_only_refuses_bare_dials_an_injected_address_lookup_would_resolve() {
-    let allowed = RelayProbeListener::spawn();
-    let unlisted = RelayProbeListener::spawn();
-    let node = bind_relay_node(
-        50,
-        private_only(allowed.url("/private/")),
-        mneme_sync::DiscoveryMode::OfflineLoopback,
-    )
-    .await
-    .expect("bind private-only node");
-    let peer = deterministic_secret_key(51).public();
-    let services = node
-        .endpoint()
-        .address_lookup()
-        .expect("endpoint address lookup");
-
-    services.add(injected_lookup(peer, unlisted.url("/private/")));
-    assert_bare_dials_locally_rejected(&node, peer).await;
-
-    services.clear();
-    services.add(injected_lookup(peer, unlisted.url("/private/")));
-    assert_bare_dials_locally_rejected(&node, peer).await;
-
-    tokio::time::sleep(RELAY_SETTLE_WINDOW).await;
-    assert_eq!(unlisted.accepted_connections(), 0);
-    node.shutdown().await.expect("shutdown private-only node");
-}
-
-#[tokio::test]
-async fn custom_relay_control_dials_the_relay_an_injected_address_lookup_resolves() {
-    let allowed = RelayProbeListener::spawn();
-    let unlisted = RelayProbeListener::spawn();
-    let node = bind_relay_node(
-        52,
-        mneme_sync::RelayPreference::Custom(allowed.url("/private/")),
-        mneme_sync::DiscoveryMode::OfflineLoopback,
-    )
-    .await
-    .expect("bind custom-relay node");
-    let peer = deterministic_secret_key(53).public();
-    node.endpoint()
-        .address_lookup()
-        .expect("endpoint address lookup")
-        .add(injected_lookup(peer, unlisted.url("/private/")));
-
-    let dial = tokio::time::timeout(
-        RELAY_DIAL_WINDOW,
-        node.endpoint().connect(peer, mneme_sync::SYNC_CONTROL_ALPN),
-    )
-    .await;
-    assert!(!matches!(dial, Ok(Ok(_))), "fake peer must never connect");
-    assert!(
-        unlisted.wait_for_request(" /private/relay").await,
-        "the control must observe the injected-lookup relay dial PrivateOnly prevents"
-    );
-    node.shutdown().await.expect("shutdown custom-relay node");
-}
-
 #[tokio::test]
 async fn private_only_dials_a_peer_registered_through_a_canonical_relay_alias() {
     let configured = relay("http://relay.invalid/private/");
@@ -3241,15 +3139,8 @@ async fn private_only_dials_a_peer_registered_through_a_canonical_relay_alias() 
     )));
     dialer.add_peer_addr(advertised);
     let registered = dialer
-        .endpoint()
-        .address_lookup()
-        .expect("endpoint address lookup")
-        .resolve(listener.node_id());
-    let registered = n0_future::StreamExt::next(&mut std::pin::pin!(registered))
-        .await
-        .expect("registered peer address")
-        .expect("address lookup")
-        .expect("peer-address lookup item");
+        .registered_peer_addr(listener.node_id())
+        .expect("registered peer address");
     assert_eq!(
         registered
             .relay_urls()
@@ -3260,9 +3151,7 @@ async fn private_only_dials_a_peer_registered_through_a_canonical_relay_alias() 
 
     let conn = tokio::time::timeout(
         RELAY_DIAL_WINDOW,
-        dialer
-            .endpoint()
-            .connect(listener.node_id(), mneme_sync::SYNC_CONTROL_ALPN),
+        dialer.connect(listener.node_id(), mneme_sync::SYNC_CONTROL_ALPN),
     )
     .await
     .expect("direct dial within the dial window")

@@ -103,7 +103,10 @@ impl IrohTransport {
     }
 
     /// Access the underlying `iroh::Endpoint`.
-    pub const fn endpoint(&self) -> &iroh::Endpoint {
+    ///
+    /// Crate-private: the endpoint's address-lookup registry is interior-mutable, so
+    /// exposing it would let callers bypass the `PrivateOnly` dial policy.
+    pub(crate) const fn endpoint(&self) -> &iroh::Endpoint {
         &self.endpoint
     }
 
