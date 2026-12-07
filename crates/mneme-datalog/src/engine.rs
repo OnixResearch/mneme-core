@@ -605,7 +605,30 @@ pub(crate) fn build_incremental_evaluation<'a>(setup: IncrementalEvalSetup<'a>) 
     eval
 }
 
-pub(crate) fn finalize_incremental_build_facts(evaluation: Evaluation<'_>) -> BuildFacts {
+pub(crate) fn finalize_incremental_build_facts(mut evaluation: Evaluation<'_>) -> BuildFacts {
+    // An incremental step starts from facts earlier steps derived but with an
+    // empty graph, and a premise edge stores only the provenance it adds
+    // itself, so the graph the step interned cannot resolve kept facts. The
+    // stored supports already carry what canonicalization materialized for
+    // re-keyed rows: interning every support of every active row, one unit of
+    // work each, yields the graph a scratch build ends with.
+    let mut justifications = crate::JustificationGraph::default();
+    let supports = evaluation.facts.iter().flat_map(|(predicate, store)| {
+        store
+            .rows
+            .iter()
+            .filter(|(_, data)| data.is_active())
+            .flat_map(move |(key, data)| {
+                data.supports.iter().map(move |s| (predicate, key, data, s))
+            })
+    });
+    for (predicate, key, data, support) in supports {
+        if evaluation.budget.limit_reached || !evaluation.budget.charge(1) {
+            break;
+        }
+        let _ = justifications.intern_fact_support((predicate.clone(), key.clone()), data, support);
+    }
+    evaluation.justifications = justifications;
     let coverage = final_coverage(&evaluation);
     let status = overall_status(evaluation.budget.status, &coverage);
     BuildFacts {

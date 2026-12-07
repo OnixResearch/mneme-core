@@ -186,19 +186,61 @@ fn regular_file_identity(path: &std::path::Path) -> Result<Option<FileIdentity>,
     }
 }
 
-/// The key custody of one scope: which key tree file holds its keys, the
-/// slots that tree records as punctured, and the puncture barriers the ledger
+/// Domain separator of a key tree's root-seed fingerprint.
+const KEY_CUSTODY_IDENTITY_DOMAIN: &[u8] = b"mneme.datalog.key-custody-identity.v1\0";
+
+/// What a key tree's contents say about its custody: the slots it records as
+/// punctured, how many subtree keys it holds, and a one-way fingerprint of
+/// the key it derives for the last slot.
+///
+/// That key descends from the tree's random root seed, and allocating a slot
+/// or puncturing another slot never changes it, so the fingerprint names the
+/// seed without storing key material: it is the BLAKE3 hash of the domain
+/// separator framing the key's own BLAKE3 hash, so no unzeroized buffer ever
+/// holds the key. A tree overwritten in place with another vault's keeps its
+/// inode but changes the fingerprint. The fingerprint is `None` once the last
+/// slot is itself punctured, which `punctured` records.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TreeCustody {
+    punctured: Vec<(u32, u64)>,
+    subtree_keys: u64,
+    seed_fingerprint: Option<[u8; 32]>,
+}
+
+impl TreeCustody {
+    fn read(tree: &mneme_store::PuncturableTree) -> Result<Self, crate::Error> {
+        let seed_fingerprint = match tree.derive_dek(u32::MAX, "") {
+            Ok(key) => {
+                let blake3 = mneme_core::HashAlgorithm::Blake3;
+                let mut framed = KEY_CUSTODY_IDENTITY_DOMAIN.to_vec();
+                framed.extend_from_slice(&blake3.hash_bytes(key.as_slice()));
+                Some(blake3.hash_bytes(&framed))
+            }
+            Err(mneme_store::Failure::CryptographicallyErased { .. }) => None,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(TreeCustody {
+            punctured: tree.punctured_slots()?,
+            subtree_keys: tree.subtree_key_count()?,
+            seed_fingerprint,
+        })
+    }
+}
+
+/// The key custody of one scope: which key tree file holds its keys, what
+/// that tree's contents say about them, and the puncture barriers the ledger
 /// records.
 ///
 /// The tree's length, change times and write-ahead log are not part of it:
 /// every commit to an encrypted scope allocates a key slot and rewrites the
 /// tree, and must still advance a view. Deleting or replacing the tree changes
-/// its presence or inode, and every puncture, checkpointed or still in the
-/// log, records its slot in the tree, which is read through SQLite.
+/// its presence or inode, overwriting it in place changes its root seed, and
+/// every puncture, checkpointed or still in the log, records its slot in the
+/// tree, which is read through SQLite.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct KeyCustody {
     database: Option<FileIdentity>,
-    punctured: Vec<(u32, u64)>,
+    tree: TreeCustody,
     barriers: Vec<mneme_store::KeyPunctureBarrier>,
 }
 
@@ -211,12 +253,12 @@ impl KeyCustody {
         // The identity is taken before the tree is opened, so a symbolic link
         // is refused rather than followed.
         let database = regular_file_identity(&path)?;
-        let punctured = match database {
+        let tree = match database {
             Some(_) => match mneme_store::PuncturableTree::open_existing(custody.root(), scope)? {
-                Some(tree) => tree.punctured_slots()?,
-                None => Vec::new(),
+                Some(tree) => TreeCustody::read(&tree)?,
+                None => TreeCustody::default(),
             },
-            None => Vec::new(),
+            None => TreeCustody::default(),
         };
         // A tree swapped while it was read changes identity under the reader.
         if regular_file_identity(&path)? != database {
@@ -227,7 +269,7 @@ impl KeyCustody {
         }
         Ok(KeyCustody {
             database,
-            punctured,
+            tree,
             barriers: custody.key_puncture_barriers(scope)?,
         })
     }

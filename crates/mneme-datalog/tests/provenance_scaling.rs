@@ -715,18 +715,40 @@ fn minimal_sets(
     minimal
 }
 
-#[test]
-fn rekeyed_egraph_rows_keep_complete_lineage_in_every_read() {
-    // f0 -> ... -> f5 ~ f6 -> ... -> f11 with shortcuts f3 -> f9 and f1 -> f7:
-    // twelve functions and thirteen edges, one of them the alias.
-    let relation_root = |tag: u32| mneme_core::RecordId::from_bytes(tagged(0xa1, tag));
-    let mut chain = chain(6);
+fn relation_root(tag: u32) -> mneme_core::RecordId {
+    mneme_core::RecordId::from_bytes(tagged(0xa1, tag))
+}
+
+/// What the aliased fixture adds to `chain(6)`: f0 -> ... -> f5 ~ f6 -> ...
+/// -> f11 with shortcuts f3 -> f9 and f1 -> f7, twelve functions and thirteen
+/// edges, one of them the alias (relation tag 0).
+fn aliased_records() -> Vec<mneme_store::RecordDraft> {
     let mut records = (6..12).map(function_draft).collect::<Vec<_>>();
-    records.extend((6..11).map(|from| relation_draft(from - 5, "calls", from, from + 1)));
+    records.extend((6..11_u32).map(|from| {
+        relation_draft(
+            from.saturating_sub(5),
+            "calls",
+            from,
+            from.saturating_add(1),
+        )
+    }));
     records.push(relation_draft(6, "calls", 3, 9));
     records.push(relation_draft(7, "calls", 1, 7));
     records.push(relation_draft(0, "alias_of", 5, 6));
-    commit(&mut chain, "aliased", records);
+    records
+}
+
+fn aliased_limits() -> mneme_datalog::Limits {
+    mneme_datalog::Limits {
+        max_supports_per_fact: 256,
+        ..limits()
+    }
+}
+
+#[test]
+fn rekeyed_egraph_rows_keep_complete_lineage_in_every_read() {
+    let mut chain = chain(6);
+    commit(&mut chain, "aliased", aliased_records());
     let mut edges = (0..5)
         .map(|from| (from, from + 1, call_id(from)))
         .collect::<Vec<_>>();
@@ -749,11 +771,7 @@ fn rekeyed_egraph_rows_keep_complete_lineage_in_every_read() {
         .map(|index| (function_id(index).to_value(), index))
         .collect::<std::collections::BTreeMap<_, _>>();
 
-    let limits = mneme_datalog::Limits {
-        max_supports_per_fact: 256,
-        ..limits()
-    };
-    let build = build_with(&mut chain, aliased_reach_bundle(), limits);
+    let build = build_with(&mut chain, aliased_reach_bundle(), aliased_limits());
     assert_eq!(build.status(), mneme_datalog::ExecutionStatus::Complete);
     assert!(build.eclasses().rebuild_rounds() >= 1);
     let graph = build.justifications();
@@ -810,6 +828,204 @@ fn rekeyed_egraph_rows_keep_complete_lineage_in_every_read() {
             assert_eq!(environments, full, "{fact:?}");
         }
     }
+}
+
+/// A session over the head of `chain` holding every rule of the aliased
+/// bundle, each added on its own.
+fn aliased_session(chain: &mut Chain) -> mneme_datalog::ReplSession {
+    let mut session = mneme_datalog::ReplSession::open(
+        &mut chain.workspace,
+        mneme_datalog::ReplSessionRequest {
+            actor: "provenance-scaling".to_owned(),
+            scope: scope(),
+            revision: None,
+            limits: mneme_datalog::ReplLimits {
+                per_step: aliased_limits(),
+                max_total_work: 1_000_000_000,
+                max_rules: 64,
+                max_total_rows: 10_000,
+            },
+            incomplete_extents: std::collections::BTreeSet::new(),
+            complete_predicates: std::collections::BTreeSet::from(["relation".to_owned()]),
+            access: mneme_memory::Access::Operator,
+            at: None,
+        },
+    )
+    .expect("open session");
+    for rule in aliased_reach_bundle().rules {
+        let step = session.add_rule(rule).expect("add rule");
+        assert_eq!(step.status, mneme_datalog::ExecutionStatus::Complete);
+    }
+    session
+}
+
+type PremiseName = (String, Vec<mneme_core::Value>);
+
+type PremiseProvenance = (
+    std::collections::BTreeSet<mneme_core::RecordId>,
+    std::collections::BTreeSet<mneme_datalog::SourceKey>,
+);
+
+/// [`lineage`] with every premise term replaced by its accepted e-class
+/// representative, and the supports that then coincide merged.
+///
+/// A rule firing before a union names its premises by their original terms,
+/// one firing after it by canonical terms. Which of the two a fact keeps
+/// depends on firing order, which an incremental step and a scratch build do
+/// not share; the provenance each resolves to must still agree.
+fn canonical_lineage(
+    supports: &[mneme_datalog::Derivation],
+    eclasses: &mneme_datalog::EClassTable,
+) -> Vec<SupportLineage> {
+    type Merged = (
+        Vec<PremiseProvenance>,
+        std::collections::BTreeSet<mneme_datalog::SourceKey>,
+    );
+    let mut merged = std::collections::BTreeMap::<(String, Vec<PremiseName>), Merged>::new();
+    for (rule, premises, sources) in lineage(supports) {
+        let names = premises
+            .iter()
+            .map(|(predicate, terms, _, _)| {
+                let canonical = terms
+                    .iter()
+                    .map(|term| eclasses.find_accepted(term).clone())
+                    .collect();
+                (predicate.clone(), canonical)
+            })
+            .collect();
+        let (provenance, merged_sources) = merged.entry((rule, names)).or_insert_with(|| {
+            (
+                vec![PremiseProvenance::default(); premises.len()],
+                sources.clone(),
+            )
+        });
+        for ((roots, sources), (_, _, premise_roots, premise_sources)) in
+            provenance.iter_mut().zip(premises)
+        {
+            roots.extend(premise_roots);
+            sources.extend(premise_sources);
+        }
+        merged_sources.extend(sources);
+    }
+    merged
+        .into_iter()
+        .map(|((rule, names), (provenance, sources))| {
+            let premises = names
+                .into_iter()
+                .zip(provenance)
+                .map(|((predicate, terms), (roots, premise_sources))| {
+                    (predicate, terms, roots, premise_sources)
+                })
+                .collect();
+            (rule, premises, sources)
+        })
+        .collect()
+}
+
+/// Compare the session's justification graph against a scratch build of the
+/// same revision for every derived fact, returning how many were compared.
+fn assert_session_lineage_matches_scratch(
+    chain: &mut Chain,
+    session: &mneme_datalog::ReplSession,
+    label: &str,
+) -> usize {
+    let build = build_with(chain, aliased_reach_bundle(), aliased_limits());
+    assert_eq!(build.status(), mneme_datalog::ExecutionStatus::Complete);
+    assert_eq!(
+        session.context().served_revision,
+        build.context().served_revision
+    );
+    let scratch = build.justifications();
+    let graph = session.justifications();
+    let revision = build.context().served_revision;
+    let mut compared: usize = 0;
+    for name in ["cc", "far"].map(str::to_owned) {
+        let predicate = name.as_str();
+        let rows = mneme_datalog::Service::new(&mut chain.workspace)
+            .query_build(&build, mneme_datalog::Query::all(predicate, 0))
+            .expect("scratch query")
+            .rows;
+        let session_rows = session
+            .query_relation(None, mneme_datalog::Query::all(predicate, 0))
+            .expect("session query")
+            .rows;
+        let values = |rows: &[mneme_datalog::QueryRow]| {
+            rows.iter()
+                .map(|row| row.values.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(values(&session_rows), values(&rows), "{label}: {predicate}");
+        for row in rows {
+            let fact = (name.clone(), row.values);
+            let (expected, _) = scratch.project_derivations(&fact, revision, &scope(), 256);
+            let (projected, is_truncated) =
+                graph.project_derivations(&fact, revision, &scope(), 256);
+            assert!(!is_truncated, "{label}: {fact:?}");
+            assert!(!projected.is_empty(), "{label}: {fact:?} lost its roots");
+            assert_eq!(
+                canonical_lineage(&projected, session.eclasses()),
+                canonical_lineage(&expected, build.eclasses()),
+                "{label}: {fact:?}"
+            );
+            let environments = graph.minimal_environments(&fact, 256);
+            assert!(
+                !environments.is_empty(),
+                "{label}: {fact:?} has no environment"
+            );
+            assert!(
+                environments.iter().all(|env| !env.is_empty()),
+                "{label}: {fact:?} has an empty environment"
+            );
+            assert_eq!(
+                environments,
+                scratch.minimal_environments(&fact, 256),
+                "{label}: {fact:?}"
+            );
+            compared = compared.saturating_add(1);
+        }
+    }
+    compared
+}
+
+#[test]
+fn egraph_session_lineage_matches_a_scratch_build_after_every_step() {
+    // 55 `cc` and 45 `far` facts over the canonical functions.
+    let derived_facts = 100;
+    // Rules added one by one to a session at the head.
+    let mut chain1 = chain(6);
+    commit(&mut chain1, "aliased", aliased_records());
+    let session = aliased_session(&mut chain1);
+    let derived = assert_session_lineage_matches_scratch(&mut chain1, &session, "rules added");
+    assert_eq!(derived, derived_facts);
+
+    // An advance that adds the alias, re-keying rows inside the advance.
+    let mut chain2 = chain(6);
+    let (alias, rest): (Vec<_>, Vec<_>) = aliased_records()
+        .into_iter()
+        .partition(|record| record.record_id == relation_root(0));
+    commit(&mut chain2, "unaliased", rest);
+    let mut session = aliased_session(&mut chain2);
+    commit(&mut chain2, "alias", alias);
+    session
+        .advance_to_revision(&mut chain2.workspace, None)
+        .expect("advance alias");
+    let derived = assert_session_lineage_matches_scratch(&mut chain2, &session, "alias advance");
+    assert_eq!(derived, derived_facts);
+
+    // An advance that adds calls over an existing alias.
+    let mut chain3 = chain(6);
+    let held_back = [relation_root(1), relation_root(7)];
+    let (calls, rest): (Vec<_>, Vec<_>) = aliased_records()
+        .into_iter()
+        .partition(|record| held_back.contains(&record.record_id));
+    commit(&mut chain3, "aliased-partial", rest);
+    let mut session = aliased_session(&mut chain3);
+    commit(&mut chain3, "calls", calls);
+    session
+        .advance_to_revision(&mut chain3.workspace, None)
+        .expect("advance calls");
+    let derived = assert_session_lineage_matches_scratch(&mut chain3, &session, "calls advance");
+    assert_eq!(derived, derived_facts);
 }
 
 #[test]

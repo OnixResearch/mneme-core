@@ -599,6 +599,94 @@ fn encrypted_scope_commits_advance_and_punctures_drop_the_view() {
     );
 }
 
+#[cfg(unix)]
+fn inode(path: &std::path::Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = std::fs::metadata(path).expect("metadata");
+    (metadata.dev(), metadata.ino())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_key_tree_overwritten_in_place_drops_the_warm_view() {
+    let secret = confidential();
+    let in_secret = |draft: mneme_store::RecordDraft| mneme_store::RecordDraft {
+        scope: secret.clone(),
+        ..draft
+    };
+    let secret_graph = |vault: &mut Vault, nodes: std::ops::Range<u32>| {
+        let edges = nodes.start..nodes.end.saturating_sub(1);
+        let mut records = nodes.map(node_draft).map(in_secret).collect::<Vec<_>>();
+        records.extend(
+            edges.map(|index| in_secret(edge_draft(index, 0, "depends", index, index + 1))),
+        );
+        vault.commit_in(&secret, records);
+    };
+    let mut vault = Vault::new();
+    secret_graph(&mut vault, 0..4);
+    let request = mneme_datalog::StandingViewRequest {
+        scope: secret.clone(),
+        ..request(direct_bundle())
+    };
+    let mut views = mneme_datalog::StandingViews::new(mneme_datalog::StandingViewLimits::default());
+    assert_eq!(
+        refreshed_like_reference(&mut views, &mut vault, &request),
+        mneme_datalog::StandingViewRefresh::Rebuilt
+    );
+    vault.commit_in(
+        &secret,
+        vec![
+            in_secret(node_draft(4)),
+            in_secret(edge_draft(3, 0, "depends", 3, 4)),
+        ],
+    );
+    assert_eq!(
+        refreshed_like_reference(&mut views, &mut vault, &request),
+        mneme_datalog::StandingViewRefresh::Advanced,
+        "a commit to the encrypted scope only allocates key slots"
+    );
+
+    // Another vault's key tree for the same scope, written over this one's
+    // bytes so the file keeps its inode and records no puncture.
+    let mut other = Vault::new();
+    secret_graph(&mut other, 0..4);
+    let other_tree = mneme_store::keytree::db_path(&other.root(), &secret);
+    let other_bytes = std::fs::read(&other_tree).expect("other key tree");
+    drop(other);
+    let tree = mneme_store::keytree::db_path(&vault.root(), &secret);
+    let identity = inode(&tree);
+    std::fs::write(&tree, &other_bytes).expect("overwrite key tree in place");
+    assert_eq!(inode(&tree), identity, "the overwrite kept the inode");
+    assert!(
+        mneme_store::PuncturableTree::open_existing(&vault.root(), &secret)
+            .expect("open key tree")
+            .expect("key tree")
+            .punctured_slots()
+            .expect("punctured slots")
+            .is_empty()
+    );
+
+    let head = vault.workspace.current_revision().expect("head");
+    let standing = views.query(
+        &mut vault.workspace,
+        &request,
+        mneme_datalog::Query::all("reach", 0),
+    );
+    let mut service = mneme_datalog::Service::new(&mut vault.workspace);
+    let reference = service
+        .build(build_request(&request, head))
+        .and_then(|build| service.query_build(&build, mneme_datalog::Query::all("reach", 0)));
+    let standing = standing.map(|standing| standing.outcome.refresh);
+    let refused = standing.as_ref().err().map(ToString::to_string);
+    let reference = reference.err().map(|error| error.to_string());
+    assert!(
+        reference.is_some(),
+        "the reference cannot decrypt with another vault's keys"
+    );
+    assert_eq!(refused, reference, "the warm view was served: {standing:?}");
+    assert_eq!(views.view_count(), 0, "the warm view was dropped");
+}
+
 #[test]
 fn reopened_workspace_handles_reuse_the_cached_view() {
     let vault = graph_vault();
