@@ -60,8 +60,11 @@ pub enum RelayPreference {
     /// - keeps only HTTPS latency probes, which `GET <relay base>/ping` on the configured
     ///   scheme, port, and base path and are required to elect a home relay;
     /// - refuses mDNS and Mainline DHT discovery and installs no n0 DNS lookup;
-    /// - strips relay URLs outside the allowlist from every registered peer address and
-    ///   rejects connects to addresses that still carry one.
+    /// - rewrites every registered peer relay URL to the exact configured URL it canonically
+    ///   matches and strips the rest;
+    /// - rejects connects whose target carries a relay URL that is not exactly configured,
+    ///   and connects while the endpoint's address-lookup registry holds any service besides
+    ///   the node's filtered peer-address lookup or resolves the peer outside the allowlist.
     ///
     /// Iroh 1.5 still resolves relay host names through the system DNS resolver; it exposes
     /// no builder knob that pins relay addresses.
@@ -92,119 +95,160 @@ impl RelayPreference {
 }
 
 /// Canonical `(scheme, host, port, base path)` dial identity of one relay URL.
+///
+/// Borrowed from the URL so lookups never allocate. The `url` crate already lowercases
+/// `http`/`https` hosts and elides their default port while parsing, so only the trailing
+/// root dot needs folding here.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct RelayOrigin {
-    scheme: String,
-    host: String,
+struct RelayOrigin<'a> {
+    scheme: &'a str,
+    host: &'a str,
     port: u16,
-    path: String,
+    path: &'a str,
 }
 
-impl RelayOrigin {
-    /// Canonicalize `url`, or `None` when it cannot be a private relay dial target.
+impl<'a> RelayOrigin<'a> {
+    /// Canonicalize `url`, or name the rule that keeps it from being a private relay target.
     ///
     /// Credentials, queries, and fragments never match: Iroh would either drop them when
     /// joining relay paths or send them to the relay, so no allowlist entry can vouch for them.
-    fn canonical(url: &iroh::RelayUrl) -> Option<Self> {
-        let plain_parts = [
-            url.username().is_empty(),
-            url.password().is_none(),
-            url.query().is_none(),
-            url.fragment().is_none(),
-        ];
-        if plain_parts.contains(&false) {
-            return None;
+    /// The reason is static so that callers never echo a URL that may carry secrets.
+    fn canonical(url: &'a iroh::RelayUrl) -> std::result::Result<Self, &'static str> {
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("must not carry credentials");
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err("must not carry a query or fragment");
         }
         let scheme = url.scheme();
         if !matches!(scheme, "http" | "https") {
-            return None;
+            return Err("must use the http or https scheme");
         }
-        let raw_host = url.host_str()?;
+        let raw_host = url.host_str().ok_or("must name a host")?;
         let host = raw_host.strip_suffix('.').unwrap_or(raw_host);
         if host.is_empty() {
-            return None;
+            return Err("must name a host");
         }
-        Some(Self {
-            scheme: scheme.to_owned(),
-            host: host.to_ascii_lowercase(),
-            port: url.port_or_known_default()?,
-            path: url.path().to_owned(),
+        Ok(Self {
+            scheme,
+            host,
+            port: url
+                .port_or_known_default()
+                .ok_or("must have a known port")?,
+            path: url.path(),
         })
     }
 }
 
 /// Allowlist of private relays keyed by canonical `(scheme, host, port, base path)`.
 ///
-/// Two relay URLs match only when the scheme, case-folded host (ignoring one trailing
-/// root dot), effective port, and base path are all equal; a different path prefix on the
-/// same origin is a different relay.
+/// Two relay URLs match canonically only when the scheme, case-folded host (ignoring one
+/// trailing root dot), effective port, and base path are all equal; a different path prefix
+/// on the same origin is a different relay. Every canonical match is rewritten to the exact
+/// configured [`iroh::RelayUrl`], so peer-supplied aliases never reach Iroh's dialer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrivateRelayAllowlist {
-    relays: std::collections::BTreeMap<RelayOrigin, iroh::RelayUrl>,
+    /// Configured relays, sorted and deduplicated by canonical origin.
+    relays: Vec<iroh::RelayUrl>,
 }
 
 impl PrivateRelayAllowlist {
     /// Build an allowlist from `http`/`https` relay URLs with a host and a known port.
     ///
-    /// Fails closed on an empty list, more than [`MAX_PRIVATE_RELAYS`] relays, or any URL
-    /// carrying credentials, a query, or a fragment.
+    /// Fails closed on an empty list, more than [`MAX_PRIVATE_RELAYS`] entries (counted
+    /// before deduplication), or any URL carrying credentials, a query, or a fragment. Errors
+    /// name the failed rule and the entry's position, never the URL itself. Of several
+    /// entries with one canonical origin, the first is kept.
     pub fn new(urls: impl IntoIterator<Item = iroh::RelayUrl>) -> crate::error::Result<Self> {
-        let relays = urls
-            .into_iter()
-            .map(|url| match RelayOrigin::canonical(&url) {
-                Some(origin) => Ok((origin, url)),
-                None => Err(url),
-            })
-            .collect::<std::result::Result<std::collections::BTreeMap<_, _>, _>>()
-            .map_err(|url| {
-                crate::error::Failure::InvalidConfig(format!(
-                    "private relay {url} must be http(s) with a host and known port, and carry \
-                     no credentials, query, or fragment"
-                ))
-            })?;
+        let mut relays = Vec::with_capacity(MAX_PRIVATE_RELAY_ENTRIES);
+        for (position, url) in urls.into_iter().enumerate() {
+            if relays.len() >= MAX_PRIVATE_RELAY_ENTRIES {
+                return Err(crate::error::Failure::InvalidConfig(format!(
+                    "private relay allowlist exceeds {MAX_PRIVATE_RELAYS} relays"
+                )));
+            }
+            if let Err(reason) = RelayOrigin::canonical(&url) {
+                return Err(crate::error::Failure::InvalidConfig(format!(
+                    "private relay #{position} {reason}"
+                )));
+            }
+            relays.push(url);
+        }
+        relays.sort_by(|left, right| {
+            RelayOrigin::canonical(left).cmp(&RelayOrigin::canonical(right))
+        });
+        relays.dedup_by(|later, earlier| {
+            RelayOrigin::canonical(later) == RelayOrigin::canonical(earlier)
+        });
         if relays.is_empty() {
             return Err(crate::error::Failure::InvalidConfig(
                 "private relay allowlist must name at least one relay".to_owned(),
             ));
         }
-        if relays.len() > MAX_PRIVATE_RELAY_ENTRIES {
-            return Err(crate::error::Failure::InvalidConfig(format!(
-                "private relay allowlist exceeds {MAX_PRIVATE_RELAYS} relays"
-            )));
-        }
         Ok(Self { relays })
+    }
+
+    /// Return the exact configured relay URL that `url` canonically matches, if any.
+    pub fn configured_relay(&self, url: &iroh::RelayUrl) -> Option<&iroh::RelayUrl> {
+        let origin = RelayOrigin::canonical(url).ok()?;
+        self.relays
+            .binary_search_by(|configured| {
+                // Configured entries were validated in `new`, so `Less` is never taken.
+                RelayOrigin::canonical(configured)
+                    .map_or(std::cmp::Ordering::Less, |known| known.cmp(&origin))
+            })
+            .ok()
+            .and_then(|index| self.relays.get(index))
     }
 
     /// Return whether `url` canonically matches an allowlisted relay.
     pub fn permits(&self, url: &iroh::RelayUrl) -> bool {
-        RelayOrigin::canonical(url).is_some_and(|origin| self.relays.contains_key(&origin))
+        self.configured_relay(url).is_some()
     }
 
-    /// Return whether every relay URL carried by `addr` is allowlisted.
+    /// Return whether `url` is exactly one of the configured relay URLs.
+    pub fn is_configured(&self, url: &iroh::RelayUrl) -> bool {
+        self.configured_relay(url) == Some(url)
+    }
+
+    /// Return whether every relay URL carried by `addr` is exactly a configured relay URL.
+    ///
+    /// Canonical aliases (for example a trailing root dot) do not qualify; pass the address
+    /// through [`Self::retain_permitted`] first.
     pub fn permits_endpoint_addr(&self, addr: &iroh::EndpointAddr) -> bool {
-        addr.relay_urls().all(|url| self.permits(url))
+        addr.relay_urls().all(|url| self.is_configured(url))
     }
 
-    /// Remove every relay URL outside the allowlist from `addr`, keeping IP addresses.
+    /// Rewrite every canonically matching relay URL in `addr` to its exact configured URL
+    /// and drop every other relay URL, keeping IP and custom transport addresses.
+    ///
+    /// Aliases of one configured relay collapse into a single entry.
     pub fn retain_permitted(&self, mut addr: iroh::EndpointAddr) -> iroh::EndpointAddr {
-        let refused: std::collections::BTreeSet<iroh::TransportAddr> = addr
-            .relay_urls()
-            .filter(|url| !self.permits(url))
-            .map(|url| iroh::TransportAddr::Relay(url.clone()))
+        if self.permits_endpoint_addr(&addr) {
+            return addr;
+        }
+        addr.addrs = std::mem::take(&mut addr.addrs)
+            .into_iter()
+            .filter_map(|transport| match transport {
+                iroh::TransportAddr::Relay(url) => self
+                    .configured_relay(&url)
+                    .cloned()
+                    .map(iroh::TransportAddr::Relay),
+                other => Some(other),
+            })
             .collect();
-        addr.addrs.retain(|transport| !refused.contains(transport));
         addr
     }
 
     /// Iterate the configured relay URLs in canonical order.
     pub fn relay_urls(&self) -> impl Iterator<Item = &iroh::RelayUrl> {
-        self.relays.values()
+        self.relays.iter()
     }
 
     /// Build the Iroh relay map with QUIC address discovery disabled (`quic: None`).
     pub fn relay_map(&self) -> iroh::RelayMap {
         self.relays
-            .values()
+            .iter()
             .map(|url| iroh::RelayConfig::new(url.clone(), None))
             .collect()
     }
