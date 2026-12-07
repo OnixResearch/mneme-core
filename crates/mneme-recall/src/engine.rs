@@ -1,7 +1,11 @@
 //! Bounded recall service over one mutable workspace handle.
 // Octet structural exception: domain-qualified names and macro-only imports are intentional
 
+mod indexes;
 mod reuse;
+
+/// Most lexical and vector indexes one recall service keeps.
+pub const INDEX_CAPACITY: u64 = 8;
 
 /// Ranking/fusion policy version.
 pub const FUSION_POLICY_VERSION: &str =
@@ -341,9 +345,12 @@ fn decide_retry(attempt: u32, error: &crate::failure::QueryError) -> bool {
 /// Recall service over a committed workspace revision.
 pub struct Service<'w> {
     workspace: &'w mut mneme_store::Workspace,
-    indexes: std::collections::BTreeMap<IndexKey, crate::model::CachedIndex>,
+    indexes: crate::engine::indexes::IndexCache,
     cached_generation: Option<u64>,
     views: crate::engine::reuse::ViewCache,
+    /// Every scope a view of this service held, so a later load reads their
+    /// key punctures before its snapshot and can be cached.
+    guarded_scopes: std::collections::BTreeSet<mneme_core::ScopeId>,
 }
 
 /// One pinned view and the retention state that governs it.
@@ -367,7 +374,7 @@ pub struct PinnedViewStats {
 
 /// Everything one attempt resolved before any candidate mode ran.
 struct AttemptSetup {
-    pinned: std::sync::Arc<PinnedView>,
+    served: crate::engine::reuse::Served,
     index: Option<crate::model::CachedIndex>,
     key: IndexKey,
     modes: Modes,
@@ -445,14 +452,22 @@ fn view_scopes(
     scopes
 }
 
-/// Whether the punctures read before a load still hold for every scope read then.
+/// Whether the punctures read after a load are the punctures read before it.
+///
+/// A scope read before the load must be unchanged. A scope the load revealed
+/// was not read before it, so only an unpunctured scope proves that no
+/// puncture landed while its content was read; a scope the view no longer
+/// holds no longer guards it.
 fn punctures_held(
     before: &crate::engine::reuse::PunctureMark,
     after: &crate::engine::reuse::PunctureMark,
 ) -> bool {
-    before
+    after
         .iter()
-        .all(|(scope, barriers)| after.get(scope) == Some(barriers))
+        .all(|(scope, barriers)| match before.get(scope) {
+            Some(previous) => previous == barriers,
+            None => barriers.is_empty(),
+        })
 }
 
 impl<'w> Service<'w> {
@@ -460,15 +475,22 @@ impl<'w> Service<'w> {
     pub fn new(workspace: &'w mut mneme_store::Workspace) -> Self {
         Service {
             workspace,
-            indexes: std::collections::BTreeMap::new(),
+            indexes: crate::engine::indexes::IndexCache::default(),
             cached_generation: None,
             views: crate::engine::reuse::ViewCache::default(),
+            guarded_scopes: std::collections::BTreeSet::new(),
         }
     }
 
     /// How this service prepared its pinned views so far.
     pub fn pinned_view_stats(&self) -> PinnedViewStats {
         self.views.stats()
+    }
+
+    /// How many lexical and vector indexes this service keeps, at most
+    /// [`INDEX_CAPACITY`].
+    pub fn cached_index_count(&self) -> u64 {
+        reported_amount(self.indexes.len() as u128)
     }
 
     /// Execute one recall request, retrying once if an erasure/authorization
@@ -536,12 +558,13 @@ impl<'w> Service<'w> {
         current_revision: mneme_core::WorkspaceRevisionId,
     ) -> AttemptResult<crate::model::Response> {
         let AttemptSetup {
-            pinned,
+            served,
             mut index,
             key,
             modes,
             is_structured_requested,
         } = self.prepare_attempt(request, budget, generation, current_revision)?;
+        let pinned = std::sync::Arc::clone(&served.pinned);
         let served_revision = pinned.view.revision();
         budget.check()?;
         self.require_generation(generation)?;
@@ -574,8 +597,11 @@ impl<'w> Service<'w> {
         if !conformal_omissions.is_empty() {
             packed.omissions.extend(conformal_omissions);
         }
-        if let Some(index) = index.take() {
-            self.indexes.insert(key, index);
+        self.recheck_custody(&served.custody, generation)?;
+        if let Some(index) = index.take()
+            && served.is_cached
+        {
+            self.indexes.insert(key, &pinned, index);
         }
         withhold_partial_results(request, &mut progress, &mut packed);
         self.require_generation(generation)?;
@@ -635,6 +661,29 @@ impl<'w> Service<'w> {
         Ok(())
     }
 
+    /// Refuse an answer when a key puncture or suppression changed for any
+    /// scope the served view holds while the attempt read it.
+    ///
+    /// Nothing the attempt derived is cached: every view and index is dropped
+    /// and the eligibility barrier refusal makes the recall try once more from
+    /// a fresh load.
+    fn recheck_custody(
+        &mut self,
+        custody: &crate::engine::reuse::CustodyMark,
+        generation: u64,
+    ) -> AttemptResult<()> {
+        if self.custody_mark(&custody.scopes(), generation)? == *custody {
+            return Ok(());
+        }
+        self.indexes.clear();
+        self.views.clear();
+        let moved = crate::failure::QueryError::BarrierAdvanced {
+            pinned: generation,
+            current: generation,
+        };
+        Err(moved.into())
+    }
+
     /// Resolve the attempt's preconditions, pinned view, key and index.
     fn prepare_attempt(
         &mut self,
@@ -660,7 +709,7 @@ impl<'w> Service<'w> {
             return Err(unavailable.into());
         }
         let modes = modes(request, is_structured_requested)?;
-        let pinned = self.pinned_view(request, generation, current_revision, budget)?;
+        let served = self.pinned_view(request, generation, current_revision, budget)?;
         let key = IndexKey {
             revision: request.revision,
             scope: request.scope.clone(),
@@ -672,12 +721,12 @@ impl<'w> Service<'w> {
             include_hypothetical: request.include_hypothetical,
         };
         let index = if modes.needs_index() {
-            Some(self.take_index(&key, &pinned, request, budget)?)
+            Some(self.take_index(&key, &served.pinned, request, budget)?)
         } else {
             None
         };
         Ok(AttemptSetup {
-            pinned,
+            served,
             index,
             key,
             modes,
@@ -685,15 +734,16 @@ impl<'w> Service<'w> {
         })
     }
 
-    /// Take the cached index for this request, or build one.
+    /// Take the index cached for this request and built from this very view,
+    /// or build one.
     fn take_index(
         &mut self,
         key: &IndexKey,
-        pinned: &PinnedView,
+        pinned: &std::sync::Arc<PinnedView>,
         request: &crate::model::Request,
         budget: &mut WorkBudget,
     ) -> AttemptResult<crate::model::CachedIndex> {
-        if let Some(index) = self.indexes.remove(key) {
+        if let Some(index) = self.indexes.take(key, pinned) {
             return Ok(index);
         }
         crate::lookup::build_index(&pinned.view, request, &pinned.sources, budget)
@@ -708,45 +758,53 @@ impl<'w> Service<'w> {
         generation: u64,
         head: mneme_core::WorkspaceRevisionId,
         budget: &mut WorkBudget,
-    ) -> AttemptResult<std::sync::Arc<PinnedView>> {
+    ) -> AttemptResult<crate::engine::reuse::Served> {
         let key = crate::engine::reuse::ViewKey::new(request, generation);
-        if let Some(pinned) = self.reuse_view(&key, head, generation, budget)? {
-            return Ok(pinned);
+        if let Some(served) = self.reuse_view(&key, head, generation, budget)? {
+            return Ok(served);
         }
-        if let Some(pinned) = self.advance_view(&key, request, head, generation, budget)? {
-            return Ok(pinned);
+        if let Some(served) = self.advance_view(&key, request, head, generation, budget)? {
+            return Ok(served);
         }
         self.build_view(key, request, head, generation, budget)
     }
 
     /// Serve the view cached at `key` after confirming, without reading the
-    /// snapshot, that the restore gate is open, the pinned revision still sits at
-    /// its sequence, and no suppression or key puncture changed.
+    /// snapshot, that the restore gate is open, the pinned revision still sits
+    /// at its sequence, every required source blob keeps its verified identity,
+    /// and no suppression or key puncture changed for any scope the view holds.
+    /// A view that fails any check is dropped with every cached index.
     fn reuse_view(
         &mut self,
         key: &crate::engine::reuse::ViewKey,
         head: mneme_core::WorkspaceRevisionId,
         generation: u64,
         budget: &mut WorkBudget,
-    ) -> AttemptResult<Option<std::sync::Arc<PinnedView>>> {
-        let Some(probe) = self.views.probe(key, head) else {
+    ) -> AttemptResult<Option<crate::engine::reuse::Served>> {
+        let Some(probe) = self.views.probe(key, head, self.workspace.root()) else {
             return Ok(None);
         };
         let result = self.workspace.revision_at_sequence(probe.sequence);
         let observed = self.barrier_map(result, generation)?;
         let custody = self.custody_mark(&probe.scopes, generation)?;
-        let is_confirmed = observed == Some(key.revision);
+        let is_confirmed = probe.is_sealed && observed == Some(key.revision);
         let Some((pinned, retained)) = self.views.reuse(key, is_confirmed, &custody) else {
+            self.indexes.clear();
             return Ok(None);
         };
         charge_history(budget, retained)?;
-        Ok(Some(pinned))
+        Ok(Some(crate::engine::reuse::Served {
+            pinned,
+            custody,
+            is_cached: true,
+        }))
     }
 
     /// Carry the same reader's view at an older head to the current head.
     ///
-    /// Only a request pinned at the head advances, and only from a view whose
-    /// custody state is unchanged; any refusal leaves a fresh load to answer.
+    /// Only a request pinned at the head advances, only from a view whose
+    /// custody state is unchanged, and only when every required source blob is
+    /// verified; any refusal leaves a fresh load to answer.
     fn advance_view(
         &mut self,
         key: &crate::engine::reuse::ViewKey,
@@ -754,7 +812,7 @@ impl<'w> Service<'w> {
         head: mneme_core::WorkspaceRevisionId,
         generation: u64,
         budget: &mut WorkBudget,
-    ) -> AttemptResult<Option<std::sync::Arc<PinnedView>>> {
+    ) -> AttemptResult<Option<crate::engine::reuse::Served>> {
         if key.revision != head {
             return Ok(None);
         }
@@ -764,6 +822,7 @@ impl<'w> Service<'w> {
         let custody = self.custody_mark(&base.custody.scopes(), generation)?;
         if custody != base.custody {
             self.views.note_invalidated();
+            self.indexes.clear();
             return Ok(None);
         }
         let from = base.pinned.view.snapshot();
@@ -781,52 +840,67 @@ impl<'w> Service<'w> {
         if !punctures_held(&custody.punctures, &punctures) {
             return Ok(None);
         }
+        let sources = newest_source_states(&advanced.history);
+        let required = crate::engine::reuse::integrity::required(&advanced.snapshot, &sources);
+        let Some(seal) = base.seal.carry(self.workspace.root(), required) else {
+            return Ok(None);
+        };
         charge_history(budget, advanced.history.len())?;
         let custody = crate::engine::reuse::CustodyMark {
             suppressions: custody.suppressions,
             punctures,
         };
-        Ok(Some(
-            self.cache_advanced(key, request, head, advanced, custody),
-        ))
-    }
-
-    /// Construct and cache the view a delta advance produced.
-    fn cache_advanced(
-        &mut self,
-        key: &crate::engine::reuse::ViewKey,
-        request: &crate::model::Request,
-        head: mneme_core::WorkspaceRevisionId,
-        advanced: crate::engine::reuse::carry::Advanced,
-        custody: crate::engine::reuse::CustodyMark,
-    ) -> std::sync::Arc<PinnedView> {
-        let sources = newest_source_states(&advanced.history);
-        let view = mneme_memory::View::with_retention(
-            advanced.snapshot,
-            self.workspace.root(),
-            advanced.history.clone(),
-            advanced.sequences.clone(),
-            custody.suppressions.clone(),
-        )
-        .with_access(request.view_access());
-        let pinned = std::sync::Arc::new(PinnedView { view, sources });
-        let cached = crate::engine::reuse::CachedView {
-            pinned: std::sync::Arc::clone(&pinned),
+        let loaded = crate::engine::reuse::Loaded {
+            snapshot: advanced.snapshot,
             base: crate::engine::reuse::ViewBase {
                 history: advanced.history,
                 sequences: advanced.sequences,
             },
+            sources,
             head,
             custody,
+            seal,
         };
+        let cached = self.pin_view(loaded, request);
+        let served = cached.served(true);
         self.views.insert_advanced(key.clone(), cached);
-        pinned
+        Ok(Some(served))
+    }
+
+    /// Construct the pinned view a load or a delta advance read, and remember
+    /// every scope it holds so a later load reads their key punctures first.
+    fn pin_view(
+        &mut self,
+        loaded: crate::engine::reuse::Loaded,
+        request: &crate::model::Request,
+    ) -> crate::engine::reuse::CachedView {
+        self.guarded_scopes.extend(loaded.custody.scopes());
+        let view = mneme_memory::View::with_retention(
+            loaded.snapshot,
+            self.workspace.root(),
+            loaded.base.history.clone(),
+            loaded.base.sequences.clone(),
+            loaded.custody.suppressions.clone(),
+        )
+        .with_access(request.view_access());
+        let pinned = PinnedView {
+            view,
+            sources: loaded.sources,
+        };
+        crate::engine::reuse::CachedView {
+            pinned: std::sync::Arc::new(pinned),
+            base: loaded.base,
+            head: loaded.head,
+            custody: loaded.custody,
+            seal: loaded.seal,
+        }
     }
 
     /// Load a view with a full snapshot and retained-history read and cache it.
     ///
-    /// The request's own scopes' key punctures are read before the load, so a
-    /// puncture that lands while the snapshot is read keeps the view uncached.
+    /// The key punctures of the request's scopes and of every scope an earlier
+    /// view held are read before the load, so a puncture that lands while the
+    /// snapshot is read keeps the view, and every index built from it, uncached.
     fn build_view(
         &mut self,
         key: crate::engine::reuse::ViewKey,
@@ -834,47 +908,45 @@ impl<'w> Service<'w> {
         head: mneme_core::WorkspaceRevisionId,
         generation: u64,
         budget: &mut WorkBudget,
-    ) -> AttemptResult<std::sync::Arc<PinnedView>> {
+    ) -> AttemptResult<crate::engine::reuse::Served> {
         let guarded = request_scopes(request);
-        let before = self.punctures(&guarded, generation)?;
+        let watched = guarded.union(&self.guarded_scopes).cloned().collect();
+        let before = self.punctures(&watched, generation)?;
         let result = self
             .workspace
             .snapshot_at(request.revision, Some(generation));
         let snapshot = self.barrier_map(result, generation)?;
         let (context, sources) = self.load_context(&snapshot, generation, budget)?;
+        let required = crate::engine::reuse::integrity::required(&snapshot, &sources);
+        let seal =
+            crate::engine::reuse::integrity::SourceSeal::verified(self.workspace.root(), required);
         let result = self.workspace.active_suppressions();
         let suppressions = self.barrier_map(result, generation)?;
         let scopes = view_scopes(&snapshot, guarded);
-        let base = crate::engine::reuse::ViewBase {
-            history: context.history.clone(),
-            sequences: context.revision_sequences.clone(),
-        };
-        let view = mneme_memory::View::with_retention(
-            snapshot,
-            self.workspace.root(),
-            context.history,
-            context.revision_sequences,
-            suppressions.clone(),
-        )
-        .with_access(request.view_access());
-        let pinned = std::sync::Arc::new(PinnedView { view, sources });
         let punctures = self.punctures(&scopes, generation)?;
         let is_custody_stable = punctures_held(&before, &punctures);
-        let cached = crate::engine::reuse::CachedView {
-            pinned: std::sync::Arc::clone(&pinned),
-            base,
+        let loaded = crate::engine::reuse::Loaded {
+            snapshot,
+            base: crate::engine::reuse::ViewBase {
+                history: context.history,
+                sequences: context.revision_sequences,
+            },
+            sources,
             head,
             custody: crate::engine::reuse::CustodyMark {
                 suppressions,
                 punctures,
             },
+            seal,
         };
+        let cached = self.pin_view(loaded, request);
+        let served = cached.served(is_custody_stable);
         if is_custody_stable {
             self.views.insert_built(key, cached);
         } else {
             self.views.note_built_uncached();
         }
-        Ok(pinned)
+        Ok(served)
     }
 
     /// The custody state a cached view guarded by `scopes` must still match.

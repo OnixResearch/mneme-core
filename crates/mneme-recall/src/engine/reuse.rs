@@ -1,14 +1,16 @@
 //! Pinned memory views kept across recall calls and advanced by revision deltas.
 //!
 //! A view is reused only at the exact key it was built for, while the workspace
-//! head, the eligibility generation and the custody state it was built under are
-//! all unchanged. When the head moves under the same generation and custody, a
+//! head, the eligibility generation, the custody state it was built under and
+//! the on-disk identity of every required source blob are all unchanged. When
+//! the head moves under the same generation and custody, a
 //! view pinned at the old head is advanced by [`mneme_store::Workspace::revision_delta`]
 //! and yields the same snapshot, history and revision sequences a fresh load
 //! would. Any refusal falls back to a fresh load.
 // Octet structural exception: domain-qualified names and macro-only imports are intentional
 
 pub(crate) mod carry;
+pub(crate) mod integrity;
 
 /// Most pinned views one service keeps.
 const VIEW_CAPACITY: usize = 4;
@@ -69,6 +71,15 @@ impl CustodyMark {
     }
 }
 
+/// One pinned view served to a recall attempt, the custody state it was served
+/// under, and whether the service keeps it for later calls.
+pub(crate) struct Served {
+    pub(crate) pinned: std::sync::Arc<crate::engine::PinnedView>,
+    pub(crate) custody: CustodyMark,
+    /// Whether anything derived from this view may be cached with it.
+    pub(crate) is_cached: bool,
+}
+
 /// The retained state behind a view that a delta advance continues from.
 pub(crate) struct ViewBase {
     pub(crate) history: RecordHistory,
@@ -82,6 +93,30 @@ pub(crate) struct CachedView {
     /// The workspace head when the view's history was read.
     pub(crate) head: mneme_core::WorkspaceRevisionId,
     pub(crate) custody: CustodyMark,
+    /// The required source blobs and the on-disk identity each was verified at.
+    pub(crate) seal: integrity::SourceSeal,
+}
+
+impl CachedView {
+    /// This view as served to one attempt; `is_cached` says whether the
+    /// service keeps the view and anything derived from it.
+    pub(crate) fn served(&self, is_cached: bool) -> Served {
+        Served {
+            pinned: std::sync::Arc::clone(&self.pinned),
+            custody: self.custody.clone(),
+            is_cached,
+        }
+    }
+}
+
+/// Everything a snapshot load or a delta advance read for one view.
+pub(crate) struct Loaded {
+    pub(crate) snapshot: mneme_store::Snapshot,
+    pub(crate) base: ViewBase,
+    pub(crate) sources: crate::lookup::SourceStates,
+    pub(crate) head: mneme_core::WorkspaceRevisionId,
+    pub(crate) custody: CustodyMark,
+    pub(crate) seal: integrity::SourceSeal,
 }
 
 struct Slot {
@@ -93,6 +128,8 @@ struct Slot {
 pub(crate) struct Probe {
     pub(crate) sequence: u64,
     pub(crate) scopes: std::collections::BTreeSet<mneme_core::ScopeId>,
+    /// Whether every required source blob still has its verified identity.
+    pub(crate) is_sealed: bool,
 }
 
 /// A bounded least-recently-used cache of pinned views.
@@ -117,11 +154,13 @@ impl ViewCache {
     }
 
     /// The reads a reuse of `key` must confirm, when a view cached at `key`
-    /// was read at the current workspace `head`.
+    /// was read at the current workspace `head`. The view's required source
+    /// blobs under `root` are checked here, as a fresh load would check them.
     pub(crate) fn probe(
         &self,
         key: &ViewKey,
         head: mneme_core::WorkspaceRevisionId,
+        root: &std::path::Path,
     ) -> Option<Probe> {
         let slot = self.slots.get(key)?;
         if slot.cached.head != head {
@@ -130,6 +169,7 @@ impl ViewCache {
         Some(Probe {
             sequence: slot.cached.pinned.view.snapshot().sequence,
             scopes: slot.cached.custody.scopes(),
+            is_sealed: slot.cached.seal.is_intact(root),
         })
     }
 

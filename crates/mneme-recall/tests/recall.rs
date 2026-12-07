@@ -3954,10 +3954,11 @@ fn erasure_and_custody_changes_never_serve_a_cached_view() {
     let punctured = service
         .recall(lexical_at(revision, "widen scope"))
         .expect("post-puncture recall");
-    assert_eq!(
-        recall_fingerprint(&punctured),
-        recall_fingerprint(&cold_recall(&root, lexical_at(revision, "widen scope")))
-    );
+    let cold = cold_recall(&root, lexical_at(revision, "widen scope"));
+    assert_eq!(recall_fingerprint(&punctured), recall_fingerprint(&cold));
+    // The index cached with the dropped view is never served with the view
+    // loaded again: it is rebuilt and charged exactly as the cold one.
+    assert_eq!(punctured.budget.work_used, cold.budget.work_used);
     assert_eq!(
         service.pinned_view_stats(),
         mneme_recall::engine::PinnedViewStats {
@@ -3989,4 +3990,250 @@ fn erasure_and_custody_changes_never_serve_a_cached_view() {
     assert_eq!(stats.invalidated, 2);
     assert_eq!(stats.reused, 0);
     assert_eq!(stats.advanced, 0);
+}
+
+/// Text only the encrypted fixture source holds.
+const SEALED_TEXT: &str = "The zircon vault keeps the quokka passphrase.";
+
+fn sealed_scope() -> mneme_core::ScopeId {
+    mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "confidential").expect("scope")
+}
+
+/// Commit a source in an encrypted scope and return its blob digest.
+fn add_sealed_source(harness: &mut Harness) -> mneme_core::ContentDigest {
+    let (record, blob) = mneme_memory::build_source(
+        rid(0xa0),
+        rev(0xa1),
+        &sealed_scope(),
+        mneme_memory::SourceOptions {
+            bytes: SEALED_TEXT.as_bytes(),
+            media_type: "text/plain",
+            entity: None,
+            path_hint: Some("docs/vault.txt"),
+        },
+    )
+    .expect("sealed source");
+    harness.commit(sealed_scope(), "sealed-source", vec![record], vec![blob]);
+    assert!(mneme_store::keytree::is_scope_encrypted(
+        &harness.root,
+        &sealed_scope()
+    ));
+    mneme_core::ContentDigest::of_source_bytes(SEALED_TEXT.as_bytes())
+}
+
+/// Puncture the key slot that encrypts `digest` in the encrypted scope.
+fn puncture_sealed(harness: &mut Harness, digest: mneme_core::ContentDigest) {
+    let tree = mneme_store::PuncturableTree::open_existing(&harness.root, &sealed_scope())
+        .expect("key tree")
+        .expect("encrypted scope");
+    let key_slot = tree
+        .slot_for_digest(digest)
+        .expect("slot lookup")
+        .expect("bound slot");
+    let generation = harness
+        .workspace
+        .eligibility_generation()
+        .expect("generation");
+    harness
+        .workspace
+        .apply_key_puncture_barrier(&mneme_store::KeyPunctureBarrier {
+            scope: sealed_scope(),
+            key_slot,
+            generation,
+            digest: Some(digest),
+            signer_key_id: None,
+            signature_hex: None,
+        })
+        .expect("puncture");
+    assert_eq!(
+        harness
+            .workspace
+            .eligibility_generation()
+            .expect("generation"),
+        generation,
+        "a key puncture leaves the eligibility generation unchanged"
+    );
+}
+
+/// A response or refusal, comparable between a warm and a cold service.
+fn recall_outcome(outcome: &Result<mneme_recall::Response, mneme_recall::QueryError>) -> String {
+    match outcome {
+        Ok(response) => recall_fingerprint(response),
+        Err(error) => format!("refused: {error}"),
+    }
+}
+
+fn reveals_sealed_text(outcome: &Result<mneme_recall::Response, mneme_recall::QueryError>) -> bool {
+    outcome.as_ref().is_ok_and(|response| {
+        response
+            .candidates
+            .iter()
+            .any(|candidate| candidate.text.contains("quokka"))
+    })
+}
+
+#[test]
+fn a_punctured_encrypted_source_is_never_served_from_a_warm_service() {
+    let mut harness = Harness::new();
+    let digest = add_sealed_source(&mut harness);
+    let root = harness.root.clone();
+    let revision = harness.workspace.current_revision().expect("revision");
+    let scoped = mneme_recall::Request::lexical(
+        "recall-test",
+        sealed_scope(),
+        revision,
+        mneme_core::Timestamp::from_nanos(2_000),
+        "quokka passphrase",
+    );
+    let mut operator = scoped.clone();
+    operator.access = mneme_memory::Access::Operator;
+    // An operator reading another scope holds the encrypted scope's records
+    // in its view only because they are in the snapshot.
+    let mut bystander = lexical_at(revision, "quokka passphrase");
+    bystander.access = mneme_memory::Access::Operator;
+    let requests = [scoped, operator, bystander];
+
+    let mut reader = open_reader(&root);
+    let mut service = mneme_recall::Service::new(&mut reader);
+    for _ in 0..2 {
+        for request in &requests {
+            let warm = service.recall(request.clone());
+            let is_sealed_scope = request.scope == sealed_scope();
+            assert_eq!(reveals_sealed_text(&warm), is_sealed_scope, "{request:?}");
+        }
+    }
+    // Every view and every lexical index is cached and was served warm.
+    assert_eq!(service.pinned_view_stats().reused, 3);
+    assert_eq!(service.cached_index_count(), 3);
+
+    puncture_sealed(&mut harness, digest);
+    for request in &requests {
+        let warm = service.recall(request.clone());
+        assert!(!reveals_sealed_text(&warm), "{request:?}");
+        let mut fresh = open_reader(&root);
+        let cold = mneme_recall::Service::new(&mut fresh).recall(request.clone());
+        assert!(!reveals_sealed_text(&cold));
+        assert_eq!(recall_outcome(&warm), recall_outcome(&cold), "{request:?}");
+    }
+}
+
+/// The on-disk blob of the base fixture's retained source.
+fn base_source_blob(root: &std::path::Path) -> std::path::PathBuf {
+    mneme_store::payload::blob_path(
+        root,
+        mneme_core::ContentDigest::of_source_bytes(SOURCE_TEXT.as_bytes()),
+    )
+}
+
+/// Warm `service` on `request`, apply `damage` to the base source blob, and
+/// require the next warm recall to refuse exactly as a cold one does.
+fn assert_damage_fails_closed(
+    service: &mut mneme_recall::Service<'_>,
+    root: &std::path::Path,
+    request: &mneme_recall::Request,
+    damage: impl FnOnce(&std::path::Path),
+) {
+    let blob = base_source_blob(root);
+    let original = std::fs::read(&blob).expect("blob bytes");
+    damage(&blob);
+    let warm = service.recall(request.clone());
+    let mut fresh = open_reader(root);
+    let cold = mneme_recall::Service::new(&mut fresh).recall(request.clone());
+    assert!(
+        matches!(warm, Err(mneme_recall::QueryError::Store(_))),
+        "{}",
+        recall_outcome(&warm)
+    );
+    assert_eq!(recall_outcome(&warm), recall_outcome(&cold));
+    // Repaired bytes are verified again and served.
+    std::fs::write(&blob, original).expect("repair blob");
+    let repaired = service.recall(request.clone()).expect("repaired recall");
+    assert!(cites_base_source(&repaired));
+    assert_eq!(
+        recall_fingerprint(&repaired),
+        recall_fingerprint(&cold_recall(root, request.clone()))
+    );
+}
+
+fn remove_blob(blob: &std::path::Path) {
+    std::fs::remove_file(blob).expect("remove blob");
+}
+
+fn corrupt_blob(blob: &std::path::Path) {
+    let mut bytes = std::fs::read(blob).expect("blob bytes");
+    bytes.reverse();
+    bytes.extend_from_slice(b" tampered");
+    std::fs::write(blob, bytes).expect("corrupt blob");
+}
+
+#[test]
+fn a_damaged_source_blob_fails_warm_and_advanced_recall_closed() {
+    let mut harness = Harness::new();
+    let root = harness.root.clone();
+    let mut reader = open_reader(&root);
+    let mut service = mneme_recall::Service::new(&mut reader);
+    let revision = harness.workspace.current_revision().expect("revision");
+    let request = lexical_at(revision, "widen scope");
+    for _ in 0..2 {
+        assert!(cites_base_source(
+            &service.recall(request.clone()).expect("warm")
+        ));
+    }
+    assert_eq!(service.pinned_view_stats().reused, 1);
+    assert_damage_fails_closed(&mut service, &root, &request, remove_blob);
+    assert_damage_fails_closed(&mut service, &root, &request, corrupt_blob);
+
+    // A view carried to a new head by a revision delta is checked as well.
+    harness.rename_base_entity("Cedar Platform");
+    let head = harness.workspace.current_revision().expect("head");
+    let advanced_before = service.pinned_view_stats().advanced;
+    let at_head = lexical_at(head, "widen scope");
+    // Advance the cached view once, move the head, then damage its source.
+    assert!(cites_base_source(
+        &service.recall(at_head.clone()).expect("advanced")
+    ));
+    assert!(service.pinned_view_stats().advanced > advanced_before);
+    harness.add_filler_entities(2);
+    corrupt_blob(&base_source_blob(&root));
+    let next = lexical_at(
+        harness.workspace.current_revision().expect("next head"),
+        "widen scope",
+    );
+    let warm = service.recall(next.clone());
+    let mut fresh = open_reader(&root);
+    let cold = mneme_recall::Service::new(&mut fresh).recall(next);
+    assert!(matches!(warm, Err(mneme_recall::QueryError::Store(_))));
+    assert_eq!(recall_outcome(&warm), recall_outcome(&cold));
+}
+
+#[test]
+fn the_index_cache_stays_bounded_across_distinct_instants() {
+    let harness = Harness::new();
+    let mut reader = open_reader(&harness.root);
+    let revision = reader.current_revision().expect("revision");
+    let mut service = mneme_recall::Service::new(&mut reader);
+    for step in 0..24_i64 {
+        let mut request = lexical_at(revision, "SQLite");
+        request.at = mneme_core::Timestamp::from_nanos(2_000_i64.saturating_add(step));
+        service.recall(request).expect("recall");
+        assert!(service.cached_index_count() <= mneme_recall::engine::INDEX_CAPACITY);
+    }
+    assert_eq!(
+        service.cached_index_count(),
+        mneme_recall::engine::INDEX_CAPACITY
+    );
+    // Every instant shares one pinned view; only the indexes differ.
+    assert_eq!(service.pinned_view_stats().built, 1);
+    // The most recent instant is still cached, so it charges no index build.
+    let mut latest = lexical_at(revision, "SQLite");
+    latest.at = mneme_core::Timestamp::from_nanos(2_023);
+    let mut evicted = lexical_at(revision, "SQLite");
+    evicted.at = mneme_core::Timestamp::from_nanos(2_000);
+    let reused = service.recall(latest).expect("latest");
+    let rebuilt = service.recall(evicted).expect("evicted");
+    assert!(reused.budget.work_used < rebuilt.budget.work_used);
+    assert_eq!(
+        service.cached_index_count(),
+        mneme_recall::engine::INDEX_CAPACITY
+    );
 }
