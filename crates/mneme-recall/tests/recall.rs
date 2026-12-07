@@ -4117,6 +4117,58 @@ fn a_punctured_encrypted_source_is_never_served_from_a_warm_service() {
     }
 }
 
+/// How long the simulated puncture barrier holds the workspace lock before it
+/// punctures, so a recall started under it reaches publication first.
+const BARRIER_HOLD: std::time::Duration = std::time::Duration::from_millis(150);
+
+#[test]
+fn a_puncture_under_the_workspace_lock_is_observed_before_publication() {
+    let mut harness = Harness::new();
+    let digest = add_sealed_source(&mut harness);
+    let root = harness.root.clone();
+    let revision = harness.workspace.current_revision().expect("revision");
+    let request = mneme_recall::Request::lexical(
+        "recall-test",
+        sealed_scope(),
+        revision,
+        mneme_core::Timestamp::from_nanos(2_000),
+        "quokka passphrase",
+    );
+    let mut reader = open_reader(&root);
+    let mut service = mneme_recall::Service::new(&mut reader);
+    for _ in 0..2 {
+        assert!(reveals_sealed_text(&service.recall(request.clone())));
+    }
+    assert_eq!(service.pinned_view_stats().reused, 1);
+
+    let locked = std::sync::Barrier::new(2);
+    let (warm, returned, released) = std::thread::scope(|threads| {
+        // A puncture barrier holds the workspace lock exclusively while it
+        // punctures, so a recall publishing meanwhile must wait for it.
+        let barrier = threads.spawn(|| {
+            let lock = std::fs::File::open(root.join(mneme_store::coordinator::LOCK_FILE))
+                .expect("workspace lock file");
+            lock.lock().expect("exclusive workspace lock");
+            locked.wait();
+            std::thread::sleep(BARRIER_HOLD);
+            puncture_sealed(&mut harness, digest);
+            let released = std::time::Instant::now();
+            lock.unlock().expect("release workspace lock");
+            released
+        });
+        locked.wait();
+        let warm = service.recall(request.clone());
+        let returned = std::time::Instant::now();
+        let released = barrier.join().expect("barrier thread");
+        (warm, returned, released)
+    });
+    assert!(returned >= released, "recall published under the barrier");
+    assert!(!reveals_sealed_text(&warm), "{}", recall_outcome(&warm));
+    let mut fresh = open_reader(&root);
+    let cold = mneme_recall::Service::new(&mut fresh).recall(request);
+    assert_eq!(recall_outcome(&warm), recall_outcome(&cold));
+}
+
 /// The on-disk blob of the base fixture's retained source.
 fn base_source_blob(root: &std::path::Path) -> std::path::PathBuf {
     mneme_store::payload::blob_path(
@@ -4164,6 +4216,57 @@ fn corrupt_blob(blob: &std::path::Path) {
     bytes.reverse();
     bytes.extend_from_slice(b" tampered");
     std::fs::write(blob, bytes).expect("corrupt blob");
+}
+
+/// Overwrite the blob in place with different bytes of the same length and
+/// restore its modification time, so only its change time records the write.
+fn tamper_in_place(blob: &std::path::Path) {
+    use std::io::Write as _;
+    let metadata = std::fs::metadata(blob).expect("blob metadata");
+    let mut bytes = std::fs::read(blob).expect("blob bytes");
+    for byte in &mut bytes {
+        *byte ^= 0x20;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(blob)
+        .expect("open blob");
+    file.write_all(&bytes).expect("overwrite blob");
+    file.set_modified(metadata.modified().expect("mtime"))
+        .expect("restore mtime");
+    drop(file);
+    let tampered = std::fs::metadata(blob).expect("tampered metadata");
+    assert_eq!(tampered.len(), metadata.len());
+    assert_eq!(tampered.modified().ok(), metadata.modified().ok());
+}
+
+#[test]
+fn an_in_place_rewrite_that_restores_mtime_breaks_the_source_seal() {
+    let harness = Harness::new();
+    let root = harness.root.clone();
+    let mut reader = open_reader(&root);
+    let mut service = mneme_recall::Service::new(&mut reader);
+    let revision = harness.workspace.current_revision().expect("revision");
+    let request = lexical_at(revision, "widen scope");
+    for _ in 0..2 {
+        assert!(cites_base_source(
+            &service.recall(request.clone()).expect("warm")
+        ));
+    }
+    let sealed = service.pinned_view_stats();
+    assert_eq!(sealed.reused, 1);
+    tamper_in_place(&base_source_blob(&root));
+    let warm = service.recall(request.clone());
+    let stats = service.pinned_view_stats();
+    assert_eq!(stats.reused, sealed.reused, "{}", recall_outcome(&warm));
+    assert_eq!(stats.invalidated, sealed.invalidated.saturating_add(1));
+    let mut fresh = open_reader(&root);
+    let cold = mneme_recall::Service::new(&mut fresh).recall(request.clone());
+    assert!(
+        matches!(cold, Err(mneme_recall::QueryError::Store(_))),
+        "{}",
+        recall_outcome(&cold)
+    );
 }
 
 #[test]

@@ -5,19 +5,24 @@
 //! each required blob file had when its bytes were last verified, and it is
 //! served only while every file still has that identity. A removed, replaced or
 //! rewritten blob changes its identity, which drops the view so a fresh load
-//! reports the integrity failure itself.
+//! reports the integrity failure itself. The identity includes the change time,
+//! which every write and every timestamp reset advances, so an in-place rewrite
+//! that keeps the length and restores the modification time is still seen.
 // Octet structural exception: domain-qualified names and macro-only imports are intentional
 
 /// The retained source digests a view requires, with each declared length.
 pub(crate) type Required = std::collections::BTreeMap<mneme_core::ContentDigest, u64>;
 
-/// The identity of one blob file: its length, modification time, device and inode.
+/// The identity of one blob file: its length, modification time, device,
+/// inode and change time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Stamp {
     byte_length: u64,
     modified: std::time::SystemTime,
     device: u64,
     inode: u64,
+    changed_seconds: i64,
+    changed_nanos: i64,
 }
 
 /// The required source blobs of one cached view and the identity each had when
@@ -65,11 +70,14 @@ fn stamp(root: &std::path::Path, digest: mneme_core::ContentDigest) -> Option<St
         return None;
     }
     let (device, inode) = device_and_inode(&metadata);
+    let (changed_seconds, changed_nanos) = change_time(&metadata);
     Some(Stamp {
         byte_length: metadata.len(),
         modified: metadata.modified().ok()?,
         device,
         inode,
+        changed_seconds,
+        changed_nanos,
     })
 }
 
@@ -81,6 +89,17 @@ fn device_and_inode(metadata: &std::fs::Metadata) -> (u64, u64) {
 
 #[cfg(not(unix))]
 fn device_and_inode(_metadata: &std::fs::Metadata) -> (u64, u64) {
+    (0, 0)
+}
+
+#[cfg(unix)]
+fn change_time(metadata: &std::fs::Metadata) -> (i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.ctime(), metadata.ctime_nsec())
+}
+
+#[cfg(not(unix))]
+fn change_time(_metadata: &std::fs::Metadata) -> (i64, i64) {
     (0, 0)
 }
 
@@ -120,7 +139,7 @@ impl SourceSeal {
                         let current = stamp(root, *digest);
                         (sealed.is_some() && current == *sealed).then_some(current)?
                     }
-                    Some(_) | None => verify(root, *digest, *length)?,
+                    Some(_) | None => Some(verify(root, *digest, *length)?),
                 };
                 Some((*digest, sealed))
             })
@@ -132,15 +151,45 @@ impl SourceSeal {
     }
 }
 
-/// Read and check one blob, returning its identity when the file did not change
-/// under the read; `None` when the bytes fail verification.
-fn verify(
-    root: &std::path::Path,
-    digest: mneme_core::ContentDigest,
-    length: u64,
-) -> Option<Option<Stamp>> {
+/// Read and check one blob, returning its identity only when the bytes verify
+/// and the file had that same identity before and after the read; `None`
+/// refuses the carry.
+fn verify(root: &std::path::Path, digest: mneme_core::ContentDigest, length: u64) -> Option<Stamp> {
     let before = stamp(root, digest);
     mneme_store::payload::verify(root, digest, length).ok()?;
-    let after = stamp(root, digest);
-    Some(after.filter(|_| before == after))
+    settled(before, stamp(root, digest))
+}
+
+/// The identity a verified read establishes: present both before and after
+/// the read, and unchanged between them.
+fn settled(before: Option<Stamp>, after: Option<Stamp>) -> Option<Stamp> {
+    let after = after?;
+    (before == Some(after)).then_some(after)
+}
+
+#[cfg(test)]
+mod tests {
+    fn stamp(inode: u64) -> super::Stamp {
+        super::Stamp {
+            byte_length: 7,
+            modified: std::time::SystemTime::UNIX_EPOCH,
+            device: 1,
+            inode,
+            changed_seconds: 3,
+            changed_nanos: 4,
+        }
+    }
+
+    #[test]
+    fn only_an_identity_held_across_the_read_is_settled() {
+        let held = stamp(9);
+        let mut touched = held;
+        touched.changed_nanos = 5;
+        assert_eq!(super::settled(Some(held), Some(held)), Some(held));
+        assert_eq!(super::settled(Some(held), None), None);
+        assert_eq!(super::settled(None, Some(held)), None);
+        assert_eq!(super::settled(None, None), None);
+        assert_eq!(super::settled(Some(held), Some(touched)), None);
+        assert_eq!(super::settled(Some(held), Some(stamp(10))), None);
+    }
 }

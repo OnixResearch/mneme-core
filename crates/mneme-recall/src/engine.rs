@@ -2,6 +2,7 @@
 // Octet structural exception: domain-qualified names and macro-only imports are intentional
 
 mod indexes;
+mod publication;
 mod reuse;
 
 /// Most lexical and vector indexes one recall service keeps.
@@ -597,6 +598,7 @@ impl<'w> Service<'w> {
         if !conformal_omissions.is_empty() {
             packed.omissions.extend(conformal_omissions);
         }
+        // Never cache an index read under custody that has since changed.
         self.recheck_custody(&served.custody, generation)?;
         if let Some(index) = index.take()
             && served.is_cached
@@ -604,8 +606,7 @@ impl<'w> Service<'w> {
             self.indexes.insert(key, &pinned, index);
         }
         withhold_partial_results(request, &mut progress, &mut packed);
-        self.require_generation(generation)?;
-        Ok(finish_response(
+        let response = finish_response(
             CompletionContext {
                 request,
                 budget,
@@ -615,7 +616,9 @@ impl<'w> Service<'w> {
             },
             progress,
             packed,
-        ))
+        );
+        self.confirm_publication(&served.custody, generation)?;
+        Ok(response)
     }
 
     fn run_modes(&mut self, context: ModeRunContext<'_>) -> AttemptResult<()> {
@@ -682,6 +685,37 @@ impl<'w> Service<'w> {
             current: generation,
         };
         Err(moved.into())
+    }
+
+    /// Confirm the custody and generation the answer was read under, holding
+    /// the workspace lock shared so no puncture or barrier is mid-flight.
+    ///
+    /// Any refusal drops every view and index, so nothing read under the old
+    /// custody is served again.
+    fn confirm_publication(
+        &mut self,
+        custody: &crate::engine::reuse::CustodyMark,
+        generation: u64,
+    ) -> AttemptResult<()> {
+        let outcome = self.confirm_held(custody, generation);
+        if outcome.is_err() {
+            self.indexes.clear();
+            self.views.clear();
+        }
+        outcome
+    }
+
+    fn confirm_held(
+        &mut self,
+        custody: &crate::engine::reuse::CustodyMark,
+        generation: u64,
+    ) -> AttemptResult<()> {
+        let hold = crate::engine::publication::hold_shared(self.workspace.root())
+            .map_err(crate::failure::QueryError::from)?;
+        self.recheck_custody(custody, generation)?;
+        self.require_generation(generation)?;
+        drop(hold);
+        Ok(())
     }
 
     /// Resolve the attempt's preconditions, pinned view, key and index.
