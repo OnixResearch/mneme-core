@@ -4361,6 +4361,167 @@ fn a_key_destroyed_without_its_barrier_row_drops_the_warm_view() {
     );
 }
 
+/// Recalls each concurrent reader runs, alternating cold and warm services.
+const CONCURRENT_RECALLS: usize = 40;
+
+/// A sealed recall that outwaits any reader holding the workspace lock.
+fn patient_sealed_request(revision: mneme_core::WorkspaceRevisionId) -> mneme_recall::Request {
+    let mut request = sealed_request(revision);
+    request.max_time_ms = 30_000;
+    request
+}
+
+/// Run [`CONCURRENT_RECALLS`] sealed recalls on `root`, alternating a fresh
+/// service with one warm service, and return the outcomes that did not reveal
+/// the sealed text and the warm service's view statistics.
+fn sealed_reader_run(
+    root: &std::path::Path,
+    request: &mneme_recall::Request,
+) -> (Vec<String>, mneme_recall::engine::PinnedViewStats) {
+    let mut reader = open_reader(root);
+    let mut warm = mneme_recall::Service::new(&mut reader);
+    let failures = (0..CONCURRENT_RECALLS)
+        .map(|step| {
+            if step % 2 == 0 {
+                fresh_outcome(root, request.clone())
+            } else {
+                warm.recall(request.clone())
+            }
+        })
+        .filter(|outcome| !reveals_sealed_text(outcome))
+        .map(|outcome| recall_outcome(&outcome))
+        .collect();
+    (failures, warm.pinned_view_stats())
+}
+
+#[test]
+fn concurrent_sealed_readers_never_refuse_or_drop_their_views() {
+    let mut harness = Harness::new();
+    add_sealed_source(&mut harness);
+    let root = harness.root.clone();
+    let revision = harness.workspace.current_revision().expect("revision");
+    let request = patient_sealed_request(revision);
+    let start = std::sync::Barrier::new(3);
+    let runs: Vec<_> = std::thread::scope(|threads| {
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                threads.spawn(|| {
+                    start.wait();
+                    sealed_reader_run(&root, &request)
+                })
+            })
+            .collect();
+        readers
+            .into_iter()
+            .map(|reader| reader.join().expect("sealed reader"))
+            .collect()
+    });
+    for (failures, stats) in runs {
+        assert!(failures.is_empty(), "{failures:?}");
+        // Every other reader's opening and closing of the key file never
+        // looked like a key change to this reader's warm view.
+        assert_eq!(stats.invalidated, 0, "{stats:?}");
+        assert_eq!(stats.built, 1, "{stats:?}");
+    }
+}
+
+#[test]
+fn a_warm_plaintext_view_survives_a_concurrent_sealed_reader() {
+    let mut harness = Harness::new();
+    add_sealed_source(&mut harness);
+    let root = harness.root.clone();
+    let revision = harness.workspace.current_revision().expect("revision");
+    let mut plain = lexical_at(revision, "widen scope");
+    plain.max_time_ms = 30_000;
+    let sealed = patient_sealed_request(revision);
+    let mut reader = open_reader(&root);
+    let mut service = mneme_recall::Service::new(&mut reader);
+    assert!(cites_base_source(
+        &service.recall(plain.clone()).expect("cold plaintext")
+    ));
+    let warmed = service.pinned_view_stats();
+
+    let start = std::sync::Barrier::new(2);
+    let (warm_failures, sealed_failures) = std::thread::scope(|threads| {
+        let sealed_reader = threads.spawn(|| {
+            start.wait();
+            (0..CONCURRENT_RECALLS)
+                .map(|_| fresh_outcome(&root, sealed.clone()))
+                .filter(|outcome| !reveals_sealed_text(outcome))
+                .map(|outcome| recall_outcome(&outcome))
+                .collect::<Vec<_>>()
+        });
+        start.wait();
+        let warm_failures: Vec<_> = (0..CONCURRENT_RECALLS.saturating_mul(3))
+            .map(|_| service.recall(plain.clone()))
+            .filter(|outcome| !outcome.as_ref().is_ok_and(cites_base_source))
+            .map(|outcome| recall_outcome(&outcome))
+            .collect();
+        let sealed_failures = sealed_reader.join().expect("sealed reader");
+        (warm_failures, sealed_failures)
+    });
+    assert!(warm_failures.is_empty(), "{warm_failures:?}");
+    assert!(sealed_failures.is_empty(), "{sealed_failures:?}");
+    let stats = service.pinned_view_stats();
+    assert_eq!(stats.invalidated, warmed.invalidated, "{stats:?}");
+    assert_eq!(stats.built, warmed.built, "{stats:?}");
+    let warm_recalls = u64::try_from(CONCURRENT_RECALLS.saturating_mul(3)).expect("recalls");
+    assert_eq!(
+        stats.reused,
+        warmed.reused.saturating_add(warm_recalls),
+        "{stats:?}"
+    );
+}
+
+/// The write-ahead log beside the encrypted scope's key file.
+fn sealed_log(root: &std::path::Path) -> std::path::PathBuf {
+    let mut path = mneme_store::keytree::db_path(root, &sealed_scope()).into_os_string();
+    path.push("-wal");
+    std::path::PathBuf::from(path)
+}
+
+#[test]
+fn a_puncture_left_in_the_key_log_drops_the_warm_view() {
+    let mut harness = Harness::new();
+    let digest = add_sealed_source(&mut harness);
+    let root = harness.root.clone();
+    let revision = harness.workspace.current_revision().expect("revision");
+    let request = sealed_request(revision);
+    let mut reader = open_reader(&root);
+    let mut service = mneme_recall::Service::new(&mut reader);
+    for _ in 0..2 {
+        assert!(reveals_sealed_text(&service.recall(request.clone())));
+    }
+    assert_eq!(service.pinned_view_stats().reused, 1);
+
+    let key_file = mneme_store::keytree::db_path(&root, &sealed_scope());
+    let before = std::fs::read(&key_file).expect("key file bytes");
+    let generation = harness
+        .workspace
+        .eligibility_generation()
+        .expect("generation");
+    // The puncturing connection stays open, so its frames stay in the log
+    // and the key file itself keeps every byte it had.
+    let (mut tree, key_slot) = sealed_slot(&root, digest);
+    tree.puncture_slot(key_slot, generation)
+        .expect("puncture key slot");
+    assert_eq!(std::fs::read(&key_file).expect("key file bytes"), before);
+    let log = std::fs::metadata(sealed_log(&root)).expect("key log");
+    assert!(log.len() > 0, "the puncture left no frames in the log");
+
+    let stats = service.pinned_view_stats();
+    let warm = service.recall(request.clone());
+    let after = service.pinned_view_stats();
+    assert!(!reveals_sealed_text(&warm), "{}", recall_outcome(&warm));
+    assert_eq!(after.reused, stats.reused);
+    assert!(after.invalidated > stats.invalidated);
+    assert_eq!(
+        recall_outcome(&warm),
+        recall_outcome(&fresh_outcome(&root, request))
+    );
+    drop(tree);
+}
+
 /// The on-disk blob of the base fixture's retained source.
 fn base_source_blob(root: &std::path::Path) -> std::path::PathBuf {
     mneme_store::payload::blob_path(

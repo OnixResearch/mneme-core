@@ -13,9 +13,18 @@
 //! A key puncture destroys key material in `keytree/` without touching any
 //! ciphertext blob, and it may land without a recorded barrier row (a crash
 //! between the two, or a direct tree puncture). A view therefore also carries
-//! the identity of the key-tree directory and of every file in it, which covers
-//! each scope's key file and its `-wal` and `-journal` siblings, and it is
-//! served only while that identity is unchanged.
+//! the identity of the key-tree directory and, for every scope it watches, the
+//! identity of that scope's key file and the content of its write-ahead log,
+//! and it is served only while that identity is unchanged.
+//!
+//! Each key file is a write-ahead-logged SQLite database. A puncture either
+//! rewrites the key file or leaves its frames in the `-wal` sibling, so the
+//! log is identified by a digest of its bytes. Every reader creates, touches
+//! and removes an empty `-wal` and a `-shm` sibling as it opens and closes the
+//! file, so an absent and an empty log are the same empty log, and `-shm`,
+//! which holds only the readers' lock index and no key data, is never read.
+//! No other scope's files are read, so a commit into another encrypted scope
+//! leaves the identity of the watched scopes unchanged.
 // Octet structural exception: domain-qualified names and macro-only imports are intentional
 
 /// The retained source digests a view requires, with each declared length.
@@ -42,12 +51,57 @@ pub(crate) struct SourceSeal {
     keys: KeyTreeStamp,
 }
 
-/// The identity of the `keytree/` directory and of every file in it. An absent
-/// directory is `None`; a file that is absent is simply not listed.
+/// The identity of the `keytree/` directory and of the key file and log of
+/// every watched scope. An absent directory is `None`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct KeyTreeStamp {
     directory: Option<(u64, u64)>,
-    files: std::collections::BTreeMap<std::ffi::OsString, Stamp>,
+    scopes: std::collections::BTreeMap<mneme_core::ScopeId, ScopeKeys>,
+}
+
+/// One scope's key file identity, `None` when the scope has no key file, and
+/// the content of its write-ahead log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScopeKeys {
+    tree: Option<Stamp>,
+    log: LogContent,
+}
+
+/// The content of one key file's write-ahead log. An absent log and an empty
+/// one hold no frames, so both are `Empty`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LogContent {
+    Empty,
+    Frames { byte_length: u64, digest: [u8; 32] },
+}
+
+/// How many times a log that is replaced or removed while it is read is read
+/// again before the stamp refuses.
+const LOG_READS: usize = 4;
+
+impl ScopeKeys {
+    /// Whether this scope holds no key material at all.
+    fn is_unkeyed(&self) -> bool {
+        self.tree.is_none() && self.log == LogContent::Empty
+    }
+}
+
+impl KeyTreeStamp {
+    /// Whether `after`, read once a load finished, shows that no key material
+    /// changed while it ran under `self`, read before it.
+    ///
+    /// The directory must be unchanged, and so must every scope read before
+    /// the load. A scope the load revealed was not read before it, so only a
+    /// scope without key material proves that no key changed while its
+    /// content was read; a scope the view no longer holds no longer guards it.
+    pub(crate) fn is_held_by(&self, after: &KeyTreeStamp) -> bool {
+        let is_held =
+            |(scope, keys): (&mneme_core::ScopeId, &ScopeKeys)| match self.scopes.get(scope) {
+                Some(before) => before == keys,
+                None => keys.is_unkeyed(),
+            };
+        self.directory == after.directory && after.scopes.iter().all(is_held)
+    }
 }
 
 /// The retained source blobs `snapshot`'s records require, exactly as a fresh
@@ -109,38 +163,109 @@ fn foreign_key_entry(path: &std::path::Path, what: &str) -> mneme_store::Failure
     mneme_store::Failure::io(path, refusal)
 }
 
-/// The identity of the key-tree directory under `root` and of every file in
-/// it. A symlinked or non-directory `keytree/`, or any entry in it that is not
-/// a regular file, refuses.
-pub(crate) fn key_tree_stamp(root: &std::path::Path) -> mneme_store::Result<KeyTreeStamp> {
+/// The identity of the key-tree directory under `root` and of the key file and
+/// log of every scope in `scopes`. A symlinked or non-directory `keytree/`, or
+/// a key file or log that is not a regular file, refuses.
+pub(crate) fn key_tree_stamp(
+    root: &std::path::Path,
+    scopes: &std::collections::BTreeSet<mneme_core::ScopeId>,
+) -> mneme_store::Result<KeyTreeStamp> {
     let directory = root.join(mneme_store::keytree::KEYTREE_DIRECTORY);
-    let metadata = match std::fs::symlink_metadata(&directory) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(KeyTreeStamp::default());
-        }
+    let identity = match std::fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() => Some(device_and_inode(&metadata)),
+        Ok(_) => return Err(foreign_key_entry(&directory, "key tree is not a directory")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(mneme_store::Failure::io(&directory, error)),
     };
-    if !metadata.is_dir() {
-        return Err(foreign_key_entry(&directory, "key tree is not a directory"));
-    }
-    let entries = std::fs::read_dir(&directory)
-        .map_err(|error| mneme_store::Failure::io(&directory, error))?;
-    let files = entries
-        .map(|entry| {
-            let entry = entry.map_err(|error| mneme_store::Failure::io(&directory, error))?;
-            let path = entry.path();
-            let entry_metadata = std::fs::symlink_metadata(&path)
-                .map_err(|error| mneme_store::Failure::io(&path, error))?;
-            let stamp = file_stamp(&entry_metadata)
-                .ok_or_else(|| foreign_key_entry(&path, "key tree entry is not a regular file"))?;
-            Ok((entry.file_name(), stamp))
-        })
+    let scopes = scopes
+        .iter()
+        .map(|scope| Ok((scope.clone(), scope_keys(root, scope)?)))
         .collect::<mneme_store::Result<_>>()?;
     Ok(KeyTreeStamp {
-        directory: Some(device_and_inode(&metadata)),
-        files,
+        directory: identity,
+        scopes,
     })
+}
+
+/// The key file identity and log content of `scope` under `root`.
+fn scope_keys(
+    root: &std::path::Path,
+    scope: &mneme_core::ScopeId,
+) -> mneme_store::Result<ScopeKeys> {
+    let tree = mneme_store::keytree::db_path(root, scope);
+    let stamp = match std::fs::symlink_metadata(&tree) {
+        Ok(metadata) => Some(
+            file_stamp(&metadata)
+                .ok_or_else(|| foreign_key_entry(&tree, "key file is not a regular file"))?,
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(mneme_store::Failure::io(&tree, error)),
+    };
+    let mut log = tree.into_os_string();
+    log.push("-wal");
+    Ok(ScopeKeys {
+        tree: stamp,
+        log: log_content(std::path::Path::new(&log))?,
+    })
+}
+
+/// The content of the write-ahead log at `path`. A log removed or replaced
+/// while it is read is read again; one that keeps moving refuses.
+fn log_content(path: &std::path::Path) -> mneme_store::Result<LogContent> {
+    for _ in 0..LOG_READS {
+        let linked = match std::fs::symlink_metadata(path) {
+            Ok(linked) => linked,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(LogContent::Empty);
+            }
+            Err(error) => return Err(mneme_store::Failure::io(path, error)),
+        };
+        if !linked.is_file() {
+            return Err(foreign_key_entry(path, "key log is not a regular file"));
+        }
+        if linked.len() == 0 {
+            return Ok(LogContent::Empty);
+        }
+        let read =
+            read_linked(path, &linked).map_err(|error| mneme_store::Failure::io(path, error))?;
+        if let Some((byte_length, bytes)) = read {
+            return Ok(log_of(byte_length, &bytes));
+        }
+    }
+    Err(foreign_key_entry(
+        path,
+        "key log kept changing while it was read",
+    ))
+}
+
+/// The length and bytes of the file at `path` when it is still the file
+/// `linked` describes; `None` is a file removed or replaced since.
+fn read_linked(
+    path: &std::path::Path,
+    linked: &std::fs::Metadata,
+) -> std::io::Result<Option<(u64, Vec<u8>)>> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if device_and_inode(&file.metadata()?) != device_and_inode(linked) {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    let byte_length = std::io::copy(&mut file, &mut bytes)?;
+    Ok(Some((byte_length, bytes)))
+}
+
+/// The log content the `byte_length` bytes `bytes` hold.
+fn log_of(byte_length: u64, bytes: &[u8]) -> LogContent {
+    if byte_length == 0 {
+        return LogContent::Empty;
+    }
+    LogContent::Frames {
+        byte_length,
+        digest: mneme_core::HashAlgorithm::Blake3.hash_bytes(bytes),
+    }
 }
 
 #[cfg(unix)]
@@ -166,8 +291,8 @@ fn change_time(_metadata: &std::fs::Metadata) -> (i64, i64) {
 }
 
 impl SourceSeal {
-    /// Seal the blobs a snapshot load required under the key-tree identity
-    /// `keys` the load started from.
+    /// Seal the blobs a snapshot load required; [`SourceSeal::under`] then
+    /// binds the key-tree identity the settled load observed.
     ///
     /// The store may confirm a blob it verified before by a file identity that
     /// lacks the change time, so every required blob is read and checked here
@@ -177,7 +302,6 @@ impl SourceSeal {
     pub(crate) fn verified(
         root: &std::path::Path,
         required: Required,
-        keys: KeyTreeStamp,
         revision: mneme_core::WorkspaceRevisionId,
     ) -> mneme_store::Result<Option<Self>> {
         let checked = required
@@ -198,8 +322,13 @@ impl SourceSeal {
         Ok(Some(SourceSeal {
             stamps,
             lengths: required,
-            keys,
+            keys: KeyTreeStamp::default(),
         }))
+    }
+
+    /// This seal bound to the key-tree identity `keys`.
+    pub(crate) fn under(self, keys: KeyTreeStamp) -> Self {
+        SourceSeal { keys, ..self }
     }
 
     /// The key-tree identity this seal was made under.
@@ -222,16 +351,18 @@ impl SourceSeal {
     /// A blob this seal already holds must keep its sealed identity. A blob the
     /// advance newly requires was never verified by this view, so its bytes are
     /// read and checked exactly as a fresh load checks them, and its identity is
-    /// kept only when the file was the same before and after the read. The key
-    /// tree must still have the identity this seal was made under. `None` means
-    /// the view must not be served, so a fresh load reports the failure.
+    /// kept only when the file was the same before and after the read. `keys`,
+    /// read after the advance, must show that the key tree held the identity
+    /// this seal was made under, and the carried seal is bound to `keys`.
+    /// `None` means the view must not be served, so a fresh load reports the
+    /// failure.
     pub(crate) fn carry(
         &self,
         root: &std::path::Path,
         required: Required,
-        keys: &KeyTreeStamp,
+        keys: KeyTreeStamp,
     ) -> Option<Self> {
-        if self.keys != *keys {
+        if !self.keys.is_held_by(&keys) {
             return None;
         }
         let stamps = required
@@ -250,7 +381,7 @@ impl SourceSeal {
         Some(SourceSeal {
             stamps,
             lengths: required,
-            keys: self.keys.clone(),
+            keys,
         })
     }
 }
@@ -297,42 +428,117 @@ mod tests {
         assert_eq!(super::settled(Some(held), Some(stamp(10))), None);
     }
 
+    fn scope(local: &str) -> mneme_core::ScopeId {
+        mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, local).expect("scope")
+    }
+
+    fn watching(scope: &mneme_core::ScopeId) -> std::collections::BTreeSet<mneme_core::ScopeId> {
+        std::collections::BTreeSet::from([scope.clone()])
+    }
+
+    /// The key file of `scope` under `root` and its sibling with `suffix`.
+    fn sibling(
+        root: &std::path::Path,
+        scope: &mneme_core::ScopeId,
+        suffix: &str,
+    ) -> std::path::PathBuf {
+        let mut path = mneme_store::keytree::db_path(root, scope).into_os_string();
+        path.push(suffix);
+        std::path::PathBuf::from(path)
+    }
+
     #[test]
-    fn every_key_tree_change_moves_its_stamp() {
+    fn every_key_material_change_moves_its_stamp_and_reader_sidecars_do_not() {
         let temp = tempfile::tempdir().expect("temp");
         let root = temp.path();
-        let absent = super::key_tree_stamp(root).expect("absent key tree");
-        let directory = root.join(mneme_store::keytree::KEYTREE_DIRECTORY);
-        std::fs::create_dir(&directory).expect("key tree");
-        let empty = super::key_tree_stamp(root).expect("empty key tree");
+        let watched = scope("watched");
+        let other = scope("other");
+        let stamp_now = || super::key_tree_stamp(root, &watching(&watched)).expect("stamp");
+        let absent = stamp_now();
+        std::fs::create_dir(root.join(mneme_store::keytree::KEYTREE_DIRECTORY)).expect("tree");
+        let empty = stamp_now();
         assert_ne!(empty, absent);
-        let key_file = directory.join("scope.db");
+        let key_file = sibling(root, &watched, "");
         std::fs::write(&key_file, b"keys").expect("key file");
-        let keyed = super::key_tree_stamp(root).expect("key file");
+        let keyed = stamp_now();
         assert_ne!(keyed, empty);
         std::fs::write(&key_file, b"KEYS").expect("rewrite key file");
-        let rewritten = super::key_tree_stamp(root).expect("rewritten key file");
+        let rewritten = stamp_now();
         assert_ne!(rewritten, keyed);
-        std::fs::write(directory.join("scope.db-wal"), b"").expect("wal");
-        let logged = super::key_tree_stamp(root).expect("wal sibling");
+
+        // A reader's empty log and lock index leave the stamp unchanged.
+        let log = sibling(root, &watched, "-wal");
+        std::fs::write(&log, b"").expect("empty log");
+        std::fs::write(sibling(root, &watched, "-shm"), b"index").expect("lock index");
+        assert_eq!(stamp_now(), rewritten);
+        std::fs::remove_file(&log).expect("remove empty log");
+        assert_eq!(stamp_now(), rewritten);
+
+        // Frames left in the log move it, and so does every rewrite of them.
+        std::fs::write(&log, b"frames-1").expect("log frames");
+        let logged = stamp_now();
         assert_ne!(logged, rewritten);
-        assert_eq!(super::key_tree_stamp(root).expect("unchanged"), logged);
+        std::fs::write(&log, b"frames-2").expect("same-length frames");
+        let relogged = stamp_now();
+        assert_ne!(relogged, logged);
+        assert_eq!(stamp_now(), relogged);
+        std::fs::remove_file(&log).expect("checkpointed log");
+        assert_ne!(stamp_now(), relogged);
+
+        // Another scope's key material is never read.
+        let before = stamp_now();
+        std::fs::write(sibling(root, &other, ""), b"keys").expect("other key file");
+        std::fs::write(sibling(root, &other, "-wal"), b"frames").expect("other log");
+        assert_eq!(stamp_now(), before);
+    }
+
+    #[test]
+    fn only_an_unkeyed_revealed_scope_holds() {
+        let temp = tempfile::tempdir().expect("temp");
+        let root = temp.path();
+        let watched = scope("watched");
+        let revealed = scope("revealed");
+        std::fs::create_dir(root.join(mneme_store::keytree::KEYTREE_DIRECTORY)).expect("tree");
+        std::fs::write(sibling(root, &watched, ""), b"keys").expect("key file");
+        let both = std::collections::BTreeSet::from([watched.clone(), revealed.clone()]);
+        let before = super::key_tree_stamp(root, &watching(&watched)).expect("before");
+        let unkeyed = super::key_tree_stamp(root, &both).expect("unkeyed reveal");
+        assert!(before.is_held_by(&unkeyed));
+        // A scope the view no longer holds no longer guards it.
+        let dropped = super::key_tree_stamp(root, &watching(&revealed)).expect("dropped");
+        assert!(before.is_held_by(&dropped));
+        std::fs::write(sibling(root, &revealed, ""), b"keys").expect("revealed key file");
+        let keyed = super::key_tree_stamp(root, &both).expect("keyed reveal");
+        assert!(!before.is_held_by(&keyed));
+        let rewatched = super::key_tree_stamp(root, &both).expect("rewatched");
+        assert!(keyed.is_held_by(&rewatched));
+        std::fs::write(sibling(root, &watched, ""), b"KEYS").expect("rewrite key file");
+        let moved = super::key_tree_stamp(root, &both).expect("moved");
+        assert!(!keyed.is_held_by(&moved));
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_symlinked_key_tree_entry_refuses() {
+    fn a_symlinked_or_foreign_key_entry_refuses() {
         let temp = tempfile::tempdir().expect("temp");
         let root = temp.path();
+        let watched = scope("watched");
+        let scopes = watching(&watched);
         let directory = root.join(mneme_store::keytree::KEYTREE_DIRECTORY);
         std::fs::create_dir(&directory).expect("key tree");
         let elsewhere = root.join("elsewhere.db");
         std::fs::write(&elsewhere, b"keys").expect("target");
-        std::os::unix::fs::symlink(&elsewhere, directory.join("scope.db")).expect("symlink");
-        assert!(super::key_tree_stamp(root).is_err());
-        std::fs::remove_file(directory.join("scope.db")).expect("unlink");
+        for suffix in ["", "-wal"] {
+            let linked = sibling(root, &watched, suffix);
+            std::os::unix::fs::symlink(&elsewhere, &linked).expect("symlink");
+            assert!(super::key_tree_stamp(root, &scopes).is_err(), "{suffix}");
+            std::fs::remove_file(&linked).expect("unlink");
+            std::fs::create_dir(&linked).expect("directory entry");
+            assert!(super::key_tree_stamp(root, &scopes).is_err(), "{suffix}");
+            std::fs::remove_dir(&linked).expect("remove directory entry");
+        }
         std::fs::remove_dir(&directory).expect("remove key tree");
         std::os::unix::fs::symlink(root.join("elsewhere"), &directory).expect("symlinked tree");
-        assert!(super::key_tree_stamp(root).is_err());
+        assert!(super::key_tree_stamp(root, &scopes).is_err());
     }
 }

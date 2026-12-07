@@ -794,7 +794,7 @@ impl<'w> Service<'w> {
             let result = live.revision_at_sequence(probe.sequence);
             let observed = crate::engine::custody::live_barrier(live, result, generation)?;
             let custody = crate::engine::custody::mark_of(live, &probe.scopes, generation)?;
-            let keys = crate::engine::reuse::integrity::key_tree_stamp(root)?;
+            let keys = crate::engine::reuse::integrity::key_tree_stamp(root, &probe.scopes)?;
             let is_confirmed = observed == Some(key.revision) && probe.seal.is_intact(root, &keys);
             Ok((custody, keys, is_confirmed))
         })?;
@@ -861,12 +861,12 @@ impl<'w> Service<'w> {
         let scopes = view_scopes(&advanced.snapshot, request_scopes(request));
         let (after, settled) = crate::engine::custody::observe(&root, &scopes, generation, budget)?;
         let is_held = punctures_held(&custody.punctures, &after.punctures);
-        if !is_held || after.suppressions != custody.suppressions || settled != keys {
+        if !is_held || after.suppressions != custody.suppressions {
             return Ok(None);
         }
         let sources = newest_source_states(&advanced.history);
         let required = crate::engine::reuse::integrity::required(&advanced.snapshot, &sources);
-        let Some(seal) = base.seal.carry(&root, required, &keys) else {
+        let Some(seal) = base.seal.carry(&root, required, settled) else {
             return Ok(None);
         };
         charge_history(budget, advanced.history.len())?;
@@ -970,7 +970,6 @@ impl<'w> Service<'w> {
         let sealed = crate::engine::reuse::integrity::SourceSeal::verified(
             root,
             required,
-            keys.clone(),
             snapshot.revision,
         );
         let seal = self.barrier_map(sealed, generation)?;
@@ -978,7 +977,8 @@ impl<'w> Service<'w> {
         let (custody, settled) =
             crate::engine::custody::observe(root, &scopes, generation, budget)?;
         let is_held = punctures_held(&before.punctures, &custody.punctures);
-        let is_settled = is_held && before.suppressions == custody.suppressions && settled == keys;
+        let is_keyed = keys.is_held_by(&settled);
+        let is_settled = is_held && before.suppressions == custody.suppressions && is_keyed;
         let Some(seal) = seal.filter(|_| is_settled) else {
             watched.extend(scopes);
             return Ok(None);
@@ -992,7 +992,7 @@ impl<'w> Service<'w> {
             sources,
             head,
             custody,
-            seal,
+            seal: seal.under(settled),
         }))
     }
 

@@ -46,8 +46,9 @@ pub(crate) fn mark_of(
     })
 }
 
-/// The custody state of `scopes` and the key-tree identity under `root`, read
-/// together through a fresh handle under the shared workspace lock.
+/// The custody state of `scopes` and the key-tree identity of `scopes` under
+/// `root`, read together through a fresh handle under the shared workspace
+/// lock.
 pub(crate) fn observe(
     root: &std::path::Path,
     scopes: &std::collections::BTreeSet<mneme_core::ScopeId>,
@@ -59,7 +60,8 @@ pub(crate) fn observe(
 )> {
     crate::engine::publication::read_live(root, generation, budget, |live| {
         let mark = mark_of(live, scopes, generation)?;
-        Ok((mark, crate::engine::reuse::integrity::key_tree_stamp(root)?))
+        let keys = crate::engine::reuse::integrity::key_tree_stamp(root, scopes)?;
+        Ok((mark, keys))
     })
 }
 
@@ -79,8 +81,9 @@ pub(crate) fn confirm_live(
         live.revision_at_sequence(snapshot.sequence),
         generation,
     )?;
-    let custody = mark_of(live, &served.custody.scopes(), generation)?;
-    let keys = crate::engine::reuse::integrity::key_tree_stamp(live.root())?;
+    let scopes = served.custody.scopes();
+    let custody = mark_of(live, &scopes, generation)?;
+    let keys = crate::engine::reuse::integrity::key_tree_stamp(live.root(), &scopes)?;
     let is_pinned = at_sequence == Some(snapshot.revision);
     let is_unchanged = custody == served.custody && keys == served.keys;
     if current == generation && is_pinned && is_unchanged {
