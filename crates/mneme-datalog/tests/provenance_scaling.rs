@@ -192,14 +192,22 @@ fn limits() -> mneme_datalog::Limits {
 }
 
 fn build(chain: &mut Chain) -> mneme_datalog::Build {
+    build_with(chain, blast_radius_bundle(), limits())
+}
+
+fn build_with(
+    chain: &mut Chain,
+    bundle: mneme_datalog::RuleBundle,
+    limits: mneme_datalog::Limits,
+) -> mneme_datalog::Build {
     let revision = chain.workspace.current_revision().expect("revision");
     mneme_datalog::Service::new(&mut chain.workspace)
         .build(mneme_datalog::BuildRequest {
             actor: "provenance-scaling".to_owned(),
             scope: scope(),
             revision,
-            bundle: blast_radius_bundle(),
-            limits: limits(),
+            bundle,
+            limits,
             publish: false,
             incomplete_extents: std::collections::BTreeSet::new(),
             cancellation: None,
@@ -354,4 +362,364 @@ fn deep_chain_provenance_is_complete_when_read() {
     );
     assert_eq!(projected.len(), 1);
     assert_eq!(premise_roots(&projected[0]), expected);
+}
+
+/// The roots the support of `blast_radius(f(n-1), f0)` names, by premise.
+fn deepest_premise_roots(
+    n: u32,
+) -> Vec<(String, std::collections::BTreeSet<mneme_core::RecordId>)> {
+    vec![
+        ("relation".to_owned(), call_roots(0..1)),
+        (
+            "blast_radius".to_owned(),
+            call_roots(1..n.saturating_sub(1)),
+        ),
+    ]
+}
+
+fn deepest_row(n: u32, rows: &[mneme_datalog::QueryRow]) -> &mneme_datalog::QueryRow {
+    let terms = vec![
+        function_id(n.saturating_sub(1)).to_value(),
+        function_id(0).to_value(),
+    ];
+    rows.iter()
+        .find(|row| row.values == terms)
+        .expect("deepest row")
+}
+
+#[test]
+fn reading_provenance_folds_each_fact_once_within_the_read_budget() {
+    let n = 200_u32;
+    let mut chain = chain(n);
+    // Every row folds a closure as long as its depth: about n³/6 set elements
+    // for all rows, which a fold per fact keeps within this budget.
+    let generous = mneme_datalog::Limits {
+        max_work: 4_000_000,
+        ..limits()
+    };
+    let build = build_with(&mut chain, blast_radius_bundle(), generous);
+    assert_eq!(build.status(), mneme_datalog::ExecutionStatus::Complete);
+    let started = std::time::Instant::now();
+    let rows = query_all(&mut chain, &build);
+    let elapsed = started.elapsed();
+    eprintln!("chain n={n}: query of {} rows took {elapsed:?}", rows.len());
+    assert_eq!(rows.len(), 19_900);
+    assert!(elapsed.as_millis() < CHAIN_BUDGET_MS);
+    let deepest = deepest_row(n, &rows);
+    assert_eq!(deepest.supports.len(), 1);
+    assert_eq!(
+        premise_roots(&deepest.supports[0]),
+        deepest_premise_roots(n)
+    );
+
+    // The same build fits a tighter budget; resolving every row's provenance
+    // does not, and the read is refused rather than answered partially.
+    let tight = mneme_datalog::Limits {
+        max_work: 500_000,
+        ..limits()
+    };
+    let tight_build = build_with(&mut chain, blast_radius_bundle(), tight);
+    assert_eq!(
+        tight_build.status(),
+        mneme_datalog::ExecutionStatus::Complete
+    );
+    let refused = mneme_datalog::Service::new(&mut chain.workspace)
+        .query_build(&tight_build, mneme_datalog::Query::all("blast_radius", 0));
+    assert!(
+        matches!(refused, Err(mneme_datalog::Error::LimitExceeded(_))),
+        "{refused:?}"
+    );
+}
+
+fn relation_draft(tag: u32, kind: &str, from: u32, to: u32) -> mneme_store::RecordDraft {
+    let endpoint = |id| mneme_core::Reference::local(id, mneme_core::RecordKind::Entity).to_value();
+    mneme_store::RecordDraft {
+        schema_version: 1,
+        kind: mneme_core::RecordKind::Relation,
+        record_id: mneme_core::RecordId::from_bytes(tagged(0xa1, tag)),
+        revision_id: mneme_core::RevisionId::from_bytes(tagged(0xa2, tag)),
+        predecessor: None,
+        scope: scope(),
+        payload: mneme_core::Payload::new([
+            (
+                mneme_core::Symbol::from("relation-type"),
+                mneme_core::Value::symbol(kind),
+            ),
+            (
+                mneme_core::Symbol::from("from"),
+                endpoint(function_id(from)),
+            ),
+            (mneme_core::Symbol::from("to"), endpoint(function_id(to))),
+            (
+                mneme_core::Symbol::from("properties"),
+                mneme_core::Value::dictionary([]),
+            ),
+        ]),
+    }
+}
+
+fn commit(chain: &mut Chain, key: &str, records: Vec<mneme_store::RecordDraft>) {
+    chain
+        .workspace
+        .commit(mneme_store::CommitCommand {
+            base: chain.workspace.current_revision().expect("base"),
+            actor: "provenance-scaling".to_owned(),
+            scope: scope(),
+            idempotency_key: key.to_owned(),
+            records,
+            source_blobs: Vec::new(),
+            publications: Vec::new(),
+            import_candidates: Vec::new(),
+            retention: None,
+        })
+        .expect("commit");
+}
+
+#[test]
+fn egraph_rounds_fold_provenance_only_for_rows_they_rekey() {
+    let n = 60_u32;
+    let mut chain = chain(n);
+    commit(
+        &mut chain,
+        "alias",
+        vec![
+            function_draft(900),
+            function_draft(901),
+            relation_draft(0, "alias_of", 900, 901),
+        ],
+    );
+    let mut bundle = blast_radius_bundle();
+    bundle.rules.push(mneme_datalog::Rule::union(
+        "alias",
+        var("a"),
+        var("b"),
+        vec![mneme_datalog::Literal::Positive(atom(
+            "relation",
+            vec![
+                mneme_datalog::Term::constant(mneme_core::Value::symbol("alias_of")),
+                var("a"),
+                var("b"),
+            ],
+        ))],
+    ));
+    let limits = mneme_datalog::Limits {
+        max_time_ms: 3_000,
+        ..limits()
+    };
+    let build = build_with(&mut chain, bundle, limits);
+    assert_eq!(build.status(), mneme_datalog::ExecutionStatus::Complete);
+    assert!(!build.limit_reached());
+    assert!(build.eclasses().rebuild_rounds() >= 1);
+    assert_eq!(build.row_count("blast_radius"), 1_770);
+    let rows = query_all(&mut chain, &build);
+    assert_eq!(row_pairs(n, &rows), reference_pairs(n));
+    let deepest = deepest_row(n, &rows);
+    assert_eq!(
+        premise_roots(&deepest.supports[0]),
+        deepest_premise_roots(n)
+    );
+}
+
+fn literal(predicate: &str, terms: Vec<mneme_datalog::Term>) -> mneme_datalog::Literal {
+    mneme_datalog::Literal::Positive(atom(predicate, terms))
+}
+
+fn kind(name: &str) -> mneme_datalog::Term {
+    mneme_datalog::Term::constant(mneme_core::Value::symbol(name))
+}
+
+#[test]
+fn aggregate_roots_past_the_premise_bound_reach_every_projection() {
+    let mut chain = chain(1);
+    let mut records = (1..=72).map(function_draft).collect::<Vec<_>>();
+    records.extend((1..=70).map(|to| relation_draft(to, "links", 0, to)));
+    records.extend((71..=72).map(|to| relation_draft(to, "alternate", 0, to)));
+    let link_roots = records
+        .iter()
+        .filter(|record| record.kind == mneme_core::RecordKind::Relation)
+        .map(|record| record.record_id)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(link_roots.len(), 72);
+    commit(&mut chain, "fanout", records);
+    let bundle = mneme_datalog::RuleBundle::new(mneme_datalog::RuleBundleOptions {
+        id: "fanout".to_owned(),
+        version: "1".to_owned(),
+        schema_version: 3,
+        base_predicates: std::collections::BTreeMap::from([
+            ("entity".to_owned(), 3),
+            ("relation".to_owned(), 3),
+        ]),
+        complete_predicates: std::collections::BTreeSet::from([
+            "relation".to_owned(),
+            "linked".to_owned(),
+        ]),
+        rules: vec![
+            mneme_datalog::Rule::new(
+                "linked_links",
+                atom("linked", vec![var("x"), var("y")]),
+                vec![literal("relation", vec![kind("links"), var("x"), var("y")])],
+            ),
+            mneme_datalog::Rule::new(
+                "linked_alternate",
+                atom("linked", vec![var("x"), var("y")]),
+                vec![literal(
+                    "relation",
+                    vec![kind("alternate"), var("x"), var("y")],
+                )],
+            ),
+            mneme_datalog::Rule::new(
+                "fanout",
+                atom("fanout", vec![var("x"), var("n")]),
+                vec![
+                    literal("linked", vec![var("x"), var("y")]),
+                    mneme_datalog::Literal::Aggregate {
+                        function: mneme_datalog::AggregateFunction::Count,
+                        input: var("y"),
+                        output: "n".to_owned(),
+                    },
+                ],
+            ),
+            mneme_datalog::Rule::new(
+                "hub",
+                atom("hub", vec![var("x")]),
+                vec![literal("fanout", vec![var("x"), var("n")])],
+            ),
+        ],
+    });
+    let build = build_with(&mut chain, bundle, limits());
+    assert_eq!(build.status(), mneme_datalog::ExecutionStatus::Complete);
+    let hub = ("hub".to_owned(), vec![function_id(0).to_value()]);
+
+    let result = mneme_datalog::Service::new(&mut chain.workspace)
+        .query_build(&build, mneme_datalog::Query::all("hub", 0))
+        .expect("query");
+    assert_eq!(result.rows.len(), 1);
+    let row_roots = premise_roots(&result.rows[0].supports[0]);
+    assert_eq!(row_roots, vec![("fanout".to_owned(), link_roots.clone())]);
+
+    let graph = build.justifications();
+    assert_eq!(
+        graph.minimal_environments(&hub, 8),
+        vec![link_roots.clone()]
+    );
+    let fanout = graph
+        .nodes_for(&hub)
+        .first()
+        .and_then(|node| node.premises.first())
+        .map(|edge| (edge.predicate.clone(), edge.terms.clone()))
+        .expect("fanout premise");
+    assert_eq!(
+        graph.minimal_environments(&fanout, 8),
+        vec![link_roots.clone()]
+    );
+    let (projected, _) = graph.project_derivations(
+        &hub,
+        build.context().served_revision,
+        &build.context().scope,
+        8,
+    );
+    assert_eq!(premise_roots(&projected[0]), row_roots);
+}
+
+#[test]
+fn canonical_is_a_reserved_rule_id_and_leaves_are_structural() {
+    let mut bundle = blast_radius_bundle();
+    bundle.rules[0].id = "canonical".to_owned();
+    let diagnostics = bundle.validate().expect_err("reserved rule id");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "reserved-rule-id")
+    );
+
+    let mut chain = chain(3);
+    let mut session = mneme_datalog::ReplSession::open(
+        &mut chain.workspace,
+        mneme_datalog::ReplSessionRequest {
+            actor: "provenance-scaling".to_owned(),
+            scope: scope(),
+            revision: None,
+            limits: mneme_datalog::ReplLimits::default(),
+            incomplete_extents: std::collections::BTreeSet::new(),
+            complete_predicates: std::collections::BTreeSet::new(),
+            access: mneme_memory::Access::Operator,
+            at: None,
+        },
+    )
+    .expect("session");
+    let refused = session
+        .add_rule(mneme_datalog::Rule::new(
+            "canonical",
+            atom("callers", vec![var("caller")]),
+            vec![calls("caller", "callee")],
+        ))
+        .expect_err("reserved rule id");
+    assert!(matches!(
+        &refused,
+        mneme_datalog::Error::InvalidBundle(diagnostics)
+            if diagnostics.iter().any(|diagnostic| diagnostic.code == "reserved-rule-id")
+    ));
+
+    // A support's shape, not its rule id, decides whether it is a leaf: a rule
+    // application interned under the reserved id still folds its premises.
+    let record = call_id(0);
+    let revision = mneme_core::WorkspaceRevisionId::from_bytes([0x11; 16]);
+    let premise = |terms: Vec<mneme_core::Value>| mneme_datalog::Premise {
+        predicate: "relation".to_owned(),
+        terms,
+        canonical: Some(record),
+        canonical_roots: std::collections::BTreeSet::from([record]),
+        sources: std::collections::BTreeSet::new(),
+        source_availability: None,
+        vault: None,
+        vaults: std::collections::BTreeSet::new(),
+        absent: false,
+        coverage: None,
+        epistemic: mneme_datalog::EpistemicStatus::Accepted,
+    };
+    let support = |rule_id: &str, premise: mneme_datalog::Premise| mneme_datalog::Derivation {
+        rule_id: rule_id.to_owned(),
+        rule_version: "1".to_owned(),
+        premises: vec![premise],
+        sources: std::collections::BTreeSet::new(),
+        vaults: std::collections::BTreeSet::new(),
+        temporal_parameters: Vec::new(),
+        revision,
+        scope: scope(),
+        truncated: false,
+        epistemic: mneme_datalog::EpistemicStatus::Accepted,
+    };
+    let base_terms = vec![
+        mneme_core::Value::symbol("calls"),
+        function_id(0).to_value(),
+        function_id(1).to_value(),
+    ];
+    let base = ("relation".to_owned(), base_terms.clone());
+    let head = ("callers".to_owned(), vec![function_id(0).to_value()]);
+    let mut graph = mneme_datalog::JustificationGraph::default();
+    let _leaf = graph
+        .intern_derivation(base.clone(), &support("load", premise(Vec::new())))
+        .expect("leaf");
+    let applied = mneme_datalog::Premise {
+        canonical_roots: std::collections::BTreeSet::new(),
+        ..premise(base_terms)
+    };
+    let _rule = graph
+        .intern_derivation(head.clone(), &support("canonical", applied))
+        .expect("rule application");
+    assert_eq!(
+        graph.nodes_for(&base)[0].origin,
+        mneme_datalog::NodeOrigin::Canonical
+    );
+    assert_eq!(
+        graph.nodes_for(&head)[0].origin,
+        mneme_datalog::NodeOrigin::Derived
+    );
+    let roots = std::collections::BTreeSet::from([record]);
+    assert_eq!(graph.minimal_environments(&head, 8), vec![roots.clone()]);
+    let (projected, _) = graph.project_derivations(&head, revision, &scope(), 8);
+    assert_eq!(
+        premise_roots(&projected[0]),
+        vec![("relation".to_owned(), roots)]
+    );
 }

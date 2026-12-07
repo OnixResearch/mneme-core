@@ -198,6 +198,7 @@ impl ReplSession {
             limit_reached: base.limit_reached,
             declaration_valid: true,
             facts: unwrap_fact_stores(&base.facts),
+            hidden_facts: crate::lineage::FactMap::new(),
             justifications: ivm.justifications.clone(),
             negation_semantics,
             eclasses: ivm.eclasses.clone(),
@@ -227,6 +228,13 @@ impl ReplSession {
                 rule: None,
                 code: "empty-rule-id",
                 message: "rule id must not be empty".to_owned(),
+            }]));
+        }
+        if crate::rules::is_reserved_rule_id(&rule.id) {
+            return Err(crate::Error::InvalidBundle(vec![crate::RuleDiagnostic {
+                rule: Some(rule.id),
+                code: "reserved-rule-id",
+                message: crate::rules::RESERVED_RULE_ID_MESSAGE.to_owned(),
             }]));
         }
         if self
@@ -336,13 +344,7 @@ impl ReplSession {
         let rows = crate::matching_query_rows(&self.build, &query);
         debug_assert!(!coverage.is_empty());
         debug_assert!(query.allow_stale);
-        Ok(crate::query_result(
-            &self.build,
-            &query,
-            coverage,
-            rows,
-            requested_revision,
-        ))
+        crate::query_result(&self.build, &query, coverage, rows, requested_revision)
     }
 
     /// Epistemic negation semantics configured for this session.
@@ -407,6 +409,20 @@ impl ReplSession {
     /// Pinned evaluation context for this session.
     pub fn context(&self) -> &crate::BuildContext {
         &self.build.context
+    }
+
+    /// The build this session currently serves.
+    pub(crate) fn build(&self) -> &crate::Build {
+        &self.build
+    }
+
+    /// Scopes of the canonical records this session's base extents rest on.
+    pub(crate) fn record_scopes(&self) -> std::collections::BTreeSet<mneme_core::ScopeId> {
+        self.base
+            .records
+            .values()
+            .map(|record| record.scope.clone())
+            .collect()
     }
 
     /// Reject cached state from before a retention barrier. Ordinary head
@@ -800,6 +816,7 @@ impl ReplSession {
             limit_reached: evaluated.limit_reached,
             declaration_valid: evaluated.declaration_valid,
             facts: next_facts,
+            hidden_facts: crate::lineage::FactMap::new(),
             justifications: evaluated.justifications,
             negation_semantics: evaluated.negation_semantics,
             eclasses: evaluated.eclasses,
@@ -851,6 +868,7 @@ impl ReplSession {
             limit_reached: false,
             declaration_valid: true,
             facts: ivm_result.next_facts,
+            hidden_facts: crate::lineage::FactMap::new(),
             justifications,
             negation_semantics,
             eclasses,
@@ -1006,6 +1024,7 @@ impl ReplSession {
             limit_reached: evaluated.limit_reached,
             declaration_valid: evaluated.declaration_valid,
             facts: next_facts,
+            hidden_facts: crate::lineage::FactMap::new(),
             justifications: evaluated.justifications,
             negation_semantics: evaluated.negation_semantics,
             eclasses: evaluated.eclasses,
@@ -1264,7 +1283,11 @@ impl ReplSession {
                 self.repl_limits.max_total_rows
             )));
         }
-        let next_facts = unwrap_fact_stores(&evaluated.facts);
+        let next_facts = stamped_derived_facts(
+            unwrap_fact_stores(&evaluated.facts),
+            &next_base,
+            next_context.served_revision,
+        );
         self.base = next_base;
         self.ivm.eclasses = evaluated.eclasses.clone();
         self.ivm.justifications = evaluated.justifications.clone();
@@ -1278,6 +1301,7 @@ impl ReplSession {
             limit_reached: false,
             declaration_valid: evaluated.declaration_valid,
             facts: next_facts,
+            hidden_facts: crate::lineage::FactMap::new(),
             justifications: evaluated.justifications,
             negation_semantics: evaluated.negation_semantics,
             eclasses: evaluated.eclasses,
@@ -1319,7 +1343,9 @@ impl ReplSession {
             Some(rev) => rev,
             None => workspace.current_revision()?,
         };
-        let was_head_requested = revision.is_none();
+        // As for a build, a request names head when its target is head now.
+        let was_head_requested =
+            revision.is_none() || target_revision == workspace.current_revision()?;
         let generation = workspace.eligibility_generation()?;
         let mut step_limits = self.repl_limits.per_step.clone();
         step_limits.max_work = step_limits.max_work.min(remaining_work);
@@ -1427,6 +1453,7 @@ impl ReplSession {
             limit_reached: false,
             declaration_valid: true,
             facts: ivm_result.next_facts,
+            hidden_facts: crate::lineage::FactMap::new(),
             justifications,
             negation_semantics,
             eclasses,
@@ -1666,6 +1693,29 @@ fn unwrap_fact_stores(
         .iter()
         .map(|(predicate, store)| (predicate.clone(), store.rows.clone()))
         .collect()
+}
+
+/// `facts` with every derived support stamped with `revision`, the revision
+/// an advance now serves, as the IVM advance path stamps it.
+fn stamped_derived_facts(
+    mut facts: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<Vec<mneme_core::Value>, crate::FactData>,
+    >,
+    next_base: &crate::engine::BaseSnapshot,
+    revision: mneme_core::WorkspaceRevisionId,
+) -> std::collections::BTreeMap<
+    String,
+    std::collections::BTreeMap<Vec<mneme_core::Value>, crate::FactData>,
+> {
+    let derived = facts
+        .iter_mut()
+        .filter(|(predicate, _)| !next_base.facts.contains_key(*predicate))
+        .flat_map(|(_, rows)| rows.values_mut());
+    for support in derived.flat_map(|data| data.supports.iter_mut()) {
+        support.revision = revision;
+    }
+    facts
 }
 
 fn wrap_session_facts(

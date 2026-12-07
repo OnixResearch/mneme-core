@@ -216,9 +216,11 @@ fn assemble_result(
                 continue;
             }
             for support in &data.supports {
-                let _ = evaluation
-                    .justifications
-                    .intern_derivation((pred.clone(), key.clone()), support);
+                let _ = evaluation.justifications.intern_fact_support(
+                    (pred.clone(), key.clone()),
+                    data,
+                    support,
+                );
             }
         }
     }

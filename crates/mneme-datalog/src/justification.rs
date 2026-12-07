@@ -85,16 +85,55 @@ impl PremiseEdge {
     }
 }
 
+/// Whether a justification or fact is a canonical leaf or a rule application.
+///
+/// Provenance folds stop at canonical leaves. The tag is fixed when a support
+/// is interned, so no rule id, however it is spelled, can turn a rule
+/// application into a leaf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeOrigin {
+    /// A canonical base row supported by its own record.
+    Canonical,
+    /// A rule application whose premises name other facts.
+    Derived,
+}
+
+impl NodeOrigin {
+    /// The origin of a row that came from `canonical`'s record, or from a rule
+    /// when there is none.
+    pub(crate) const fn of_record(canonical: Option<mneme_core::RecordId>) -> Self {
+        match canonical {
+            Some(_) => NodeOrigin::Canonical,
+            None => NodeOrigin::Derived,
+        }
+    }
+
+    /// The origin `support`'s shape proves: a canonical support's single
+    /// premise names its record and carries no terms. No rule premise has that
+    /// shape, since every canonical extent has columns and no rule may derive one.
+    pub fn of_support(support: &crate::Derivation) -> Self {
+        match support.premises.as_slice() {
+            [premise] if premise.canonical.is_some() && premise.terms.is_empty() => {
+                NodeOrigin::Canonical
+            }
+            _ => NodeOrigin::Derived,
+        }
+    }
+}
+
 /// One content-addressed justification hyperedge deriving [`Node::head`].
 ///
 /// `canonical_roots` and `sources` hold the provenance this rule application
-/// adds itself; the graph resolves the transitive sets when they are read.
+/// adds itself, including what an aggregate folded from premises it dropped;
+/// the graph resolves the transitive sets when they are read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Node {
     pub id: NodeId,
     pub head: FactRef,
     pub rule_id: String,
     pub rule_version: String,
+    /// Whether this node is a canonical leaf.
+    pub origin: NodeOrigin,
     pub premises: Vec<PremiseEdge>,
     pub sources: std::collections::BTreeSet<crate::SourceKey>,
     pub canonical_roots: std::collections::BTreeSet<mneme_core::RecordId>,
@@ -225,11 +264,35 @@ impl Hypergraph {
 
     /// Intern one derivation for `head` into the content-addressed DAG.
     ///
+    /// The node's [`NodeOrigin`] is the one the derivation's shape proves.
     /// Returns `None` only when the graph's node capacity bound is reached.
     pub fn intern_derivation(
         &mut self,
         head: FactRef,
         derivation: &crate::Derivation,
+    ) -> Option<NodeId> {
+        let origin = NodeOrigin::of_support(derivation);
+        self.intern_support(head, derivation, origin, &std::collections::BTreeSet::new())
+    }
+
+    /// Intern one support of a stored fact `data` under `head`.
+    pub(crate) fn intern_fact_support(
+        &mut self,
+        head: FactRef,
+        data: &crate::FactData,
+        support: &crate::Derivation,
+    ) -> Option<NodeId> {
+        self.intern_support(head, support, data.origin, &data.canonical_roots)
+    }
+
+    /// Intern one support with its known origin and the canonical roots the
+    /// fact adds itself, such as the roots of premises an aggregate dropped.
+    pub(crate) fn intern_support(
+        &mut self,
+        head: FactRef,
+        derivation: &crate::Derivation,
+        origin: NodeOrigin,
+        local_roots: &std::collections::BTreeSet<mneme_core::RecordId>,
     ) -> Option<NodeId> {
         let is_full = self.node_count() >= self.max_nodes;
         if is_full && !self.by_fact.contains_key(&head) {
@@ -245,7 +308,7 @@ impl Hypergraph {
         );
         if self.nodes.contains_key(&id) {
             let premises = self.premise_edges(derivation);
-            let canonical_roots = edge_roots(&premises);
+            let canonical_roots = node_local_roots(&premises, local_roots);
             if let Some(existing) = self.nodes.get_mut(&id) {
                 existing.merge(derivation, &premises, &canonical_roots);
             }
@@ -261,7 +324,8 @@ impl Hypergraph {
             head: head.clone(),
             rule_id: derivation.rule_id.clone(),
             rule_version: derivation.rule_version.clone(),
-            canonical_roots: edge_roots(&premises),
+            origin,
+            canonical_roots: node_local_roots(&premises, local_roots),
             premises,
             sources: derivation.sources.clone(),
             vaults: derivation.vaults.clone(),
@@ -362,6 +426,7 @@ impl Hypergraph {
         let Some(ids) = self.by_fact.get(fact) else {
             return (Vec::new(), false);
         };
+        let mut resolver = crate::lineage::Resolver::new(GraphView { graph: self });
         let mut out = Vec::with_capacity(ids.len());
         let mut emitted = 0_u64;
         let mut is_truncated = false;
@@ -376,7 +441,7 @@ impl Hypergraph {
             if node.truncated {
                 is_truncated = true;
             }
-            out.push(self.resolved_derivation(node, revision, scope));
+            out.push(resolved_derivation(&mut resolver, node, revision, scope));
             emitted = emitted.saturating_add(1);
         }
         (out, is_truncated)
@@ -420,11 +485,12 @@ impl Hypergraph {
         fact: &FactRef,
         max_envs: u64,
     ) -> Vec<std::collections::BTreeSet<mneme_core::RecordId>> {
+        let mut resolver = crate::lineage::Resolver::new(GraphView { graph: self });
         let mut candidates: Vec<std::collections::BTreeSet<mneme_core::RecordId>> = self
             .nodes_for(fact)
             .into_iter()
             .filter(|node| node.epistemic.is_active())
-            .map(|node| self.node_environment(node))
+            .map(|node| node_environment(&mut resolver, node))
             .collect();
         candidates
             .sort_by(|left, right| left.len().cmp(&right.len()).then_with(|| left.cmp(right)));
@@ -442,58 +508,6 @@ impl Hypergraph {
             emitted = emitted.saturating_add(1);
         }
         minimal
-    }
-
-    /// Transitive provenance one fact rests on, folded over the justifications
-    /// reachable from it through premise edges.
-    fn fact_closure(&self, fact: &FactRef) -> crate::lineage::Closure {
-        let mut visited = std::collections::BTreeSet::new();
-        let mut pending = vec![fact.clone()];
-        let mut closure = crate::lineage::Closure::default();
-        while let Some(current) = pending.pop() {
-            if visited.contains(&current) {
-                continue;
-            }
-            for node in self.nodes_for(&current) {
-                pending.extend(edge_facts(node));
-                closure.roots.extend(node_roots(node));
-                closure.sources.extend(node_sources(node));
-            }
-            visited.insert(current);
-        }
-        closure
-    }
-
-    /// Every canonical record one justification rests on.
-    fn node_environment(&self, node: &Node) -> std::collections::BTreeSet<mneme_core::RecordId> {
-        let premise_roots = edge_facts(node).flat_map(|fact| self.fact_closure(&fact).roots);
-        node_roots(node).chain(premise_roots).collect()
-    }
-
-    /// Project one node with every fact premise resolved transitively.
-    fn resolved_derivation(
-        &self,
-        node: &Node,
-        revision: mneme_core::WorkspaceRevisionId,
-        scope: &mneme_core::ScopeId,
-    ) -> crate::Derivation {
-        crate::lineage::derivation_with(node.to_derivation(revision, scope), |premise| {
-            Some(self.fact_closure(&(premise.predicate.clone(), premise.terms.clone())))
-        })
-    }
-
-    /// This graph with resolved transitive provenance copied into every stored
-    /// fact premise.
-    pub(crate) fn with_materialized_premises<'c, F>(self, closure_of: F) -> Self
-    where
-        F: Fn(&FactRef) -> Option<&'c crate::lineage::Closure>,
-    {
-        let nodes = self
-            .nodes
-            .into_iter()
-            .map(|(id, node)| (id, materialized_node(node, &closure_of)))
-            .collect();
-        Hypergraph { nodes, ..self }
     }
 
     fn remove_node(&mut self, id: NodeId) -> Option<Node> {
@@ -576,17 +590,21 @@ fn compute_node_id(
     NodeId(mneme_core::HashAlgorithm::Blake3.hash_bytes(&bytes))
 }
 
-/// Canonical records the premise edges themselves name.
-fn edge_roots(premises: &[PremiseEdge]) -> std::collections::BTreeSet<mneme_core::RecordId> {
+/// Canonical records the premise edges name, and those the fact adds itself.
+fn node_local_roots(
+    premises: &[PremiseEdge],
+    local_roots: &std::collections::BTreeSet<mneme_core::RecordId>,
+) -> std::collections::BTreeSet<mneme_core::RecordId> {
     premises
         .iter()
         .flat_map(|edge| edge.canonical_roots.iter().copied())
+        .chain(local_roots.iter().copied())
         .collect()
 }
 
-/// Premise facts one justification names; a canonical node's premise is its record.
+/// Premise facts one justification names; a canonical leaf names none.
 fn edge_facts(node: &Node) -> impl Iterator<Item = FactRef> + '_ {
-    let is_leaf = node.rule_id == crate::lineage::CANONICAL_RULE_ID;
+    let is_leaf = node.origin == NodeOrigin::Canonical;
     node.premises
         .iter()
         .filter(move |edge| !is_leaf && !edge.absent)
@@ -611,60 +629,78 @@ fn node_sources(node: &Node) -> impl Iterator<Item = crate::SourceKey> + '_ {
         .chain(edges.flat_map(|edge| edge.sources.iter().copied()))
 }
 
-/// `edge` with one premise fact's resolved provenance added.
-fn materialized_edge(edge: PremiseEdge, closure: &crate::lineage::Closure) -> PremiseEdge {
-    PremiseEdge {
-        canonical_roots: edge
-            .canonical_roots
-            .into_iter()
-            .chain(closure.roots.iter().copied())
-            .collect(),
-        sources: edge
-            .sources
-            .into_iter()
-            .chain(closure.sources.iter().copied())
-            .collect(),
-        ..edge
+/// The support graph a hypergraph records: each fact's justifications and
+/// the premise facts they name.
+struct GraphView<'g> {
+    graph: &'g Hypergraph,
+}
+
+impl crate::lineage::LineageGraph for GraphView<'_> {
+    type Slot = FactRef;
+
+    fn visit(&self, slot: &FactRef) -> (crate::lineage::Closure, Vec<FactRef>) {
+        let nodes = self.graph.nodes_for(slot);
+        let local = crate::lineage::Closure {
+            roots: nodes.iter().flat_map(|node| node_roots(node)).collect(),
+            sources: nodes.iter().flat_map(|node| node_sources(node)).collect(),
+        };
+        let successors = nodes.iter().flat_map(|node| edge_facts(node)).collect();
+        (local, successors)
     }
 }
 
-/// `node` with every present fact premise carrying its resolved provenance.
-fn materialized_node<'c, F>(node: Node, closure_of: &F) -> Node
-where
-    F: Fn(&FactRef) -> Option<&'c crate::lineage::Closure>,
-{
-    if node.rule_id == crate::lineage::CANONICAL_RULE_ID {
-        return node;
+type GraphResolver<'g> = crate::lineage::Resolver<GraphView<'g>>;
+
+/// The resolved closure of `fact`. The graph's public reads take no limits,
+/// so the fold is unbounded and cannot run out.
+fn graph_closure(
+    resolver: &mut GraphResolver<'_>,
+    fact: &FactRef,
+) -> Option<std::rc::Rc<crate::lineage::Closure>> {
+    let unbounded = crate::Limits {
+        max_work: u64::MAX,
+        max_time_ms: u128::MAX,
+        ..crate::Limits::default()
+    };
+    let mut meter = crate::lineage::ReadMeter::new(&unbounded, || false);
+    resolver.closure(fact, &mut meter).ok()
+}
+
+/// Every canonical record one justification rests on.
+fn node_environment(
+    resolver: &mut GraphResolver<'_>,
+    node: &Node,
+) -> std::collections::BTreeSet<mneme_core::RecordId> {
+    let mut environment: std::collections::BTreeSet<mneme_core::RecordId> =
+        node_roots(node).collect();
+    for fact in edge_facts(node) {
+        if let Some(closure) = graph_closure(resolver, &fact) {
+            environment.extend(closure.roots.iter().copied());
+        }
     }
-    let premises: Vec<PremiseEdge> = node
-        .premises
-        .into_iter()
-        .map(|edge| {
-            let fact = (edge.predicate.clone(), edge.terms.clone());
-            match (!edge.absent).then(|| closure_of(&fact)).flatten() {
-                Some(closure) => materialized_edge(edge, closure),
-                None => edge,
-            }
-        })
-        .collect();
-    let edges = premises.iter().filter(|edge| !edge.absent);
-    Node {
-        canonical_roots: node
-            .canonical_roots
-            .into_iter()
-            .chain(
-                edges
-                    .clone()
-                    .flat_map(|edge| edge.canonical_roots.iter().copied()),
-            )
-            .collect(),
-        sources: node
-            .sources
-            .into_iter()
-            .chain(edges.flat_map(|edge| edge.sources.iter().copied()))
-            .collect(),
-        premises,
-        ..node
+    environment
+}
+
+/// Project one node with every fact premise resolved transitively.
+fn resolved_derivation(
+    resolver: &mut GraphResolver<'_>,
+    node: &Node,
+    revision: mneme_core::WorkspaceRevisionId,
+    scope: &mneme_core::ScopeId,
+) -> crate::Derivation {
+    let derivation = node.to_derivation(revision, scope);
+    if node.origin == NodeOrigin::Canonical {
+        return derivation;
+    }
+    let resolved = crate::lineage::derivation_with(derivation, |premise| {
+        Ok::<_, std::convert::Infallible>(graph_closure(
+            resolver,
+            &(premise.predicate.clone(), premise.terms.clone()),
+        ))
+    });
+    match resolved {
+        Ok(derivation) => derivation,
+        Err(never) => match never {},
     }
 }
 

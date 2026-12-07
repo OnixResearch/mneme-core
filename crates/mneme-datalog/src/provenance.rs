@@ -435,7 +435,18 @@ fn check_present(
     } else {
         projected
     };
-    let present_supports = crate::lineage::resolved_supports(&build.facts, present_supports);
+    let mut meter = crate::lineage::ReadMeter::new(&build.limits, || {
+        context
+            .cancellation
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    });
+    let facts = build.lineage_facts();
+    let (present_supports, is_unresolved) = match crate::lineage::FactResolver::over(&facts)
+        .resolved_supports((predicate, terms), present_supports.clone(), &mut meter)
+    {
+        Ok(resolved) => (resolved, false),
+        Err(_) => (present_supports, true),
+    };
     Some(MissingExplanation {
         predicate: predicate.to_owned(),
         terms: terms.to_vec(),
@@ -446,8 +457,8 @@ fn check_present(
         present_epistemic: Some(data.epistemic),
         present_supports,
         reasons: Vec::new(),
-        truncated: false,
-        exhaustive: is_deps_complete && !build.limit_reached,
+        truncated: is_unresolved,
+        exhaustive: is_deps_complete && !build.limit_reached && !is_unresolved,
         stale: context.stale,
         requested_revision: context.requested_revision,
         served_revision: build.context.served_revision,
@@ -1136,7 +1147,20 @@ fn check_ground_negative(
     } else {
         projected
     };
-    let blocker_supports = crate::lineage::resolved_supports(&state.build.facts, blocker_supports);
+    let facts = state.build.lineage_facts();
+    let mut meter = crate::lineage::ReadMeter::new(&state.build.limits, || {
+        state
+            .cancellation
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    });
+    let blocker_supports = match crate::lineage::FactResolver::over(&facts).resolved_supports(
+        (&atom.predicate, &terms),
+        blocker_supports.clone(),
+        &mut meter,
+    ) {
+        Ok(resolved) => resolved,
+        Err(_) => blocker_supports,
+    };
     GroundCheck::Failed(blocking_negation_reason(
         rule,
         &atom.predicate,

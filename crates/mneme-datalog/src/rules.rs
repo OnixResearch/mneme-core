@@ -314,6 +314,13 @@ fn predeclare_rule_heads(
         if rule.id.trim().is_empty() {
             diagnostics.push(diag("rule-id", Some(rule.id.clone()), "rule id is empty"));
         }
+        if is_reserved_rule_id(&rule.id) {
+            diagnostics.push(diag(
+                "reserved-rule-id",
+                Some(rule.id.clone()),
+                RESERVED_RULE_ID_MESSAGE,
+            ));
+        }
         if !valid_name(&rule.head.predicate) {
             diagnostics.push(diag(
                 "predicate-name",
@@ -1149,6 +1156,15 @@ fn valid_name(name: &str) -> bool {
     };
     (first.is_ascii_alphabetic() || first == '_')
         && characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+/// Why a bundle rule may not use the canonical support's rule id.
+pub(crate) const RESERVED_RULE_ID_MESSAGE: &str =
+    "rule id \"canonical\" is reserved for canonical base supports";
+
+/// Whether `id` is reserved for supports the engine writes itself.
+pub(crate) fn is_reserved_rule_id(id: &str) -> bool {
+    id.trim() == crate::lineage::CANONICAL_RULE_ID
 }
 
 fn diag(

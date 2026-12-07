@@ -147,7 +147,7 @@ pub(super) fn aggregate_support(
     if merged.is_interval_truncated {
         budget.support_truncated = true;
     }
-    Some(finalize_aggregate_contents(rule, support_ctx, row, merged))
+    finalize_aggregate_contents(rule, support_ctx, budget, row, merged)
 }
 
 struct MergedAggregateSupport {
@@ -218,15 +218,18 @@ fn combine_aggregate_sets(
 fn finalize_aggregate_contents(
     rule: &crate::Rule,
     support_ctx: &SupportContext<'_>,
+    budget: &mut super::Budget<'_>,
     row: &super::AggregateRow,
     mut merged: MergedAggregateSupport,
-) -> super::FactContents {
+) -> Option<super::FactContents> {
     let is_truncated =
         merged.premises.len() > MAX_AGGREGATE_PREMISES || merged.is_interval_truncated;
     let dropped = merged
         .premises
         .split_off(merged.premises.len().min(MAX_AGGREGATE_PREMISES));
-    let kept = dropped_premise_closure(support_ctx, &dropped);
+    // The dropped premises no longer name their facts, so their provenance is
+    // folded once here and kept as the aggregate row's own provenance.
+    let kept = crate::lineage::premises_closure(support_ctx.facts, &dropped, budget).ok()?;
     let temporal_parameters = merged.validity.to_temporal_parameters();
     let support = crate::Derivation {
         rule_id: rule.id.clone(),
@@ -240,7 +243,7 @@ fn finalize_aggregate_contents(
         truncated: is_truncated,
         epistemic: merged.epistemic,
     };
-    super::FactContents {
+    Some(super::FactContents {
         terms: row.head_terms.clone(),
         support,
         sources: kept.sources,
@@ -249,29 +252,11 @@ fn finalize_aggregate_contents(
         vaults: merged.vaults,
         validity: merged.validity,
         epistemic: merged.epistemic,
-    }
+    })
 }
 
 /// Premises an aggregate support keeps before marking itself truncated.
 const MAX_AGGREGATE_PREMISES: usize = 64;
-
-/// Transitive provenance of the premises an aggregate support drops.
-///
-/// The dropped premises no longer name their facts, so their provenance is
-/// folded once here and kept as the aggregate row's own provenance.
-fn dropped_premise_closure(
-    support_ctx: &SupportContext<'_>,
-    dropped: &[crate::Premise],
-) -> crate::lineage::Closure {
-    let mut kept = crate::lineage::Closure::default();
-    for premise in dropped.iter().filter(|premise| !premise.absent) {
-        let closure =
-            crate::lineage::fact_closure(support_ctx.facts, &premise.predicate, &premise.terms);
-        kept.roots.extend(closure.roots);
-        kept.sources.extend(closure.sources);
-    }
-    kept
-}
 
 fn apply_literal_output(
     mut support: PremiseSupport,

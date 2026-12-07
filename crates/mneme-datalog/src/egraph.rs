@@ -2069,6 +2069,18 @@ pub(crate) struct RebuildInput<'a> {
     pub max_supports: usize,
     pub max_intervals: u64,
     pub remaining_steps: u64,
+    /// Called with the rows the round is about to re-key, before it does;
+    /// `false` stops the round as out of budget.
+    pub before_rekey: &'a mut dyn RekeyHook,
+}
+
+/// What a rebuild round does with the rows it is about to re-key.
+pub(crate) trait RekeyHook {
+    fn before_rekey(
+        &mut self,
+        facts: &mut std::collections::BTreeMap<String, crate::engine::FactStore>,
+        rekeyed: &std::collections::BTreeSet<crate::FactRef>,
+    ) -> bool;
 }
 
 /// Owned outputs from one pure congruence-closure rebuild pass.
@@ -2155,19 +2167,92 @@ fn execute_rebuild_pass(input: RebuildInput<'_>, is_unions_dirty: bool) -> Rebui
         };
     }
     let eclasses = cong.eclasses.into_prepared_for_rebuild();
+    let is_unions_dirty = is_unions_dirty || cong.is_merged;
+    let mut facts = input.facts;
+    let rekeyed = rekeyed_rows(&facts, &eclasses, input.lattice_specs, is_unions_dirty);
+    if !rekeyed.is_empty() && !input.before_rekey.before_rekey(&mut facts, &rekeyed) {
+        return RebuildOutput {
+            eclasses,
+            stored_rows: count_stored_rows(&facts),
+            facts,
+            round_deltas: input.round_deltas,
+            changed_predicates: std::collections::BTreeSet::new(),
+            stratum_rebuild_rounds: next_stratum_rounds,
+            steps: cong.steps,
+            is_support_truncated: false,
+            is_timeout: true,
+            is_round_limit_hit: false,
+            is_union_limit_hit: false,
+            outcome: RebuildOutcome::LimitReached,
+        };
+    }
     rebuild_all_predicates(AllPredicatesRebuildInput {
         eclasses,
-        facts: input.facts,
+        facts,
         round_deltas: input.round_deltas,
         lattice_specs: input.lattice_specs,
         next_stratum_rounds,
-        is_unions_dirty: is_unions_dirty || cong.is_merged,
+        is_unions_dirty,
         is_prior_changed: cong.is_merged,
         prior_steps: cong.steps,
         max_supports: input.max_supports,
         max_intervals: input.max_intervals,
         remaining_steps: input.remaining_steps,
     })
+}
+
+/// Every row whose key the coming rebuild pass may move: a plain row whose
+/// terms canonicalize differently, and a lattice row whose key columns move
+/// or whose group folds it together with another row.
+fn rekeyed_rows(
+    facts: &std::collections::BTreeMap<String, crate::engine::FactStore>,
+    eclasses: &EClassTable,
+    lattice_specs: &std::collections::BTreeMap<String, LatticeMerge>,
+    is_unions_dirty: bool,
+) -> std::collections::BTreeSet<crate::FactRef> {
+    let mut rekeyed = std::collections::BTreeSet::new();
+    for (predicate, store) in facts {
+        let keys = match lattice_specs.get(predicate) {
+            Some(spec) => rekeyed_lattice_keys(store, *spec, eclasses),
+            None if is_unions_dirty => store
+                .rows
+                .keys()
+                .filter(|key| eclasses.canonicalize_tuple(key).0 != **key)
+                .collect(),
+            None => Vec::new(),
+        };
+        rekeyed.extend(keys.into_iter().map(|key| (predicate.clone(), key.clone())));
+    }
+    rekeyed
+}
+
+fn rekeyed_lattice_keys<'s>(
+    store: &'s crate::engine::FactStore,
+    spec: LatticeMerge,
+    eclasses: &EClassTable,
+) -> Vec<&'s crate::engine::FactKey> {
+    let Some(col) = slot(spec.column) else {
+        return Vec::new();
+    };
+    let mut grouped = store
+        .rows
+        .keys()
+        .map(|key| {
+            let (group_key, _, is_key_moved) = canonicalize_key_columns(key, col, eclasses);
+            (group_key, is_key_moved, key)
+        })
+        .collect::<Vec<_>>();
+    grouped.sort_by(|left, right| left.0.cmp(&right.0));
+    let moved = grouped
+        .iter()
+        .filter(|(_, is_key_moved, _)| *is_key_moved)
+        .map(|(_, _, key)| *key);
+    let folded = grouped
+        .chunk_by(|left, right| left.0 == right.0)
+        .filter(|members| members.len() > 1)
+        .flatten()
+        .map(|(_, _, key)| *key);
+    moved.chain(folded).collect()
 }
 
 struct AllPredicatesRebuildInput<'a> {
@@ -2836,19 +2921,36 @@ pub(crate) struct RebuildRoundStatus {
     pub is_changed: bool,
 }
 
+/// Copies the provenance of rows about to be re-keyed into the premises that
+/// name them, charging the evaluation budget.
+struct LineageRekeyHook<'b, 'l> {
+    budget: &'b mut crate::engine::Budget<'l>,
+}
+
+impl RekeyHook for LineageRekeyHook<'_, '_> {
+    fn before_rekey(
+        &mut self,
+        facts: &mut std::collections::BTreeMap<String, crate::engine::FactStore>,
+        rekeyed: &std::collections::BTreeSet<crate::FactRef>,
+    ) -> bool {
+        crate::lineage::materialize_rekeyed(facts, rekeyed, self.budget).is_ok()
+    }
+}
+
 pub(crate) fn run_rebuild_round(
     evaluation: &mut crate::engine::Evaluation<'_>,
     prev_delta: std::collections::BTreeMap<String, crate::engine::FactStore>,
     lattice_specs: &std::collections::BTreeMap<String, LatticeMerge>,
     rebuild_rounds: u64,
 ) -> RebuildRoundStatus {
-    // Canonicalization re-keys rows that premises name by their original terms.
-    let (facts, justifications) = crate::lineage::materialized(
-        std::mem::take(&mut evaluation.facts),
-        std::mem::take(&mut evaluation.justifications),
-    );
-    evaluation.facts = facts;
-    evaluation.justifications = justifications;
+    // Canonicalization re-keys rows that premises name by their original
+    // terms; the hook copies those rows' provenance into the premises first.
+    let mut hook = LineageRekeyHook {
+        budget: &mut evaluation.budget,
+    };
+    let remaining_steps = hook.budget.remaining_steps();
+    let max_supports = hook.budget.limits.max_supports_per_fact;
+    let max_intervals = hook.budget.max_intervals_per_fact;
     let r = rebuild_step(RebuildInput {
         eclasses: std::mem::take(&mut evaluation.eclasses),
         facts: std::mem::take(&mut evaluation.facts),
@@ -2857,9 +2959,10 @@ pub(crate) fn run_rebuild_round(
         stratum_rebuild_rounds: rebuild_rounds,
         max_rebuild_rounds: evaluation.egraph_config.max_rebuild_rounds,
         max_unions: evaluation.egraph_config.max_unions,
-        max_supports: evaluation.budget.limits.max_supports_per_fact,
-        max_intervals: evaluation.budget.max_intervals_per_fact,
-        remaining_steps: evaluation.budget.remaining_steps(),
+        max_supports,
+        max_intervals,
+        remaining_steps,
+        before_rekey: &mut hook,
     });
     evaluation.eclasses = r.eclasses;
     evaluation.facts = r.facts;

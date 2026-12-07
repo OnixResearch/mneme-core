@@ -39,6 +39,8 @@ impl FactStore {
 
 pub(crate) struct BuildFacts {
     pub facts: std::collections::BTreeMap<String, FactStore>,
+    /// Rows the `at` instant filtered out of `facts`, kept for provenance.
+    pub hidden_facts: crate::lineage::FactMap,
     pub justifications: crate::JustificationGraph,
     pub negation_semantics: crate::NegationSemantics,
     pub eclasses: crate::egraph::EClassTable,
@@ -352,15 +354,20 @@ fn build_federated_with_config(
     } else {
         evaluate_rules(&mut evaluation, &program.strata);
     }
-    if let Some(at) = evaluation.at
-        && bundle_has_temporal_literals(evaluation.bundle)
-    {
-        filter_facts_at_timestamp(&mut evaluation.facts, at);
+    let at = evaluation
+        .at
+        .filter(|_| bundle_has_temporal_literals(evaluation.bundle));
+    let hidden_facts = match at {
+        Some(at) => filter_facts_at_timestamp(&mut evaluation.facts, at),
+        None => crate::lineage::FactMap::new(),
+    };
+    BuildFacts {
+        hidden_facts,
+        ..finalize_incremental_build_facts(evaluation)
     }
-    finalize_incremental_build_facts(evaluation)
 }
 
-fn bundle_has_temporal_literals(bundle: &crate::RuleBundle) -> bool {
+pub(crate) fn bundle_has_temporal_literals(bundle: &crate::RuleBundle) -> bool {
     bundle.rules.iter().any(rule_has_temporal_literals)
 }
 
@@ -376,17 +383,26 @@ fn rule_has_temporal_literals(rule: &crate::Rule) -> bool {
     })
 }
 
+/// Drop every row not valid at `at` from `facts`, returning the dropped rows.
 fn filter_facts_at_timestamp(
     facts: &mut std::collections::BTreeMap<String, FactStore>,
     at: mneme_core::Timestamp,
-) {
-    for store in facts.values_mut() {
-        store
-            .rows
-            .retain(|_, data| data.validity.contains_timestamp(at));
-        store.indexes.clear();
-        store.tries.clear();
-    }
+) -> crate::lineage::FactMap {
+    facts
+        .iter_mut()
+        .filter_map(|(predicate, store)| {
+            let (kept, dropped): (
+                std::collections::BTreeMap<_, _>,
+                std::collections::BTreeMap<_, _>,
+            ) = std::mem::take(&mut store.rows)
+                .into_iter()
+                .partition(|(_, data)| data.validity.contains_timestamp(at));
+            store.rows = kept;
+            store.indexes.clear();
+            store.tries.clear();
+            (!dropped.is_empty()).then(|| (predicate.clone(), dropped))
+        })
+        .collect()
 }
 
 /// Cached canonical base extents and availability for one pinned REPL session.
@@ -594,6 +610,7 @@ pub(crate) fn finalize_incremental_build_facts(evaluation: Evaluation<'_>) -> Bu
     let status = overall_status(evaluation.budget.status, &coverage);
     BuildFacts {
         facts: evaluation.facts,
+        hidden_facts: crate::lineage::FactMap::new(),
         justifications: evaluation.justifications,
         negation_semantics: evaluation.negation_semantics,
         eclasses: evaluation.eclasses,
@@ -1365,7 +1382,7 @@ fn canonical_support(row: &CanonicalRow<'_>, context: &crate::BuildContext) -> c
     let vaults = std::collections::BTreeSet::from([row.vault_alias.to_owned()]);
     assert_eq!(vaults.len(), 1);
     crate::Derivation {
-        rule_id: "canonical".to_owned(),
+        rule_id: crate::lineage::CANONICAL_RULE_ID.to_owned(),
         rule_version: "1".to_owned(),
         premises: vec![crate::Premise {
             predicate: row.record.kind.symbol().to_owned(),
@@ -1407,9 +1424,11 @@ fn add_fact(evaluation: &mut Evaluation<'_>, predicate: &str, contents: FactCont
         return false;
     }
     if contents.epistemic.is_active() {
-        let _ = evaluation.justifications.intern_derivation(
+        let _ = evaluation.justifications.intern_support(
             (predicate.to_owned(), contents.terms.clone()),
             &contents.support,
+            crate::NodeOrigin::of_record(contents.canonical),
+            &contents.canonical_roots,
         );
     }
     let terms_for_delta = contents.terms.clone();
@@ -1631,6 +1650,7 @@ fn insert_new_fact(store: &mut FactStore, contents: FactContents) {
             supports: vec![support],
             sources,
             truncated: false,
+            origin: crate::NodeOrigin::of_record(canonical),
             canonical,
             canonical_roots,
             vaults,
@@ -4981,6 +5001,7 @@ fn merge_fact_contents(
             supports: vec![support],
             sources,
             truncated: false,
+            origin: crate::NodeOrigin::of_record(canonical),
             canonical,
             canonical_roots,
             vaults,

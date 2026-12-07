@@ -99,7 +99,7 @@ pub use egraph::{
     WeightedCost, is_skolem_eclass_id, skolem_eclass_id,
 };
 pub use justification::{
-    DEFAULT_MAX_JUSTIFICATION_NODES, FactRef, Hypergraph, Node, NodeId, PremiseEdge,
+    DEFAULT_MAX_JUSTIFICATION_NODES, FactRef, Hypergraph, Node, NodeId, NodeOrigin, PremiseEdge,
 };
 pub type JustificationGraph = justification::Hypergraph;
 pub type JustificationNode = justification::Node;
@@ -672,6 +672,9 @@ pub struct Build {
         String,
         std::collections::BTreeMap<Vec<mneme_core::Value>, FactData>,
     >,
+    /// Rows an `at` instant hid from `facts`: never served, but the premises
+    /// of a served row may name them, so provenance still reads them.
+    pub(crate) hidden_facts: lineage::FactMap,
     pub(crate) justifications: JustificationGraph,
     pub(crate) negation_semantics: NegationSemantics,
     pub(crate) eclasses: egraph::EClassTable,
@@ -724,6 +727,14 @@ impl Build {
     /// Bounded content-addressed justification hypergraph for derived and base facts.
     pub fn justifications(&self) -> &JustificationGraph {
         &self.justifications
+    }
+
+    /// Every row provenance may read: the served rows over those `at` hid.
+    pub(crate) fn lineage_facts(&self) -> lineage::Layered<'_> {
+        lineage::Layered {
+            visible: &self.facts,
+            hidden: &self.hidden_facts,
+        }
     }
 
     /// Epistemic negation semantics used to construct this build.
@@ -809,6 +820,9 @@ pub(crate) struct FactData {
     truncated: bool,
     /// The canonical record a base fact came from; `None` for derived facts.
     canonical: Option<mneme_core::RecordId>,
+    /// Whether this row is a canonical leaf or a rule's conclusion; provenance
+    /// folds stop at leaves.
+    origin: NodeOrigin,
     /// Canonical records this row adds itself, under the same rule as `sources`.
     canonical_roots: std::collections::BTreeSet<mneme_core::RecordId>,
     /// Originating vault aliases this fact rests on transitively.
@@ -1152,6 +1166,7 @@ fn assembled_build(
             .into_iter()
             .map(|(predicate, store)| (predicate, store.rows))
             .collect(),
+        hidden_facts: evaluated.hidden_facts,
         justifications: evaluated.justifications,
         negation_semantics: evaluated.negation_semantics,
         eclasses: evaluated.eclasses,
@@ -1695,7 +1710,7 @@ impl<'w> Service<'w> {
         validate_query_arity(build, query)?;
         let coverage = dependency_coverage(build, &query.predicate);
         let rows = matching_query_rows(build, query);
-        let result = query_result(build, query, coverage, rows, requested_revision);
+        let result = query_result(build, query, coverage, rows, requested_revision)?;
         self.query_cache.insert(key, result.clone());
         Ok(result)
     }
@@ -1988,7 +2003,7 @@ pub(crate) fn query_result(
     coverage: Vec<Coverage>,
     mut rows: Vec<QueryRow>,
     requested_revision: mneme_core::WorkspaceRevisionId,
-) -> QueryResult {
+) -> Result<QueryResult, Error> {
     let total = rows.len();
     let limit = if query.limit == 0 {
         build.limits.max_result_rows
@@ -1997,7 +2012,7 @@ pub(crate) fn query_result(
     };
     rows.truncate(limit);
     let is_truncated = total > limit;
-    let rows = lineage::resolved_rows(&build.facts, rows);
+    let rows = resolved_query_rows(build, query, rows)?;
     let is_terminal_failure = matches!(
         build.status,
         ExecutionStatus::Timeout | ExecutionStatus::Cancelled | ExecutionStatus::Failed
@@ -2036,7 +2051,7 @@ pub(crate) fn query_result(
     } else {
         build.status
     };
-    QueryResult {
+    Ok(QueryResult {
         relation: query.predicate.clone(),
         context: build.context.clone(),
         status,
@@ -2057,7 +2072,24 @@ pub(crate) fn query_result(
         served_revision: build.context.served_revision,
         vaults: build.context.vaults.clone(),
         work: build.work,
-    }
+    })
+}
+
+/// `rows` of `query` with every support's provenance resolved under the
+/// build's work and time limits; a read that runs out is refused.
+fn resolved_query_rows(
+    build: &Build,
+    query: &Query,
+    rows: Vec<QueryRow>,
+) -> Result<Vec<QueryRow>, Error> {
+    let mut meter = lineage::ReadMeter::new(&build.limits, || {
+        query
+            .cancellation
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    });
+    lineage::resolved_rows(&build.lineage_facts(), &query.predicate, rows, &mut meter)
+        .map_err(|_| meter.exhausted())
 }
 
 struct LoadedVaultView {
