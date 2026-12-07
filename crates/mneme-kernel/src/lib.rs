@@ -53,6 +53,8 @@ pub mod history_tree;
 pub mod hlc;
 pub mod isolation;
 pub mod lattice;
+#[path = "merklemap.rs"]
+pub mod merkle_map;
 pub mod opinion;
 pub mod publish;
 pub mod purge;

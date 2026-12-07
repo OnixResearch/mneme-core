@@ -3412,6 +3412,121 @@
         "egraph::can_apply_egraph_step"
       ],
       "statement": "(current_rounds max_rounds current_unions max_unions : U64) (h : max_unions.val ≤ current_unions.val) : can_apply_egraph_step current_rounds max_rounds current_unions max_unions = ok false"
+    },
+    {
+      "name": "mneme_kernel.merkle_map.key_level_spec",
+      "file": "MnemeKernelProofs/MerkleMap.lean",
+      "subjects": [
+        "merklemap::key_level"
+      ],
+      "statement": "(key : hashing.Digest) : ∃ l : U32, key_level key = ok l ∧ LevelOf key.hi.val l.val"
+    },
+    {
+      "name": "mneme_kernel.merkle_map.key_level_eq_iff",
+      "file": "MnemeKernelProofs/MerkleMap.lean",
+      "subjects": [
+        "merklemap::key_level"
+      ],
+      "statement": "(key : hashing.Digest) (l : U32) : key_level key = ok l ↔ LevelOf key.hi.val l.val"
+    },
+    {
+      "name": "mneme_kernel.merkle_map.key_level_deterministic",
+      "file": "MnemeKernelProofs/MerkleMap.lean",
+      "subjects": [
+        "merklemap::key_level"
+      ],
+      "statement": "(a b : hashing.Digest) (h : a.hi = b.hi) : key_level a = key_level b"
+    },
+    {
+      "name": "mneme_kernel.merkle_map.verify_node_digest_iff",
+      "file": "MnemeKernelProofs/MerkleMap.lean",
+      "subjects": [
+        "merklemap::verify_node_digest"
+      ],
+      "statement": "(claimed recomputed : hashing.Digest) : ∃ r : Bool, verify_node_digest claimed recomputed = ok r ∧ (r = true ↔ claimed = recomputed)"
+    },
+    {
+      "name": "mneme_kernel.merkle_map.verify_node_spec",
+      "file": "MnemeKernelProofs/MerkleMap.lean",
+      "subjects": [
+        "merklemap::verify_node",
+        "merklemap::verify_node_digest",
+        "merklemap::key_level"
+      ],
+      "statement": "(node : NodeFacts) (entries : Slice NodeEntry) : ∃ v, verify_node node entries = ok v ∧ (v = NodeVerdict.Valid ↔ node.claimed = node.recomputed ∧ NodeCanonical node entries.val) ∧ (v = NodeVerdict.DigestMismatch ↔ node.claimed ≠ node.recomputed) ∧ (v = NodeVerdict.NonCanonical ↔ node.claimed = node.recomputed ∧ ¬ NodeCanonical node entries.val)"
+    },
+    {
+      "name": "mneme_kernel.merkle_map.verify_node_valid_ordered",
+      "file": "MnemeKernelProofs/MerkleMap.lean",
+      "subjects": [
+        "merklemap::verify_node"
+      ],
+      "statement": "(node : NodeFacts) (entries : Slice NodeEntry) (h : verify_node node entries = ok NodeVerdict.Valid) : entries.val.Pairwise (fun a b => KeyBefore a.key b.key) ∧ entries.val.Pairwise (fun a b => a.key ≠ b.key) ∧ ∀ e ∈ entries.val, Above node.low e.key ∧ Below (some e.key) node.high"
+    },
+    {
+      "name": "mneme_kernel.merkle_map.verify_node_valid_levels",
+      "file": "MnemeKernelProofs/MerkleMap.lean",
+      "subjects": [
+        "merklemap::verify_node",
+        "merklemap::key_level"
+      ],
+      "statement": "(node : NodeFacts) (entries : Slice NodeEntry) (h : verify_node node entries = ok NodeVerdict.Valid) : (∀ e ∈ entries.val, key_level e.key = ok node.level) ∧ (∀ p, node.parent_level = some p → p.val = node.level.val + 1) ∧ (node.level.val = 0 → node.right = none ∧ ∀ e ∈ entries.val, e.left = none)"
+    },
+    {
+      "name": "mneme_kernel.merkle_map.verify_node_valid_empty_root",
+      "file": "MnemeKernelProofs/MerkleMap.lean",
+      "subjects": [
+        "merklemap::verify_node"
+      ],
+      "statement": "(node : NodeFacts) (entries : Slice NodeEntry) (h : verify_node node entries = ok NodeVerdict.Valid) (hroot : node.parent_level = none) (hempty : entries.val = []) : node.level.val = 0 ∧ node.right = none"
+    },
+    {
+      "name": "mneme_kernel.merkle_map.locate_key_spec",
+      "file": "MnemeKernelProofs/MerkleMap.lean",
+      "subjects": [
+        "merklemap::locate_key"
+      ],
+      "statement": "(key : hashing.Digest) (entries : Slice NodeEntry) (right : Option hashing.Digest) : locate_key key entries right = ok (lookupSpec key right entries.val)"
+    },
+    {
+      "name": "mneme_kernel.merkle_map.locate_key_found_mem",
+      "file": "MnemeKernelProofs/MerkleMap.lean",
+      "subjects": [
+        "merklemap::locate_key"
+      ],
+      "statement": "(key : hashing.Digest) (entries : Slice NodeEntry) (right : Option hashing.Digest) (v : hashing.Digest) (h : locate_key key entries right = ok (Lookup.Found v)) : ∃ e ∈ entries.val, e.key = key ∧ e.value = v"
+    },
+    {
+      "name": "mneme_kernel.merkle_map.locate_key_found_complete",
+      "file": "MnemeKernelProofs/MerkleMap.lean",
+      "subjects": [
+        "merklemap::locate_key"
+      ],
+      "statement": "(key : hashing.Digest) (entries : Slice NodeEntry) (right : Option hashing.Digest) (hsorted : entries.val.Pairwise (fun a b => KeyBefore a.key b.key)) (e : NodeEntry) (he : e ∈ entries.val) (hk : e.key = key) : locate_key key entries right = ok (Lookup.Found e.value)"
+    },
+    {
+      "name": "mneme_kernel.merkle_map.locate_key_miss_sound",
+      "file": "MnemeKernelProofs/MerkleMap.lean",
+      "subjects": [
+        "merklemap::locate_key"
+      ],
+      "statement": "(key : hashing.Digest) (entries : Slice NodeEntry) (right : Option hashing.Digest) (hsorted : entries.val.Pairwise (fun a b => KeyBefore a.key b.key)) (r : Lookup) (h : locate_key key entries right = ok r) (hmiss : ∀ v, r ≠ Lookup.Found v) : ∀ e ∈ entries.val, e.key ≠ key"
+    },
+    {
+      "name": "mneme_kernel.merkle_map.decide_subtree_diff_spec",
+      "file": "MnemeKernelProofs/MerkleMap.lean",
+      "subjects": [
+        "merklemap::decide_subtree_diff"
+      ],
+      "statement": "(older newer : Option hashing.Digest) : ∃ d, decide_subtree_diff older newer = ok d ∧ (d = SubtreeDiff.Same ↔ older = newer) ∧ (d = SubtreeDiff.Changed ↔ ∃ a b, older = some a ∧ newer = some b ∧ a ≠ b) ∧ (d = SubtreeDiff.Added ↔ older = none ∧ newer ≠ none) ∧ (d = SubtreeDiff.Removed ↔ older ≠ none ∧ newer = none)"
+    },
+    {
+      "name": "mneme_kernel.merkle_map.decide_subtree_diff_skip_iff",
+      "file": "MnemeKernelProofs/MerkleMap.lean",
+      "subjects": [
+        "merklemap::decide_subtree_diff"
+      ],
+      "statement": "(older newer : Option hashing.Digest) : decide_subtree_diff older newer = ok SubtreeDiff.Same ↔ older = newer"
     }
   ]
 }

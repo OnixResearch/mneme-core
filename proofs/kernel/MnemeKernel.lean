@@ -7222,6 +7222,630 @@ def lattice.decide_frontier_merge
         else ok lattice.MergeResolutionVerdict.RefusedMissingDecision
     else ok lattice.MergeResolutionVerdict.RefusedIncompleteParents
 
+/-- [mneme_kernel::merkle_map::LEVEL_BITS]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 25:0-25:26 -/
+@[global_simps, irreducible] def merkle_map.LEVEL_BITS : Std.U32 := 4#u32
+
+/-- [mneme_kernel::merkle_map::MAX_LEVEL]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 28:0-28:30
+    Visibility: public -/
+@[global_simps, irreducible] def merkle_map.MAX_LEVEL : Std.U32 := 32#u32
+
+/-- [mneme_kernel::merkle_map::LEVEL_ONE_LIMIT]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 31:0-31:72 -/
+@[global_simps, irreducible]
+def merkle_map.LEVEL_ONE_LIMIT : Std.U128 :=
+  21267647932558653966460912964485513215#u128
+
+/-- [mneme_kernel::merkle_map::NodeEntry]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 36:0-44:1
+    Visibility: public -/
+structure merkle_map.NodeEntry where
+  key : hashing.Digest
+  value : hashing.Digest
+  left : Option hashing.Digest
+
+/-- [mneme_kernel::merkle_map::{impl core::clone::Clone for mneme_kernel::merkle_map::NodeEntry}::clone]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 34:9-34:14
+    Visibility: public -/
+def merkle_map.NodeEntry.Insts.CoreCloneClone.clone
+  (self : merkle_map.NodeEntry) : Result merkle_map.NodeEntry := do
+  ok self
+
+/-- Trait implementation: [mneme_kernel::merkle_map::{impl core::clone::Clone for mneme_kernel::merkle_map::NodeEntry}]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 34:9-34:14 -/
+@[reducible]
+def merkle_map.NodeEntry.Insts.CoreCloneClone : core.clone.Clone
+  merkle_map.NodeEntry := {
+  clone := merkle_map.NodeEntry.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [mneme_kernel::merkle_map::{impl core::marker::Copy for mneme_kernel::merkle_map::NodeEntry}]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 34:16-34:20 -/
+@[reducible]
+def merkle_map.NodeEntry.Insts.CoreMarkerCopy : core.marker.Copy
+  merkle_map.NodeEntry := {
+  cloneInst := merkle_map.NodeEntry.Insts.CoreCloneClone
+}
+
+/-- [mneme_kernel::merkle_map::NodeFacts]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 49:0-64:1
+    Visibility: public -/
+structure merkle_map.NodeFacts where
+  level : Std.U32
+  parent_level : Option Std.U32
+  low : Option hashing.Digest
+  high : Option hashing.Digest
+  right : Option hashing.Digest
+  claimed : hashing.Digest
+  recomputed : hashing.Digest
+
+/-- [mneme_kernel::merkle_map::{impl core::clone::Clone for mneme_kernel::merkle_map::NodeFacts}::clone]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 47:9-47:14
+    Visibility: public -/
+def merkle_map.NodeFacts.Insts.CoreCloneClone.clone
+  (self : merkle_map.NodeFacts) : Result merkle_map.NodeFacts := do
+  ok self
+
+/-- Trait implementation: [mneme_kernel::merkle_map::{impl core::clone::Clone for mneme_kernel::merkle_map::NodeFacts}]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 47:9-47:14 -/
+@[reducible]
+def merkle_map.NodeFacts.Insts.CoreCloneClone : core.clone.Clone
+  merkle_map.NodeFacts := {
+  clone := merkle_map.NodeFacts.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [mneme_kernel::merkle_map::{impl core::marker::Copy for mneme_kernel::merkle_map::NodeFacts}]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 47:16-47:20 -/
+@[reducible]
+def merkle_map.NodeFacts.Insts.CoreMarkerCopy : core.marker.Copy
+  merkle_map.NodeFacts := {
+  cloneInst := merkle_map.NodeFacts.Insts.CoreCloneClone
+}
+
+/-- [mneme_kernel::merkle_map::NodeVerdict]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 69:0-77:1
+    Visibility: public -/
+@[discriminant isize]
+inductive merkle_map.NodeVerdict where
+| Valid : merkle_map.NodeVerdict
+| DigestMismatch : merkle_map.NodeVerdict
+| NonCanonical : merkle_map.NodeVerdict
+
+/-- [mneme_kernel::merkle_map::{impl core::clone::Clone for mneme_kernel::merkle_map::NodeVerdict}::clone]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 67:9-67:14
+    Visibility: public -/
+def merkle_map.NodeVerdict.Insts.CoreCloneClone.clone
+  (self : merkle_map.NodeVerdict) : Result merkle_map.NodeVerdict := do
+  ok self
+
+/-- Trait implementation: [mneme_kernel::merkle_map::{impl core::clone::Clone for mneme_kernel::merkle_map::NodeVerdict}]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 67:9-67:14 -/
+@[reducible]
+def merkle_map.NodeVerdict.Insts.CoreCloneClone : core.clone.Clone
+  merkle_map.NodeVerdict := {
+  clone := merkle_map.NodeVerdict.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [mneme_kernel::merkle_map::{impl core::marker::Copy for mneme_kernel::merkle_map::NodeVerdict}]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 67:16-67:20 -/
+@[reducible]
+def merkle_map.NodeVerdict.Insts.CoreMarkerCopy : core.marker.Copy
+  merkle_map.NodeVerdict := {
+  cloneInst := merkle_map.NodeVerdict.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [mneme_kernel::merkle_map::{impl core::marker::StructuralPartialEq for mneme_kernel::merkle_map::NodeVerdict}]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 67:22-67:31 -/
+@[reducible]
+def merkle_map.NodeVerdict.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq merkle_map.NodeVerdict := {
+}
+
+/-- [mneme_kernel::merkle_map::{impl core::cmp::PartialEq<mneme_kernel::merkle_map::NodeVerdict> for mneme_kernel::merkle_map::NodeVerdict}::eq]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 67:22-67:31
+    Visibility: public -/
+def merkle_map.NodeVerdict.Insts.CoreCmpPartialEqNodeVerdict.eq
+  (self : merkle_map.NodeVerdict) (other : merkle_map.NodeVerdict) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [mneme_kernel::merkle_map::{impl core::cmp::PartialEq<mneme_kernel::merkle_map::NodeVerdict> for mneme_kernel::merkle_map::NodeVerdict}]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 67:22-67:31 -/
+@[reducible]
+impl_def merkle_map.NodeVerdict.Insts.CoreCmpPartialEqNodeVerdict :
+  core.cmp.PartialEq merkle_map.NodeVerdict merkle_map.NodeVerdict := {
+  eq := merkle_map.NodeVerdict.Insts.CoreCmpPartialEqNodeVerdict.eq
+  ne := core.cmp.PartialEq.ne.trait_default
+    merkle_map.NodeVerdict.Insts.CoreCmpPartialEqNodeVerdict
+}
+
+/-- [mneme_kernel::merkle_map::{impl core::cmp::Eq for mneme_kernel::merkle_map::NodeVerdict}::assert_fields_are_eq]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 67:33-67:35
+    Visibility: public -/
+def merkle_map.NodeVerdict.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : merkle_map.NodeVerdict) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [mneme_kernel::merkle_map::{impl core::cmp::Eq for mneme_kernel::merkle_map::NodeVerdict}]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 67:33-67:35 -/
+@[reducible]
+def merkle_map.NodeVerdict.Insts.CoreCmpEq : core.cmp.Eq merkle_map.NodeVerdict
+  := {
+  partialEqInst := merkle_map.NodeVerdict.Insts.CoreCmpPartialEqNodeVerdict
+  assert_fields_are_eq :=
+    merkle_map.NodeVerdict.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [mneme_kernel::merkle_map::Lookup]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 82:0-89:1
+    Visibility: public -/
+@[discriminant isize]
+inductive merkle_map.Lookup where
+| Found : hashing.Digest → merkle_map.Lookup
+| Descend : hashing.Digest → merkle_map.Lookup
+| Absent : merkle_map.Lookup
+
+/-- [mneme_kernel::merkle_map::{impl core::clone::Clone for mneme_kernel::merkle_map::Lookup}::clone]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 80:9-80:14
+    Visibility: public -/
+def merkle_map.Lookup.Insts.CoreCloneClone.clone
+  (self : merkle_map.Lookup) : Result merkle_map.Lookup := do
+  ok self
+
+/-- Trait implementation: [mneme_kernel::merkle_map::{impl core::clone::Clone for mneme_kernel::merkle_map::Lookup}]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 80:9-80:14 -/
+@[reducible]
+def merkle_map.Lookup.Insts.CoreCloneClone : core.clone.Clone merkle_map.Lookup
+  := {
+  clone := merkle_map.Lookup.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [mneme_kernel::merkle_map::{impl core::marker::Copy for mneme_kernel::merkle_map::Lookup}]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 80:16-80:20 -/
+@[reducible]
+def merkle_map.Lookup.Insts.CoreMarkerCopy : core.marker.Copy merkle_map.Lookup
+  := {
+  cloneInst := merkle_map.Lookup.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [mneme_kernel::merkle_map::{impl core::marker::StructuralPartialEq for mneme_kernel::merkle_map::Lookup}]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 80:22-80:31 -/
+@[reducible]
+def merkle_map.Lookup.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq merkle_map.Lookup := {
+}
+
+/-- [mneme_kernel::merkle_map::{impl core::cmp::PartialEq<mneme_kernel::merkle_map::Lookup> for mneme_kernel::merkle_map::Lookup}::eq]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 80:22-80:31
+    Visibility: public -/
+def merkle_map.Lookup.Insts.CoreCmpPartialEqLookup.eq
+  (self : merkle_map.Lookup) (other : merkle_map.Lookup) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | merkle_map.Lookup.Found __self_0 =>
+      match other with
+      | merkle_map.Lookup.Found __arg1_0 =>
+        hashing.Digest.Insts.CoreCmpPartialEqDigest.eq __self_0 __arg1_0
+      | merkle_map.Lookup.Descend _ => ok true
+      | merkle_map.Lookup.Absent => ok true
+    | merkle_map.Lookup.Descend __self_0 =>
+      match other with
+      | merkle_map.Lookup.Found _ => ok true
+      | merkle_map.Lookup.Descend __arg1_0 =>
+        hashing.Digest.Insts.CoreCmpPartialEqDigest.eq __self_0 __arg1_0
+      | merkle_map.Lookup.Absent => ok true
+    | merkle_map.Lookup.Absent => ok true
+  else ok false
+
+/-- Trait implementation: [mneme_kernel::merkle_map::{impl core::cmp::PartialEq<mneme_kernel::merkle_map::Lookup> for mneme_kernel::merkle_map::Lookup}]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 80:22-80:31 -/
+@[reducible]
+impl_def merkle_map.Lookup.Insts.CoreCmpPartialEqLookup : core.cmp.PartialEq
+  merkle_map.Lookup merkle_map.Lookup := {
+  eq := merkle_map.Lookup.Insts.CoreCmpPartialEqLookup.eq
+  ne := core.cmp.PartialEq.ne.trait_default
+    merkle_map.Lookup.Insts.CoreCmpPartialEqLookup
+}
+
+/-- [mneme_kernel::merkle_map::{impl core::cmp::Eq for mneme_kernel::merkle_map::Lookup}::assert_fields_are_eq]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 80:33-80:35
+    Visibility: public -/
+def merkle_map.Lookup.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : merkle_map.Lookup) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [mneme_kernel::merkle_map::{impl core::cmp::Eq for mneme_kernel::merkle_map::Lookup}]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 80:33-80:35 -/
+@[reducible]
+def merkle_map.Lookup.Insts.CoreCmpEq : core.cmp.Eq merkle_map.Lookup := {
+  partialEqInst := merkle_map.Lookup.Insts.CoreCmpPartialEqLookup
+  assert_fields_are_eq :=
+    merkle_map.Lookup.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [mneme_kernel::merkle_map::SubtreeDiff]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 94:0-103:1
+    Visibility: public -/
+@[discriminant isize]
+inductive merkle_map.SubtreeDiff where
+| Same : merkle_map.SubtreeDiff
+| Added : merkle_map.SubtreeDiff
+| Removed : merkle_map.SubtreeDiff
+| Changed : merkle_map.SubtreeDiff
+
+/-- [mneme_kernel::merkle_map::{impl core::clone::Clone for mneme_kernel::merkle_map::SubtreeDiff}::clone]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 92:9-92:14
+    Visibility: public -/
+def merkle_map.SubtreeDiff.Insts.CoreCloneClone.clone
+  (self : merkle_map.SubtreeDiff) : Result merkle_map.SubtreeDiff := do
+  ok self
+
+/-- Trait implementation: [mneme_kernel::merkle_map::{impl core::clone::Clone for mneme_kernel::merkle_map::SubtreeDiff}]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 92:9-92:14 -/
+@[reducible]
+def merkle_map.SubtreeDiff.Insts.CoreCloneClone : core.clone.Clone
+  merkle_map.SubtreeDiff := {
+  clone := merkle_map.SubtreeDiff.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [mneme_kernel::merkle_map::{impl core::marker::Copy for mneme_kernel::merkle_map::SubtreeDiff}]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 92:16-92:20 -/
+@[reducible]
+def merkle_map.SubtreeDiff.Insts.CoreMarkerCopy : core.marker.Copy
+  merkle_map.SubtreeDiff := {
+  cloneInst := merkle_map.SubtreeDiff.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [mneme_kernel::merkle_map::{impl core::marker::StructuralPartialEq for mneme_kernel::merkle_map::SubtreeDiff}]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 92:22-92:31 -/
+@[reducible]
+def merkle_map.SubtreeDiff.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq merkle_map.SubtreeDiff := {
+}
+
+/-- [mneme_kernel::merkle_map::{impl core::cmp::PartialEq<mneme_kernel::merkle_map::SubtreeDiff> for mneme_kernel::merkle_map::SubtreeDiff}::eq]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 92:22-92:31
+    Visibility: public -/
+def merkle_map.SubtreeDiff.Insts.CoreCmpPartialEqSubtreeDiff.eq
+  (self : merkle_map.SubtreeDiff) (other : merkle_map.SubtreeDiff) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [mneme_kernel::merkle_map::{impl core::cmp::PartialEq<mneme_kernel::merkle_map::SubtreeDiff> for mneme_kernel::merkle_map::SubtreeDiff}]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 92:22-92:31 -/
+@[reducible]
+impl_def merkle_map.SubtreeDiff.Insts.CoreCmpPartialEqSubtreeDiff :
+  core.cmp.PartialEq merkle_map.SubtreeDiff merkle_map.SubtreeDiff := {
+  eq := merkle_map.SubtreeDiff.Insts.CoreCmpPartialEqSubtreeDiff.eq
+  ne := core.cmp.PartialEq.ne.trait_default
+    merkle_map.SubtreeDiff.Insts.CoreCmpPartialEqSubtreeDiff
+}
+
+/-- [mneme_kernel::merkle_map::{impl core::cmp::Eq for mneme_kernel::merkle_map::SubtreeDiff}::assert_fields_are_eq]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 92:33-92:35
+    Visibility: public -/
+def merkle_map.SubtreeDiff.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : merkle_map.SubtreeDiff) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [mneme_kernel::merkle_map::{impl core::cmp::Eq for mneme_kernel::merkle_map::SubtreeDiff}]
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 92:33-92:35 -/
+@[reducible]
+def merkle_map.SubtreeDiff.Insts.CoreCmpEq : core.cmp.Eq merkle_map.SubtreeDiff
+  := {
+  partialEqInst := merkle_map.SubtreeDiff.Insts.CoreCmpPartialEqSubtreeDiff
+  assert_fields_are_eq :=
+    merkle_map.SubtreeDiff.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [mneme_kernel::merkle_map::key_level]: loop body 0:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 111:4-114:5
+    Visibility: public -/
+@[rust_loop_body]
+def merkle_map.key_level_loop.body
+  (key : hashing.Digest) (level : Std.U32) (limit : Std.U128) :
+  Result (ControlFlow (Std.U32 × Std.U128) Std.U32)
+  := do
+  if level < merkle_map.MAX_LEVEL
+  then
+    if key.hi <= limit
+    then
+      let level1 ← lift (core.num.U32.saturating_add level 1#u32)
+      let limit1 ← limit >>> merkle_map.LEVEL_BITS
+      ok (cont (level1, limit1))
+    else ok (done level)
+  else ok (done level)
+
+/-- [mneme_kernel::merkle_map::key_level]: loop 0:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 111:4-114:5
+    Visibility: public -/
+@[rust_loop]
+def merkle_map.key_level_loop
+  (key : hashing.Digest) (level : Std.U32) (limit : Std.U128) :
+  Result Std.U32
+  := do
+  loop
+    (fun (level1, limit1) => merkle_map.key_level_loop.body key level1 limit1)
+    (level, limit)
+
+/-- [mneme_kernel::merkle_map::key_level]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 107:0-116:1
+    Visibility: public -/
+@[reducible]
+def merkle_map.key_level (key : hashing.Digest) : Result Std.U32 := do
+  merkle_map.key_level_loop key 0#u32 merkle_map.LEVEL_ONE_LIMIT
+
+/-- [mneme_kernel::merkle_map::key_before]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 119:0-125:1 -/
+def merkle_map.key_before
+  (left : hashing.Digest) (right : hashing.Digest) : Result Bool := do
+  if left.hi = right.hi
+  then ok (left.lo < right.lo)
+  else ok (left.hi < right.hi)
+
+/-- [mneme_kernel::merkle_map::is_above]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 128:0-133:1 -/
+def merkle_map.is_above
+  (bound : Option hashing.Digest) (key : hashing.Digest) : Result Bool := do
+  match bound with
+  | none => ok true
+  | some floor => merkle_map.key_before floor key
+
+/-- [mneme_kernel::merkle_map::is_below]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 136:0-144:1 -/
+def merkle_map.is_below
+  (last : Option hashing.Digest) (bound : Option hashing.Digest) :
+  Result Bool
+  := do
+  match last with
+  | none => ok true
+  | some found =>
+    match bound with
+    | none => ok true
+    | some ceiling => merkle_map.key_before found ceiling
+
+/-- [mneme_kernel::merkle_map::is_child_allowed]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 147:0-152:1 -/
+def merkle_map.is_child_allowed
+  (level : Std.U32) (child : Option hashing.Digest) : Result Bool := do
+  match child with
+  | none => ok true
+  | some _ => ok (level > 0#u32)
+
+/-- [mneme_kernel::merkle_map::entry_fits]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 155:0-160:1 -/
+def merkle_map.entry_fits
+  (level : Std.U32) (prev : Option hashing.Digest)
+  (entry : merkle_map.NodeEntry) :
+  Result Bool
+  := do
+  let i ← merkle_map.key_level entry.key
+  let is_ascending ← merkle_map.is_above prev entry.key
+  let is_shaped ← merkle_map.is_child_allowed level entry.left
+  if i = level
+  then if is_ascending
+       then ok is_shaped
+       else ok false
+  else ok false
+
+/-- [mneme_kernel::merkle_map::scan_entries]: loop body 0:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 171:4-176:5 -/
+@[rust_loop_body]
+def merkle_map.scan_entries_loop.body
+  (level : Std.U32) (entries : Slice merkle_map.NodeEntry)
+  (last : Option hashing.Digest) (is_fit : Bool) (index : Std.Usize) :
+  Result (ControlFlow ((Option hashing.Digest) × Bool × Std.Usize) (Bool ×
+    (Option hashing.Digest)))
+  := do
+  let i := Slice.len entries
+  if index < i
+  then
+    if is_fit
+    then
+      let entry ← Slice.index_usize entries index
+      let is_fit1 ← merkle_map.entry_fits level last entry
+      let index1 ← lift (core.num.Usize.saturating_add index 1#usize)
+      ok (cont (some entry.key, is_fit1, index1))
+    else ok (done (false, last))
+  else ok (done (is_fit, last))
+
+/-- [mneme_kernel::merkle_map::scan_entries]: loop 0:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 171:4-176:5 -/
+@[rust_loop]
+def merkle_map.scan_entries_loop
+  (level : Std.U32) (entries : Slice merkle_map.NodeEntry)
+  (last : Option hashing.Digest) (is_fit : Bool) (index : Std.Usize) :
+  Result (Bool × (Option hashing.Digest))
+  := do
+  loop
+    (fun (last1, is_fit1, index1) => merkle_map.scan_entries_loop.body level
+      entries last1 is_fit1 index1)
+    (last, is_fit, index)
+
+/-- [mneme_kernel::merkle_map::scan_entries]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 163:0-178:1 -/
+@[reducible]
+def merkle_map.scan_entries
+  (level : Std.U32) (low : Option hashing.Digest)
+  (entries : Slice merkle_map.NodeEntry) :
+  Result (Bool × (Option hashing.Digest))
+  := do
+  merkle_map.scan_entries_loop level entries low true 0#usize
+
+/-- [mneme_kernel::merkle_map::is_level_step]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 181:0-186:1 -/
+def merkle_map.is_level_step
+  (level : Std.U32) (parent_level : Option Std.U32) : Result Bool := do
+  match parent_level with
+  | none => ok true
+  | some above =>
+    let i ← lift (core.num.U32.saturating_sub above level)
+    ok (i = 1#u32)
+
+/-- [mneme_kernel::merkle_map::is_occupied]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 190:0-196:1 -/
+def merkle_map.is_occupied
+  (node : merkle_map.NodeFacts) (has_entries : Bool) : Result Bool := do
+  match node.parent_level with
+  | none =>
+    match node.right with
+    | none => if has_entries
+              then ok true
+              else ok (node.level = 0#u32)
+    | some _ => ok has_entries
+  | some _ =>
+    match node.right with
+    | none => ok has_entries
+    | some _ => ok true
+
+/-- [mneme_kernel::merkle_map::is_canonical_node]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 199:0-207:1 -/
+def merkle_map.is_canonical_node
+  (node : merkle_map.NodeFacts) (entries : Slice merkle_map.NodeEntry) :
+  Result Bool
+  := do
+  let (is_fit, last) ← merkle_map.scan_entries node.level node.low entries
+  let is_bounded ← merkle_map.is_below last node.high
+  let is_right_allowed ← merkle_map.is_child_allowed node.level node.right
+  let is_stepped ← merkle_map.is_level_step node.level node.parent_level
+  let b ← core.slice.Slice.is_empty entries
+  let is_filled ← merkle_map.is_occupied node (¬ b)
+  if is_fit
+  then
+    if is_bounded
+    then
+      if is_right_allowed
+      then if is_stepped
+           then ok is_filled
+           else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- [mneme_kernel::merkle_map::verify_node_digest]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 210:0-215:1
+    Visibility: public -/
+def merkle_map.verify_node_digest
+  (claimed : hashing.Digest) (recomputed : hashing.Digest) : Result Bool := do
+  hashing.digest_eq claimed recomputed
+
+/-- [mneme_kernel::merkle_map::verify_node]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 218:0-226:1
+    Visibility: public -/
+def merkle_map.verify_node
+  (node : merkle_map.NodeFacts) (entries : Slice merkle_map.NodeEntry) :
+  Result merkle_map.NodeVerdict
+  := do
+  let b ← merkle_map.verify_node_digest node.claimed node.recomputed
+  if b
+  then
+    let b1 ← merkle_map.is_canonical_node node entries
+    if b1
+    then ok merkle_map.NodeVerdict.Valid
+    else ok merkle_map.NodeVerdict.NonCanonical
+  else ok merkle_map.NodeVerdict.DigestMismatch
+
+/-- [mneme_kernel::merkle_map::child_step]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 229:0-234:1 -/
+def merkle_map.child_step
+  (child : Option hashing.Digest) : Result merkle_map.Lookup := do
+  match child with
+  | none => ok merkle_map.Lookup.Absent
+  | some root => ok (merkle_map.Lookup.Descend root)
+
+/-- [mneme_kernel::merkle_map::entry_step]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 237:0-243:1 -/
+def merkle_map.entry_step
+  (key : hashing.Digest) (entry : merkle_map.NodeEntry) :
+  Result merkle_map.Lookup
+  := do
+  let b ← hashing.digest_eq entry.key key
+  if b
+  then ok (merkle_map.Lookup.Found entry.value)
+  else merkle_map.child_step entry.left
+
+/-- [mneme_kernel::merkle_map::locate_key]: loop body 0:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 255:4-262:5
+    Visibility: public -/
+@[rust_loop_body]
+def merkle_map.locate_key_loop.body
+  (key : hashing.Digest) (entries : Slice merkle_map.NodeEntry)
+  (outcome : merkle_map.Lookup) (is_searching : Bool) (index : Std.Usize) :
+  Result (ControlFlow (merkle_map.Lookup × Bool × Std.Usize)
+    merkle_map.Lookup)
+  := do
+  let i := Slice.len entries
+  if index < i
+  then
+    if is_searching
+    then
+      let entry ← Slice.index_usize entries index
+      let b ← merkle_map.key_before entry.key key
+      let outcome1 ←
+        if b
+        then ok outcome
+        else merkle_map.entry_step key entry
+      let index1 ← lift (core.num.Usize.saturating_add index 1#usize)
+      ok (cont (outcome1, b, index1))
+    else ok (done outcome)
+  else ok (done outcome)
+
+/-- [mneme_kernel::merkle_map::locate_key]: loop 0:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 255:4-262:5
+    Visibility: public -/
+@[rust_loop]
+def merkle_map.locate_key_loop
+  (key : hashing.Digest) (entries : Slice merkle_map.NodeEntry)
+  (outcome : merkle_map.Lookup) (is_searching : Bool) (index : Std.Usize) :
+  Result merkle_map.Lookup
+  := do
+  loop
+    (fun (outcome1, is_searching1, index1) => merkle_map.locate_key_loop.body
+      key entries outcome1 is_searching1 index1)
+    (outcome, is_searching, index)
+
+/-- [mneme_kernel::merkle_map::locate_key]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 247:0-264:1
+    Visibility: public -/
+def merkle_map.locate_key
+  (key : hashing.Digest) (entries : Slice merkle_map.NodeEntry)
+  (right : Option hashing.Digest) :
+  Result merkle_map.Lookup
+  := do
+  let outcome ← merkle_map.child_step right
+  merkle_map.locate_key_loop key entries outcome true 0#usize
+
+/-- [mneme_kernel::merkle_map::decide_subtree_diff]:
+    Source: 'crates/mneme-kernel/src/merklemap.rs', lines 267:0-283:1
+    Visibility: public -/
+def merkle_map.decide_subtree_diff
+  (older : Option hashing.Digest) (newer : Option hashing.Digest) :
+  Result merkle_map.SubtreeDiff
+  := do
+  match older with
+  | none =>
+    match newer with
+    | none => ok merkle_map.SubtreeDiff.Same
+    | some _ => ok merkle_map.SubtreeDiff.Added
+  | some before =>
+    match newer with
+    | none => ok merkle_map.SubtreeDiff.Removed
+    | some after =>
+      let b ← hashing.digest_eq before after
+      if b
+      then ok merkle_map.SubtreeDiff.Same
+      else ok merkle_map.SubtreeDiff.Changed
+
 /-- [mneme_kernel::opinion::PRIOR_WEIGHT]
     Source: 'crates/mneme-kernel/src/opinion.rs', lines 19:0-19:33
     Visibility: public -/
