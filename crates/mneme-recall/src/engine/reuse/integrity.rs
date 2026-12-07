@@ -17,11 +17,19 @@
 //! identity of that scope's key file and the content of its write-ahead log,
 //! and it is served only while that identity is unchanged.
 //!
+//! A view watches every scope present in its snapshot, whatever its caller is
+//! authorized for. The store addresses blobs by plaintext digest, so identical
+//! bytes committed first in an encrypted scope and then in a plaintext one
+//! leave the plaintext record backed by the encrypted scope's frame; a
+//! puncture in a scope the caller cannot see then erases text it is served.
+//! The snapshot is also verified whole when it is loaded, so an erased blob in
+//! any of its scopes changes what a fresh load answers.
+//!
 //! A load cannot know which scopes its snapshot reveals until it has read it,
 //! so the stamp taken before a load is a census of every key file in
 //! `keytree/`, found by its `.db` name alone; a revealed scope whose key file
-//! existed then is compared with its own earlier identity, so an unchanged
-//! scope settles the first load and a key file removed during it is seen.
+//! existed then is compared with its own earlier identity, and a key file
+//! removed during the load is seen.
 //!
 //! Each key file is a write-ahead-logged SQLite database. A puncture either
 //! rewrites the key file or leaves its frames in the `-wal` sibling, so the
@@ -30,8 +38,8 @@
 //! file, so an absent and an empty log are the same empty log, and `-shm`,
 //! which holds only the readers' lock index and no key data, is never read;
 //! the census never lists either sibling, so a reader's transient sidecars
-//! never move it. A served view watches only its own scopes, so a commit into
-//! another encrypted scope leaves the identity it is checked against unchanged.
+//! never move it. A served view is checked against the key files of its
+//! snapshot's scopes alone, so a scope outside its snapshot never moves it.
 // Octet structural exception: domain-qualified names and macro-only imports are intentional
 
 /// The retained source digests a view requires, with each declared length.
