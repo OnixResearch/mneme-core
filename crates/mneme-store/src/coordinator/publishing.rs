@@ -53,14 +53,19 @@ impl super::Workspace {
         Ok(outcomes)
     }
 
-    /// Startup recovery: remove orphans, verify the current manifest, and
-    /// resume pending publication intents.
+    /// Startup recovery: remove orphans and working temporaries, check the
+    /// head's identity, and resume pending publication intents.
     ///
     /// The orphan sweep reads the ledger's blob set and deletes files inside one
     /// immediate transaction, so it cannot interleave with a commit between that
-    /// commit's blob staging and its own ledger write. The verification re-hashes
-    /// every payload from disk: recovery exists to observe corruption this handle
-    /// may already have decoded from a good copy.
+    /// commit's blob staging and its own ledger write.
+    ///
+    /// The work is proportional to pending state, never to the vault: no record
+    /// payload is read. Each payload is still hashed on its first read in the
+    /// process and refused there when it fails, and
+    /// [`super::Workspace::scrub_workspace`] checks every payload in the
+    /// background, reports damaged digests and the records that need them, and
+    /// repairs the derived metadata projection.
     pub fn recover(&mut self) -> crate::error::Result<super::RecoveryReport> {
         let (staged, orphan_blobs) = {
             // The exclusive lock is held across the sweep, so no commit is
@@ -76,8 +81,7 @@ impl super::Workspace {
             removed
         };
         let temporaries = crate::payload::cleanup_working_temporaries(&self.root)?;
-        let snapshot = self.snapshot_from_disk()?;
-        self.rebuild_metadata_projection(&snapshot)?;
+        let revision = self.require_head_identity()?;
         let publications = self.publish_pending()?;
         #[cfg(feature = "trace-spec")]
         if let Ok(orphans_removed) = u64::try_from(orphan_blobs) {
@@ -87,9 +91,32 @@ impl super::Workspace {
             staged_files_removed: staged,
             orphan_blobs_removed: orphan_blobs,
             working_temporaries_removed: temporaries,
-            revision: snapshot.revision,
+            revision,
             publications,
         })
+    }
+
+    /// The current revision, after checking that the head the ledger names is a
+    /// committed revision row at the recorded sequence.
+    fn require_head_identity(&self) -> crate::error::Result<mneme_core::WorkspaceRevisionId> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let revision = super::revision_from_blob(&super::meta_blob(
+            &transaction,
+            super::META_CURRENT_REVISION,
+        )?)?;
+        let sequence = super::meta_u64(&transaction, super::META_CURRENT_SEQUENCE)?;
+        let row = super::require_revision_row(&transaction, revision)?;
+        transaction.commit()?;
+        if row.sequence != sequence {
+            return Err(crate::error::Failure::Integrity {
+                revision,
+                reason: format!(
+                    "head revision is committed at sequence {} but the ledger records {sequence}",
+                    row.sequence
+                ),
+            });
+        }
+        Ok(revision)
     }
 
     pub(super) fn publish_intent(

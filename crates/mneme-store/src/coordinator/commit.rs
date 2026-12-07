@@ -407,7 +407,15 @@ impl super::Workspace {
     /// blob for presence at its recorded length, the commit hashes every blob it
     /// stages, and the commit transaction re-checks presence once more before the
     /// rows that require them are written.
+    ///
+    /// A full snapshot of the current revision that a read already verified is
+    /// reused instead: it was hashed (not only sized) and every payload it served
+    /// still has its verified file identity, so the commit performs no full
+    /// build of its prior revision.
     fn prior_snapshot_for_commit(&self) -> crate::error::Result<super::Snapshot> {
+        if let Some(snapshot) = self.reusable_current_snapshot()? {
+            return Ok(snapshot);
+        }
         let revision = self.current_revision()?;
         let row = super::revision_row_by_id(&self.connection, revision)?.ok_or_else(|| {
             crate::error::Failure::Integrity {

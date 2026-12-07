@@ -1497,8 +1497,13 @@ fn verify_workspace_catches_chunk_dict_corruption_stray_outboards_and_projection
         full_drift.issues
     );
 
-    // Recover rebuilds metadata projection -> verify returns healthy.
-    ws.recover().expect("recover projection");
+    // The scrub rebuilds the metadata projection -> verify returns healthy.
+    let scrubbed = ws
+        .scrub_workspace(&mneme_store::ScrubControl::new(), &mut |_| {})
+        .expect("scrub")
+        .into_report()
+        .expect("completed scrub");
+    assert!(scrubbed.is_projection_repaired);
     let repaired =
         mneme_store::verify_workspace(dir.path(), mneme_store::VerifyMode::Full).expect("verify");
     assert!(repaired.is_healthy(), "issues: {:?}", repaired.issues);

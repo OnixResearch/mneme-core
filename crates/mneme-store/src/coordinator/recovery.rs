@@ -255,6 +255,78 @@ impl super::Workspace {
         let bindings = current_source_bindings(connection, &self.root, revision, self.facts())?;
         Ok(bindings.states)
     }
+
+    /// The current source states of the sources `records` retain bytes for.
+    ///
+    /// It answers [`Self::source_states_in`] for those records only: each
+    /// record's current source revision is looked up by identity at the head, so
+    /// an on-demand read pays for the sources it serves, not for every source.
+    pub(super) fn source_states_of_in(
+        &self,
+        connection: &rusqlite::Connection,
+        records: &[mneme_core::RecordEnvelope],
+    ) -> crate::error::Result<std::collections::BTreeMap<mneme_core::RecordId, super::SourcePresence>>
+    {
+        let wanted = records
+            .iter()
+            .filter(|record| super::validation::retained_source_digest(record).is_some())
+            .map(|record| record.record_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        if wanted.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        let current = super::meta_blob(connection, super::META_CURRENT_REVISION)?;
+        let revision = super::revision_from_blob(&current)?;
+        let row = super::require_revision_row(connection, revision)?;
+        let forgotten = super::sweep::forgotten_suppressions_in(connection)?;
+        let mut statement = connection.prepare_cached(
+            "SELECT r.revision_id, r.envelope_digest
+             FROM record_membership m
+             JOIN records r ON r.record_id = m.record_id AND r.revision_id = m.revision_id
+             WHERE m.record_id = ?1
+               AND m.first_sequence <= ?2
+               AND (m.last_sequence IS NULL OR m.last_sequence >= ?2)
+               AND r.kind = 'source-revision'",
+        )?;
+        let sequence = super::db_i64(row.sequence, "sequence")?;
+        let bound = wanted.len();
+        let mut states = std::collections::BTreeMap::new();
+        for record_id in wanted {
+            let mut rows =
+                statement.query(rusqlite::params![record_id.as_bytes().as_slice(), sequence])?;
+            while let Some(found) = rows.next()? {
+                let revision_bytes = found.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
+                let revision_id = super::revision_id_from_blob(revision_bytes, revision)?;
+                if forgotten.matches(record_id, revision_id) {
+                    continue;
+                }
+                let envelope_digest = found.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
+                let algorithm = super::blob_algorithm(connection, envelope_digest)?;
+                let digest = super::digest_with(
+                    envelope_digest,
+                    algorithm.symbol(),
+                    "preserves-canonical-binary-v1",
+                    "full-record",
+                    revision,
+                )?;
+                let facts = source_envelope_facts(&self.root, digest, self.facts());
+                // One state per wanted source identity; a concurrent frontier
+                // overwrites its own key, so the map never outgrows the request.
+                if states.len() > bound {
+                    return Err(source_state_bound_exceeded());
+                }
+                states.insert(record_id, facts.presence);
+            }
+        }
+        Ok(states)
+    }
+}
+
+/// The refusal for a source state index that outgrew the request it answers.
+fn source_state_bound_exceeded() -> crate::error::Failure {
+    crate::error::Failure::UnsupportedLayout(
+        "source state index exceeds its requested bound".to_owned(),
+    )
 }
 
 /// Record the offered suppressions, purge every derived location and report the

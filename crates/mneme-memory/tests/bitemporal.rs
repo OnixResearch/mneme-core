@@ -414,3 +414,39 @@ fn bitemporal_diff_distinguishes_world_evolution_from_retroactive_correction() {
         mneme_memory::View::bitemporal_diff(&view_a, &view_c, disjoint_window).expect("empty");
     assert!(diff_empty.changes.is_empty());
 }
+
+#[test]
+fn a_requested_view_context_loads_only_the_requested_history() {
+    let (_temp, workspace) = common::setup();
+    let snapshot = workspace.snapshot().expect("snapshot");
+    let before_full = workspace.read_trace().records_loaded;
+    let full = mneme_memory::view_context(&workspace, &snapshot).expect("full context");
+    let full_loads = workspace
+        .read_trace()
+        .records_loaded
+        .saturating_sub(before_full);
+
+    let requested = std::collections::BTreeSet::from([common::SOURCE_ID]);
+    let before_partial = workspace.read_trace().records_loaded;
+    let partial = mneme_memory::ViewContext::for_records(&workspace, &snapshot, &requested)
+        .expect("partial context");
+    let partial_loads = workspace
+        .read_trace()
+        .records_loaded
+        .saturating_sub(before_partial);
+
+    let expected = full
+        .history
+        .iter()
+        .filter(|((record, _), _)| *record == common::SOURCE_ID)
+        .map(|(key, record)| (*key, record.clone()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert!(!expected.is_empty());
+    assert_eq!(partial.history, expected);
+    assert!(partial.revision_sequences.contains_key(&snapshot.revision));
+    assert_eq!(
+        partial_loads, 1,
+        "only the requested record's history is loaded"
+    );
+    assert!(full_loads > partial_loads);
+}

@@ -301,12 +301,11 @@ pub fn import(
         },
         fingerprint,
     )?;
-    let snapshot = workspace.snapshot_at(outcome.revision, Some(outcome.eligibility_generation))?;
-    let pin = if snapshot
-        .records
-        .iter()
-        .any(|record| record.record_id == source_id)
-    {
+    // Membership alone answers whether our record committed; no payload loads.
+    let is_committed_here = workspace
+        .snapshot_handle(outcome.revision, Some(outcome.eligibility_generation))?
+        .contains(source_id);
+    let pin = if is_committed_here {
         crate::SourcePin {
             source: source_id,
             revision: source_revision,
@@ -316,7 +315,7 @@ pub fn import(
         // replay lookup. Return its committed pin, not our unused random IDs.
         replayed_pin(workspace, &request.scope, digest, &outcome)?
     };
-    workspace.recheck(&snapshot)?;
+    workspace.recheck_generation(outcome.eligibility_generation)?;
     Ok(Imported {
         pin,
         digest,
@@ -425,7 +424,12 @@ pub fn load_decoded(
         None => workspace.current_revision()?,
     };
     let snapshot = workspace.snapshot_at(revision, None)?;
-    let context = mneme_memory::view_context(workspace, &snapshot)?;
+    // Only the pinned source's retained history is loaded.
+    let context = mneme_memory::ViewContext::for_records(
+        workspace,
+        &snapshot,
+        &std::collections::BTreeSet::from([pin.source]),
+    )?;
     let suppressions = workspace.active_suppressions()?;
     let view = mneme_memory::View::with_retention(
         snapshot.clone(),

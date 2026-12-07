@@ -20,8 +20,16 @@
 //! fails as an integrity error and a rewritten one is re-read and fails its
 //! digest check. The residual limit is in-place corruption that preserves both
 //! length and modification time: the warm cache keeps serving the bytes it
-//! verified, and only a handle that has not read the record, or recovery, sees
-//! that corruption.
+//! verified, and only a handle that has not read the record, or
+//! [`Workspace::scrub_workspace`], sees that corruption.
+//!
+//! The verified state of a whole revision (membership, manifest check, snapshot
+//! index and, once built, the full snapshot) is cached the same way, keyed by
+//! revision, eligibility generation and the ledger's custody state, so reading
+//! an unchanged revision again builds nothing; a [`SnapshotHandle`] serves single
+//! records, kinds and ranges from it on demand. Startup recovery reads no
+//! payload: each payload is hashed on its first read in the process, and the
+//! cancellable scrub checks the rest.
 //!
 //! A handle opened with [`Workspace::open_with_cache`] reads and records these
 //! facts in a [`SharedRecordCache`] instead of in its own cache, so every handle
@@ -38,7 +46,7 @@
 //! identity or the ledger's recorded length differs. Its residual limit is the
 //! one the record cache states: an in-place rewrite that preserves both length
 //! and modification time is not detected by the verified fact, so only a handle
-//! that has not verified that source, and [`Workspace::recover`], report it. Any
+//! that has not verified that source, and [`Workspace::scrub_workspace`], report it. Any
 //! read that returns source bytes still hashes exactly the bytes it returns.
 
 // Octet structural exception: domain-qualified names and macro-only imports are intentional
@@ -56,6 +64,7 @@ mod index;
 mod jobs;
 pub(crate) mod merkle;
 mod publishing;
+mod reads;
 mod recovery;
 mod sweep;
 #[cfg(test)]
@@ -71,6 +80,7 @@ pub use merkle::{
     ConsistencyProof, HistoryTreeDb, HistoryTreeHead, InclusionProof, digest_to_kernel,
     hash_history_interior, hash_history_leaf,
 };
+pub use reads::{CustodyGuard, CustodyState, ReadTrace, ScanBudget, SnapshotHandle};
 mod validation;
 
 /// The ledger file name inside a workspace root.
@@ -134,24 +144,18 @@ type MembershipEntry = (Vec<u8>, Vec<u8>, String, Vec<u8>, Vec<u8>, Vec<u8>);
 /// before anything is decoded. A handle's decode cache is keyed by the
 /// content-addressed envelope digest the ledger records, so a hit is the value
 /// the ledger names; one metadata call confirms the blob still has the identity
-/// it had when it was verified, and recovery deliberately ignores the cache.
+/// it had when it was verified. A full re-hash of every payload, ignoring every
+/// cache, is the job of [`Workspace::scrub_workspace`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PayloadCheck {
     /// Reuse this handle's verified decode cache, hashing on a miss.
     Cached,
-    /// Re-hash every payload from disk and neither read nor fill the cache.
-    FromDisk,
     /// Require presence and the recorded length only; the commit path re-hashes
     /// every blob it stages and checks inherited ones for presence and length.
     Presence,
 }
 
 impl PayloadCheck {
-    /// Whether this mode may serve and remember decoded payloads.
-    const fn caches(self) -> bool {
-        !matches!(self, PayloadCheck::FromDisk)
-    }
-
     /// Whether this mode needs each blob's recorded length from the ledger
     /// instead of hashing the bytes it reads.
     const fn needs_ledger_lengths(self) -> bool {
@@ -297,7 +301,8 @@ enum FactKey {
 /// The residual limit is in-place corruption that preserves both length and
 /// modification time: such a file keeps the identity a warm handle recorded, so
 /// the warm cache keeps serving the bytes it verified. A handle that has not read
-/// the record or the source, and [`Workspace::recover`], report that corruption.
+/// the record or the source, and [`Workspace::scrub_workspace`], report that
+/// corruption.
 #[derive(Default)]
 struct RecordCache {
     entries: std::collections::BTreeMap<mneme_core::ContentDigest, CachedRecord>,
@@ -313,6 +318,9 @@ struct RecordCache {
     /// The ledger is the authority: a barrier committed by another handle is
     /// observed here before an entry from an older generation can be served.
     generation: Option<u64>,
+    /// Verified per-revision states, keyed by the generation and custody state
+    /// they were verified under and cleared with every other fact.
+    revisions: reads::RevisionCache,
 }
 
 impl RecordCache {
@@ -329,12 +337,18 @@ impl RecordCache {
     /// Drop every entry that was verified under a different erasure generation.
     fn align_generation(&mut self, generation: u64) {
         if self.generation != Some(generation) {
-            self.entries.clear();
-            self.sources.clear();
-            self.order.clear();
-            self.encoded_bytes = 0;
+            self.clear_facts();
             self.generation = Some(generation);
         }
+    }
+
+    /// Drop every verified fact, keeping the generation they were bound to.
+    fn clear_facts(&mut self) {
+        self.entries.clear();
+        self.sources.clear();
+        self.order.clear();
+        self.revisions.clear();
+        self.encoded_bytes = 0;
     }
 
     /// Remember one verified record envelope, evicting the oldest entries that
@@ -390,6 +404,9 @@ impl RecordCache {
 
     /// Forget one entry, e.g. because its payload was purged.
     fn remove(&mut self, digest: mneme_core::ContentDigest) {
+        // A cached revision that served this payload must not be reused
+        // without it, so full snapshots are dropped with it.
+        self.revisions.forget_snapshots();
         if let Some(entry) = self.entries.remove(&digest) {
             self.encoded_bytes = self.encoded_bytes.saturating_sub(entry.encoded_bytes);
             self.order
@@ -399,6 +416,7 @@ impl RecordCache {
 
     /// Forget one retained-source fact, e.g. because its bytes were purged.
     fn remove_source(&mut self, digest: mneme_core::ContentDigest) {
+        self.revisions.forget_snapshots();
         if self.sources.remove(&digest).is_some() {
             self.order
                 .retain(|(_, key)| *key != FactKey::Source(digest));
@@ -549,9 +567,12 @@ impl SharedRecordCache {
 /// handles. Every operation has the same bounds, the same file-identity check and
 /// the same generation invalidation on both paths.
 #[derive(Clone, Copy)]
-enum FactAccess<'a> {
-    Private(&'a std::cell::RefCell<RecordCache>),
-    Shared(&'a SharedRecordCache),
+struct FactAccess<'a> {
+    /// The process-wide cache, when the handle shares one; it is then the only
+    /// cache the handle reads and fills.
+    shared: Option<&'a SharedRecordCache>,
+    /// The handle's own cache, used only when it shares none.
+    private: &'a std::cell::RefCell<RecordCache>,
 }
 
 /// The verified-fact access one handle's two cache fields describe.
@@ -563,19 +584,24 @@ fn facts_from<'a>(
     shared: &'a Option<SharedRecordCache>,
     records: &'a std::cell::RefCell<RecordCache>,
 ) -> FactAccess<'a> {
-    match shared {
-        Some(shared) => FactAccess::Shared(shared),
-        None => FactAccess::Private(records),
+    FactAccess {
+        shared: shared.as_ref(),
+        private: records,
     }
 }
 
 impl FactAccess<'_> {
+    /// Run one operation on the cache this access names.
+    fn with<R>(self, action: impl FnOnce(&mut RecordCache) -> R) -> R {
+        match self.shared {
+            Some(shared) => shared.with(action),
+            None => action(&mut self.private.borrow_mut()),
+        }
+    }
+
     /// Drop every fact that was verified under a different erasure generation.
     fn align(self, generation: u64) {
-        match self {
-            FactAccess::Private(cache) => cache.borrow_mut().align_generation(generation),
-            FactAccess::Shared(shared) => shared.with(|cache| cache.align_generation(generation)),
-        }
+        self.with(|cache| cache.align_generation(generation));
     }
 
     /// The verified decode for one digest, when the blob still names the
@@ -590,10 +616,7 @@ impl FactAccess<'_> {
         root: &std::path::Path,
         digest: mneme_core::ContentDigest,
     ) -> Option<(mneme_core::RecordEnvelope, mneme_core::ContentDigest)> {
-        let recorded = match self {
-            FactAccess::Private(cache) => recorded_entry(&cache.borrow(), digest),
-            FactAccess::Shared(shared) => shared.with(|cache| recorded_entry(cache, digest)),
-        }?;
+        let recorded = self.with(|cache| recorded_entry(cache, digest))?;
         if blob_file_identity(root, digest) == Some(recorded.2) {
             return Some((recorded.0, recorded.1));
         }
@@ -610,24 +633,12 @@ impl FactAccess<'_> {
         encoded_bytes: usize,
         file: FileIdentity,
     ) {
-        match self {
-            FactAccess::Private(cache) => {
-                cache
-                    .borrow_mut()
-                    .insert(digest, record, payload_digest, encoded_bytes, file);
-            }
-            FactAccess::Shared(shared) => shared.with(|cache| {
-                cache.insert(digest, record, payload_digest, encoded_bytes, file);
-            }),
-        }
+        self.with(|cache| cache.insert(digest, record, payload_digest, encoded_bytes, file));
     }
 
     /// Forget one verified record envelope.
     fn forget_envelope(self, digest: mneme_core::ContentDigest) {
-        match self {
-            FactAccess::Private(cache) => cache.borrow_mut().remove(digest),
-            FactAccess::Shared(shared) => shared.with(|cache| cache.remove(digest)),
-        }
+        self.with(|cache| cache.remove(digest));
     }
 
     /// Whether this cache already hashed one retained source's bytes at the
@@ -642,11 +653,7 @@ impl FactAccess<'_> {
         digest: mneme_core::ContentDigest,
         byte_length: u64,
     ) -> bool {
-        let recorded = match self {
-            FactAccess::Private(cache) => cache.borrow().source(digest),
-            FactAccess::Shared(shared) => shared.with(|cache| cache.source(digest)),
-        };
-        let Some(fact) = recorded else {
+        let Some(fact) = self.with(|cache| cache.source(digest)) else {
             return false;
         };
         if fact.byte_length == byte_length && blob_file_identity(root, digest) == Some(fact.file) {
@@ -658,22 +665,68 @@ impl FactAccess<'_> {
 
     /// Remember that one retained source's bytes were verified at this identity.
     fn store_source(self, digest: mneme_core::ContentDigest, byte_length: u64, file: FileIdentity) {
-        match self {
-            FactAccess::Private(cache) => {
-                cache.borrow_mut().insert_source(digest, byte_length, file);
-            }
-            FactAccess::Shared(shared) => {
-                shared.with(|cache| cache.insert_source(digest, byte_length, file));
-            }
-        }
+        self.with(|cache| cache.insert_source(digest, byte_length, file));
     }
 
     /// Forget one verified retained-source fact.
     fn forget_source(self, digest: mneme_core::ContentDigest) {
-        match self {
-            FactAccess::Private(cache) => cache.borrow_mut().remove_source(digest),
-            FactAccess::Shared(shared) => shared.with(|cache| cache.remove_source(digest)),
-        }
+        self.with(|cache| cache.remove_source(digest));
+    }
+
+    /// Whether the record blob at `digest` still has the identity its verified
+    /// decode recorded; one metadata call and no content read or clone.
+    fn envelope_identity_holds(
+        self,
+        root: &std::path::Path,
+        digest: mneme_core::ContentDigest,
+    ) -> bool {
+        let recorded = self.with(|cache| cache.get(digest).map(|entry| entry.file));
+        recorded.is_some_and(|file| blob_file_identity(root, digest) == Some(file))
+    }
+
+    /// Run one operation on the verified-revision cache.
+    fn revisions<R>(self, action: impl FnOnce(&mut reads::RevisionCache) -> R) -> R {
+        self.with(|cache| action(&mut cache.revisions))
+    }
+
+    fn cached_membership(
+        self,
+        key: &reads::RevisionKey,
+    ) -> Option<std::sync::Arc<reads::VerifiedRevision>> {
+        self.revisions(|revisions| revisions.membership(key))
+    }
+
+    fn store_membership(
+        self,
+        key: reads::RevisionKey,
+        membership: std::sync::Arc<reads::VerifiedRevision>,
+    ) {
+        self.revisions(|revisions| revisions.store_membership(key, membership));
+    }
+
+    fn cached_snapshot(
+        self,
+        key: &reads::RevisionKey,
+    ) -> Option<std::sync::Arc<reads::CachedSnapshot>> {
+        self.revisions(|revisions| revisions.snapshot(key))
+    }
+
+    fn store_snapshot(
+        self,
+        key: reads::RevisionKey,
+        snapshot: std::sync::Arc<reads::CachedSnapshot>,
+    ) {
+        self.revisions(|revisions| revisions.store_snapshot(key, snapshot));
+    }
+
+    fn forget_snapshot(self, key: &reads::RevisionKey) {
+        self.revisions(|revisions| revisions.forget_snapshot(key));
+    }
+
+    /// Drop every verified fact, so each payload is hashed again on its next
+    /// read.
+    fn forget_all(self) {
+        self.with(RecordCache::clear_facts);
     }
 }
 
@@ -934,6 +987,17 @@ CREATE TABLE IF NOT EXISTS revision_blob_changes (
     change TEXT NOT NULL,
     PRIMARY KEY (revision_sequence, digest)
 );
+"#;
+
+/// Indexes added to the membership representation after its format marker.
+///
+/// A revision delta selects the intervals that closed inside a sequence window;
+/// led by `last_sequence`, this index answers that range without scanning the
+/// whole membership history. Creating it is idempotent, so every writable open
+/// adds it, both to a new ledger and to one written before it existed.
+const MEMBERSHIP_INDEX_DDL: &str = r#"
+CREATE INDEX IF NOT EXISTS record_membership_closed
+    ON record_membership(last_sequence, first_sequence) WHERE last_sequence IS NOT NULL;
 "#;
 
 const RETENTION_DDL: &str = r#"
@@ -1288,6 +1352,8 @@ pub struct Workspace {
     hlc_last: std::cell::Cell<mneme_kernel::hlc::HybridTimestamp>,
     /// Maximum permitted HLC physical clock skew in nanoseconds.
     hlc_max_skew_ns: i64,
+    /// Read work this handle performed, for stage traces and tests.
+    trace: std::cell::Cell<reads::ReadTrace>,
 }
 
 impl std::fmt::Debug for Workspace {
@@ -1610,6 +1676,7 @@ impl Workspace {
         // is refused untouched, so the open fails closed instead of serving
         // unverified membership.
         history::migrate_membership_format(&mut connection)?;
+        connection.execute_batch(MEMBERSHIP_INDEX_DDL)?;
         index::migrate_metadata_projection(&root, &mut connection)?;
         merkle::ensure_history_tree(&mut connection)?;
         // A restore that was interrupted before its ledger was applied leaves
@@ -1643,6 +1710,7 @@ impl Workspace {
             is_read_only: false,
             hlc_last: std::cell::Cell::new(hlc_last),
             hlc_max_skew_ns: mneme_kernel::hlc::DEFAULT_MAX_SKEW_NS,
+            trace: std::cell::Cell::new(reads::ReadTrace::default()),
         })
     }
 
@@ -1785,6 +1853,7 @@ impl Workspace {
             is_read_only: true,
             hlc_last: std::cell::Cell::new(hlc_last),
             hlc_max_skew_ns: mneme_kernel::hlc::DEFAULT_MAX_SKEW_NS,
+            trace: std::cell::Cell::new(reads::ReadTrace::default()),
         })
     }
 
@@ -1939,18 +2008,25 @@ impl Workspace {
     /// fail closed.
     ///
     /// The pending marker is written to the ledger in one transaction before
-    /// this handle is returned, so a restart cannot clear it.
+    /// this handle is returned, so a restart cannot clear it. The exclusive
+    /// workspace lock is held while it is written, so a reader holding the
+    /// shared lock through [`Workspace::eligibility_guard`] or
+    /// [`Workspace::custody_guard`] either finishes first or observes the
+    /// durable marker.
     pub fn open_restored(
         root: impl AsRef<std::path::Path>,
         config: WorkspaceConfig,
     ) -> crate::error::Result<Self> {
         let mut workspace = Self::open(root, config)?;
+        let guard = workspace.exclusive_sweep_lock()?;
         let transaction = workspace
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         set_meta(&transaction, META_RESTORE_PENDING, b"1")?;
         transaction.commit()?;
+        drop(guard);
         workspace.is_restore_required = true;
+        workspace.facts().forget_all();
         #[cfg(feature = "trace-spec")]
         if let Ok(generation) = workspace.eligibility_generation() {
             crate::trace::emit(crate::trace::Event::RestorePendingSet { generation });
@@ -2114,12 +2190,14 @@ impl Workspace {
 
     /// Recheck a pinned snapshot against the current generation.
     pub fn recheck(&self, snapshot: &Snapshot) -> crate::error::Result<()> {
+        self.recheck_generation(snapshot.eligibility_generation)
+    }
+
+    /// Recheck a pinned eligibility generation against the current one.
+    pub fn recheck_generation(&self, pinned: u64) -> crate::error::Result<()> {
         let current = self.eligibility_generation()?;
-        if current != snapshot.eligibility_generation {
-            return Err(crate::error::Failure::BarrierAdvanced {
-                pinned: snapshot.eligibility_generation,
-                current,
-            });
+        if current != pinned {
+            return Err(crate::error::Failure::BarrierAdvanced { pinned, current });
         }
         Ok(())
     }
@@ -2405,6 +2483,14 @@ impl Workspace {
 
     /// Read a pinned snapshot, requiring a matching eligibility generation.
     ///
+    /// The verified state of a revision is built once per revision, eligibility
+    /// generation and custody state and then reused by every handle that shares
+    /// the cache: re-reading an unchanged revision performs no full build. A
+    /// reuse reads the generation and custody state from the ledger, refuses a
+    /// pending restore, and confirms with one metadata call per payload that
+    /// every record blob and required source still has the identity it was
+    /// verified with; any difference falls back to a full load.
+    ///
     /// Each record envelope is read once per handle while its blob is unchanged.
     /// A payload this handle already decoded and verified is served from its
     /// decode cache only while the blob file still has the length, modification
@@ -2413,7 +2499,7 @@ impl Workspace {
     /// failure; a rewritten one has a different identity, so it is read again and
     /// fails its digest check. In-place corruption that preserves both length and
     /// modification time is detected by a handle that has not read the record and
-    /// by [`Workspace::recover`], not by the warm cache. A retained source whose
+    /// by [`Workspace::scrub_workspace`], not by the warm cache. A retained source whose
     /// bytes this handle verified is confirmed by one metadata call instead of a
     /// content read, under the same identity and generation rules.
     ///
@@ -2424,24 +2510,6 @@ impl Workspace {
         &self,
         revision: mneme_core::WorkspaceRevisionId,
         pinned_generation: Option<u64>,
-    ) -> crate::error::Result<Snapshot> {
-        self.snapshot_checked(revision, pinned_generation, PayloadCheck::Cached)
-    }
-
-    /// Read the current snapshot with every record payload re-hashed from disk.
-    ///
-    /// Recovery must observe a corrupted payload even when this handle already
-    /// decoded it, so it never consults the decode cache.
-    fn snapshot_from_disk(&self) -> crate::error::Result<Snapshot> {
-        let revision = self.current_revision()?;
-        self.snapshot_checked(revision, None, PayloadCheck::FromDisk)
-    }
-
-    fn snapshot_checked(
-        &self,
-        revision: mneme_core::WorkspaceRevisionId,
-        pinned_generation: Option<u64>,
-        check: PayloadCheck,
     ) -> crate::error::Result<Snapshot> {
         self.require_restore_suppression()?;
         let row = revision_row_by_id(&self.connection, revision)?.ok_or_else(|| {
@@ -2460,7 +2528,7 @@ impl Workspace {
             });
         }
         let snapshot = self
-            .load_snapshot_checked(row, generation, check)
+            .load_snapshot_checked(row, generation)
             .map_err(|error| self.explain_barrier(error, generation))?;
         let after = self.eligibility_generation()?;
         if after != generation {
@@ -2516,14 +2584,18 @@ impl Workspace {
         }
     }
 
+    /// Load one snapshot's record set and retained sources from one ledger state.
+    ///
+    /// Every statement runs on one read transaction, so the load takes the WAL
+    /// read lock once and sees one committed revision from its first statement
+    /// to its last.
     fn load_snapshot_checked(
         &self,
         row: RevisionRow,
         generation: u64,
-        check: PayloadCheck,
     ) -> crate::error::Result<Snapshot> {
         let transaction = self.connection.unchecked_transaction()?;
-        let loaded = self.load_snapshot_in(&transaction, &row, generation, check);
+        let loaded = self.cached_snapshot_in(&transaction, &row, generation);
         match loaded {
             Ok(snapshot) => {
                 transaction.commit()?;
@@ -2538,39 +2610,6 @@ impl Workspace {
         }
     }
 
-    /// Load one snapshot's record set and retained sources from one ledger state.
-    ///
-    /// Every statement runs on the caller's read transaction, so the load takes
-    /// the WAL read lock once and sees one committed revision from its first
-    /// statement to its last. Source bytes are the only payloads verified here
-    /// that `load_records` did not already cover: every live record payload was
-    /// verified there, while a historical manifest may name a blob that only a
-    /// forgotten record or an authorized pruned source referenced.
-    fn load_snapshot_in(
-        &self,
-        connection: &rusqlite::Connection,
-        row: &RevisionRow,
-        generation: u64,
-        check: PayloadCheck,
-    ) -> crate::error::Result<Snapshot> {
-        let snapshot = self.build_snapshot_in(connection, row, generation, check)?;
-        // A blob that is only referenced by a forgotten record or by an
-        // authorized pruned source need not remain on disk, so only the sources
-        // a visible record still retains are required.
-        let current_sources = self.source_states_in(connection)?;
-        let wanted = required_source_digests(&snapshot.records, &current_sources);
-        if wanted.is_empty() {
-            return Ok(snapshot);
-        }
-        let keys = wanted
-            .iter()
-            .map(|digest| *digest.as_bytes())
-            .collect::<std::collections::BTreeSet<_>>();
-        let blob_lengths = publishing::blob_lengths_for(connection, &keys)?;
-        self.verify_snapshot_sources(&wanted, &blob_lengths, generation, snapshot.revision)?;
-        Ok(snapshot)
-    }
-
     /// Build one pinned snapshot inside a single read transaction.
     fn build_snapshot(
         &self,
@@ -2580,6 +2619,7 @@ impl Workspace {
     ) -> crate::error::Result<Snapshot> {
         let transaction = self.connection.unchecked_transaction()?;
         let built = self.build_snapshot_in(&transaction, row, generation, check);
+        self.count(|trace| trace.snapshot_builds = trace.snapshot_builds.saturating_add(1));
         match built {
             Ok(snapshot) => {
                 transaction.commit()?;
@@ -2619,7 +2659,11 @@ impl Workspace {
         // membership row that was added, removed or left open by corruption
         // cannot match it.
         reconstructed_manifest(connection, row, manifest_records)?;
-        let index = snapshot_index(connection, &records, revision, row.sequence, &forgotten)?;
+        let frontier = records
+            .iter()
+            .map(|record| (record.record_id, record.kind, record.revision_id))
+            .collect::<Vec<_>>();
+        let index = snapshot_index(connection, &frontier, revision, row.sequence, &forgotten)?;
         Ok(Snapshot {
             revision,
             sequence: row.sequence,
@@ -2708,22 +2752,13 @@ impl Workspace {
         for entry in &rows {
             let (record_id, revision_id, kind) = membership_record(entry, revision)?;
             let (_, _, _, envelope_digest, payload_digest, full_digest) = entry;
-            if manifest_records
-                .insert(
-                    (record_id, revision_id),
-                    crate::catalog::ManifestRecord {
-                        record_id,
-                        revision_id,
-                        kind,
-                    },
-                )
-                .is_some()
-            {
-                return Err(crate::error::Failure::Integrity {
-                    revision,
-                    reason: "snapshot membership repeats one record revision".to_owned(),
-                });
-            }
+            insert_manifest_record(
+                &mut manifest_records,
+                record_id,
+                revision_id,
+                kind,
+                revision,
+            )?;
             if forgotten.matches(record_id, revision_id) {
                 continue;
             }
@@ -2770,6 +2805,7 @@ impl Workspace {
             generation,
             lengths,
         } = input;
+        self.count(|trace| trace.records_loaded = trace.records_loaded.saturating_add(1));
         let algorithm = digest_32(full_digest)
             .ok()
             .and_then(|key| lengths.get(&key).map(|entry| entry.0.algorithm()))
@@ -2803,28 +2839,20 @@ impl Workspace {
             kind,
             full_digest,
         };
-        if let Some(cached) =
-            self.cached_envelope(digest, &identity, payload_digest, revision, check)?
-        {
+        if let Some(cached) = self.cached_envelope(digest, &identity, payload_digest, revision)? {
             return Ok(cached);
         }
-        let identity_before = if check.caches() {
-            blob_file_identity(&self.root, digest)
-        } else {
-            None
-        };
+        let identity_before = blob_file_identity(&self.root, digest);
         let bytes = self.read_envelope_bytes(digest, check, lengths, generation, revision)?;
         let record = decode_envelope(&bytes, digest, revision)?;
         require_envelope_identity(&identity, &record, digest, payload_digest, revision)?;
-        if check.caches() {
-            self.remember_envelope(
-                digest,
-                &record,
-                payload_digest,
-                identity_before,
-                bytes.len(),
-            );
-        }
+        self.remember_envelope(
+            digest,
+            &record,
+            payload_digest,
+            identity_before,
+            bytes.len(),
+        );
         Ok(record)
     }
 
@@ -2855,19 +2883,13 @@ impl Workspace {
     /// This handle's decoded copy of one record envelope, when the identity the
     /// ledger row records is the identity the entry was verified with and the
     /// blob file still has the identity it had when the bytes were verified.
-    ///
-    /// A load mode that re-reads from disk never consults or fills the cache.
     fn cached_envelope(
         &self,
         digest: mneme_core::ContentDigest,
         identity: &EnvelopeIdentity<'_>,
         payload_digest: mneme_core::ContentDigest,
         revision: mneme_core::WorkspaceRevisionId,
-        check: PayloadCheck,
     ) -> crate::error::Result<Option<mneme_core::RecordEnvelope>> {
-        if !check.caches() {
-            return Ok(None);
-        }
         let recorded = self.facts().recorded_envelope(&self.root, digest);
         let Some((record, cached_payload_digest)) = recorded else {
             return Ok(None);
@@ -2899,19 +2921,16 @@ impl Workspace {
         generation: u64,
         revision: mneme_core::WorkspaceRevisionId,
     ) -> crate::error::Result<Vec<u8>> {
-        let read = match check {
-            PayloadCheck::FromDisk | PayloadCheck::Cached => {
-                crate::payload::read(&self.root, digest)
-            }
-            PayloadCheck::Presence => {
-                let Some((_, length, _, _)) = lengths.get(digest.as_bytes()).copied() else {
-                    return Err(crate::error::Failure::Integrity {
-                        revision,
-                        reason: format!("record blob {digest} has no ledger entry"),
-                    });
-                };
-                crate::payload::read_with_length(&self.root, digest, length)
-            }
+        let read = if check.needs_ledger_lengths() {
+            let Some((_, length, _, _)) = lengths.get(digest.as_bytes()).copied() else {
+                return Err(crate::error::Failure::Integrity {
+                    revision,
+                    reason: format!("record blob {digest} has no ledger entry"),
+                });
+            };
+            crate::payload::read_with_length(&self.root, digest, length)
+        } else {
+            crate::payload::read(&self.root, digest)
         };
         read.map_err(|error| {
             if matches!(&error, crate::error::Failure::MissingBlob { .. })
@@ -3944,19 +3963,19 @@ fn required_source_digests(
 /// contains contributes nothing.
 fn snapshot_index(
     connection: &rusqlite::Connection,
-    records: &[mneme_core::RecordEnvelope],
+    frontier: &[(
+        mneme_core::RecordId,
+        mneme_core::RecordKind,
+        mneme_core::RevisionId,
+    )],
     revision: mneme_core::WorkspaceRevisionId,
     sequence: u64,
     forgotten: &sweep::ForgottenSuppressions,
 ) -> crate::error::Result<mneme_core::SnapshotIndex> {
     let mut index = mneme_core::SnapshotIndex::new();
-    for record in records {
-        index.add_frontier_revision(
-            record.record_id,
-            record.kind,
-            record.revision_id,
-            &std::collections::BTreeSet::new(),
-        );
+    let no_parents = std::collections::BTreeSet::new();
+    for (record_id, kind, revision_id) in frontier {
+        index.add_frontier_revision(*record_id, *kind, *revision_id, &no_parents);
     }
     let sequence = db_i64(sequence, "revision sequence")?;
     let mut statement = connection.prepare_cached(
@@ -4689,24 +4708,38 @@ fn manifest_record_set(
     let mut records = std::collections::BTreeMap::new();
     for entry in membership_entries(connection, sequence, None)? {
         let (record_id, revision_id, kind) = membership_record(&entry, revision)?;
-        if records
-            .insert(
-                (record_id, revision_id),
-                crate::catalog::ManifestRecord {
-                    record_id,
-                    revision_id,
-                    kind,
-                },
-            )
-            .is_some()
-        {
-            return Err(crate::error::Failure::Integrity {
-                revision,
-                reason: "snapshot membership repeats one record revision".to_owned(),
-            });
-        }
+        insert_manifest_record(&mut records, record_id, revision_id, kind, revision)?;
     }
     Ok(records.into_values().collect())
+}
+
+/// Add one membership row's record identity to a manifest's record set,
+/// refusing a membership that repeats a record revision.
+fn insert_manifest_record(
+    records: &mut std::collections::BTreeMap<
+        (mneme_core::RecordId, mneme_core::RevisionId),
+        crate::catalog::ManifestRecord,
+    >,
+    record_id: mneme_core::RecordId,
+    revision_id: mneme_core::RevisionId,
+    kind: mneme_core::RecordKind,
+    revision: mneme_core::WorkspaceRevisionId,
+) -> crate::error::Result<()> {
+    let manifest_record = crate::catalog::ManifestRecord {
+        record_id,
+        revision_id,
+        kind,
+    };
+    if records
+        .insert((record_id, revision_id), manifest_record)
+        .is_some()
+    {
+        return Err(crate::error::Failure::Integrity {
+            revision,
+            reason: "snapshot membership repeats one record revision".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// Decode one membership row's record identity.

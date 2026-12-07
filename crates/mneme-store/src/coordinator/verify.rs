@@ -180,6 +180,74 @@ impl VerifyReport {
     }
 }
 
+/// Cancellation for one background scrub.
+///
+/// Clones share one flag, so a controller can cancel a scrub running on
+/// another thread; the scrub stops before its next blob and reports
+/// [`ScrubOutcome::Cancelled`], never a healthy result.
+#[derive(Clone, Debug, Default)]
+pub struct ScrubControl {
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ScrubControl {
+    /// A control that has not been cancelled.
+    pub fn new() -> Self {
+        ScrubControl::default()
+    }
+
+    /// Ask every scrub using this control to stop.
+    pub fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether cancellation was requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// How far one scrub has come through the blob inventory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrubProgress {
+    pub blobs_checked: u64,
+    pub blobs_total: u64,
+}
+
+/// The result of one workspace scrub.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScrubReport {
+    /// The complete integrity report.
+    pub verify: VerifyReport,
+    /// Lowercase hex digests of every damaged blob, sorted.
+    pub affected_digests: Vec<String>,
+    /// Record identities that reference a damaged blob, sorted.
+    pub affected_records: Vec<String>,
+    /// Whether the derived metadata projection was the only damage and was
+    /// rebuilt from verified records.
+    pub is_projection_repaired: bool,
+}
+
+/// How one scrub ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScrubOutcome {
+    Completed(ScrubReport),
+    /// Cancelled before every check ran; nothing is claimed healthy.
+    Cancelled(ScrubProgress),
+}
+
+impl ScrubOutcome {
+    /// The report of a completed scrub; `None` when it was cancelled.
+    pub fn into_report(self) -> Option<ScrubReport> {
+        if let ScrubOutcome::Completed(report) = self {
+            Some(report)
+        } else {
+            None
+        }
+    }
+}
+
 /// Audit the workspace at `root` without modifying it.
 ///
 /// Integrity failures are returned in the report; an `Err` means the audit
@@ -188,41 +256,29 @@ pub fn verify_workspace(
     root: impl AsRef<std::path::Path>,
     mode: VerifyMode,
 ) -> crate::error::Result<VerifyReport> {
-    let requested = root.as_ref();
-    let root = std::fs::canonicalize(requested)
-        .map_err(|error| crate::error::Failure::io(requested, error))?;
-    let ledger = root.join(super::LEDGER_FILE);
-    if !ledger.is_file() {
-        return Err(crate::error::Failure::UnsupportedLayout(format!(
-            "{} has no {}",
-            root.display(),
-            super::LEDGER_FILE
-        )));
+    match verify_workspace_with(root, mode, &ScrubControl::new(), &mut |_| {})? {
+        ScrubRun::Finished(report) => Ok(report),
+        ScrubRun::Cancelled(_) => Err(crate::error::Failure::InvalidCommand(
+            "workspace verification was cancelled".to_owned(),
+        )),
     }
-    let mut connection = rusqlite::Connection::open_with_flags(
-        &ledger,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    connection.busy_timeout(std::time::Duration::from_secs(SQLITE_BUSY_TIMEOUT_SECS))?;
-    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version != super::LAYOUT_VERSION {
-        return Err(crate::error::Failure::UnsupportedLayout(format!(
-            "ledger layout version {version} is not supported"
-        )));
-    }
-    for table in [
-        "revisions",
-        "records",
-        "blobs",
-        "record_membership",
-        "revision_blob_changes",
-    ] {
-        if !super::table_exists(&connection, table)? {
-            return Err(crate::error::Failure::UnsupportedLayout(format!(
-                "ledger has no {table} table; open the workspace once with the current mneme to migrate it"
-            )));
-        }
-    }
+}
+
+/// How one verification pass ended.
+pub(super) enum ScrubRun {
+    Finished(VerifyReport),
+    Cancelled(ScrubProgress),
+}
+
+/// Audit the workspace at `root`, reporting progress through the blob
+/// inventory and stopping when `control` is cancelled.
+pub(super) fn verify_workspace_with(
+    root: impl AsRef<std::path::Path>,
+    mode: VerifyMode,
+    control: &ScrubControl,
+    progress: &mut dyn FnMut(ScrubProgress),
+) -> crate::error::Result<ScrubRun> {
+    let (root, mut connection) = open_audit_ledger(root.as_ref())?;
     // One read transaction: every query below sees the same ledger state.
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
@@ -247,11 +303,60 @@ pub fn verify_workspace(
         verified: std::collections::BTreeSet::new(),
         live_framed_refs: crate::payload::FramedReferences::default(),
         record_owners: std::collections::BTreeMap::new(),
+        control,
+        progress,
+        blobs_total: 0,
     };
-    scrub.run()?;
+    let has_finished = scrub.run()?;
+    let checked = scrub.progress_now();
     let report = scrub.report;
     drop(transaction);
-    Ok(report)
+    if has_finished {
+        Ok(ScrubRun::Finished(report))
+    } else {
+        Ok(ScrubRun::Cancelled(checked))
+    }
+}
+
+/// Open the ledger at `root` read-only and require a layout the audit reads.
+fn open_audit_ledger(
+    requested: &std::path::Path,
+) -> crate::error::Result<(std::path::PathBuf, rusqlite::Connection)> {
+    let root = std::fs::canonicalize(requested)
+        .map_err(|error| crate::error::Failure::io(requested, error))?;
+    let ledger = root.join(super::LEDGER_FILE);
+    if !ledger.is_file() {
+        return Err(crate::error::Failure::UnsupportedLayout(format!(
+            "{} has no {}",
+            root.display(),
+            super::LEDGER_FILE
+        )));
+    }
+    let connection = rusqlite::Connection::open_with_flags(
+        &ledger,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    connection.busy_timeout(std::time::Duration::from_secs(SQLITE_BUSY_TIMEOUT_SECS))?;
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version != super::LAYOUT_VERSION {
+        return Err(crate::error::Failure::UnsupportedLayout(format!(
+            "ledger layout version {version} is not supported"
+        )));
+    }
+    for table in [
+        "revisions",
+        "records",
+        "blobs",
+        "record_membership",
+        "revision_blob_changes",
+    ] {
+        if !super::table_exists(&connection, table)? {
+            return Err(crate::error::Failure::UnsupportedLayout(format!(
+                "ledger has no {table} table; open the workspace once with the current mneme to migrate it"
+            )));
+        }
+    }
+    Ok((root, connection))
 }
 
 struct BlobRow {
@@ -277,21 +382,46 @@ struct Scrub<'a> {
     live_framed_refs: crate::payload::FramedReferences,
     /// Which records reference each blob digest, for diagnostics.
     record_owners: std::collections::BTreeMap<[u8; 32], Vec<String>>,
+    /// Cancellation requested by the scrub's controller.
+    control: &'a ScrubControl,
+    /// Progress callback, called once per checked blob.
+    progress: &'a mut dyn FnMut(ScrubProgress),
+    /// Blob rows the inventory holds, for progress reports.
+    blobs_total: u64,
 }
 
 impl Scrub<'_> {
-    fn run(&mut self) -> crate::error::Result<()> {
-        self.load_digests()?;
-        self.load_purged_blobs()?;
-        self.check_records()?;
-        self.check_blobs()?;
-        self.check_source_references()?;
-        self.check_metadata_projection()?;
-        self.check_revisions()?;
-        self.check_journal_digests()?;
-        self.find_orphans()?;
+    /// Run every check; `false` when the scrub was cancelled before the end.
+    fn run(&mut self) -> crate::error::Result<bool> {
+        let phases: [fn(&mut Self) -> crate::error::Result<()>; 9] = [
+            Self::load_digests,
+            Self::load_purged_blobs,
+            Self::check_records,
+            Self::check_blobs,
+            Self::check_source_references,
+            Self::check_metadata_projection,
+            |scrub| scrub.check_revisions().map(|_| ()),
+            Self::check_journal_digests,
+            Self::find_orphans,
+        ];
+        for phase in phases {
+            if self.control.is_cancelled() {
+                return Ok(false);
+            }
+            phase(self)?;
+        }
+        if self.control.is_cancelled() {
+            return Ok(false);
+        }
         self.attach_owners();
-        Ok(())
+        Ok(true)
+    }
+
+    fn progress_now(&self) -> ScrubProgress {
+        ScrubProgress {
+            blobs_checked: self.report.blobs_checked,
+            blobs_total: self.blobs_total,
+        }
     }
 
     fn load_digests(&mut self) -> crate::error::Result<()> {
@@ -338,9 +468,16 @@ impl Scrub<'_> {
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.blobs_total = u64::try_from(rows.len())
+            .map_err(|_| crate::error::Failure::ValueOutOfRange("blob count"))?;
         for row in rows {
+            if self.control.is_cancelled() {
+                return Ok(());
+            }
             self.report.blobs_checked = self.report.blobs_checked.saturating_add(1);
             self.check_blob(&row);
+            let progress = self.progress_now();
+            (self.progress)(progress);
         }
         Ok(())
     }
@@ -1968,4 +2105,72 @@ fn unhex(text: &str) -> Option<[u8; 32]> {
         *slot = u8::from_str_radix(text.get(start..end)?, 16).ok()?;
     }
     Some(bytes)
+}
+
+impl super::Workspace {
+    /// Check every payload of the workspace, as a cancellable background scrub.
+    ///
+    /// The scrub runs [`verify_workspace`] in [`VerifyMode::Full`] over its own
+    /// read-only ledger connection, so it never blocks a writer, and reports
+    /// progress once per checked blob. A cancelled scrub reports how far it came
+    /// and never claims the workspace healthy.
+    ///
+    /// It fails closed: when any blob, record, chain or manifest check fails,
+    /// every verified fact this handle (or the cache it shares) holds is
+    /// dropped, so no warm read serves a damaged payload without hashing it
+    /// again, and the report names the affected digests and the records that
+    /// reference them. When the derived metadata projection is the only damage,
+    /// a writable handle rebuilds it from the verified ledger records.
+    pub fn scrub_workspace(
+        &mut self,
+        control: &ScrubControl,
+        progress: &mut dyn FnMut(ScrubProgress),
+    ) -> crate::error::Result<ScrubOutcome> {
+        let verify = match verify_workspace_with(&self.root, VerifyMode::Full, control, progress)? {
+            ScrubRun::Finished(report) => report,
+            ScrubRun::Cancelled(reached) => return Ok(ScrubOutcome::Cancelled(reached)),
+        };
+        let damaged = verify
+            .issues
+            .iter()
+            .filter(|issue| issue.kind != IssueKind::ProjectionMismatch)
+            .collect::<Vec<_>>();
+        let affected_digests = damaged
+            .iter()
+            .filter_map(|issue| issue.digest.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let affected_records = damaged
+            .iter()
+            .flat_map(|issue| issue.records.iter().cloned())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let is_payload_damaged = !damaged.is_empty();
+        if is_payload_damaged {
+            self.facts().forget_all();
+        }
+        let is_projection_repaired =
+            self.repair_projection_after_scrub(&verify, is_payload_damaged)?;
+        Ok(ScrubOutcome::Completed(ScrubReport {
+            verify,
+            affected_digests,
+            affected_records,
+            is_projection_repaired,
+        }))
+    }
+
+    /// Rebuild the metadata projection when it is the only damage a scrub found.
+    fn repair_projection_after_scrub(
+        &mut self,
+        verify: &VerifyReport,
+        is_payload_damaged: bool,
+    ) -> crate::error::Result<bool> {
+        if is_payload_damaged || verify.is_healthy() || self.is_read_only {
+            return Ok(false);
+        }
+        self.repair_metadata_projection()?;
+        Ok(true)
+    }
 }

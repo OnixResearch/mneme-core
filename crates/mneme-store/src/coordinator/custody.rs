@@ -737,12 +737,23 @@ impl super::Workspace {
 
     /// Apply a [`crate::keytree::KeyPunctureBarrier`] to this workspace's
     /// per-scope GGM key tree and record it in `retention_punctures`.
+    ///
+    /// The exclusive workspace lock is held from before the key tree changes
+    /// until the barrier row is committed, so a reader holding the shared lock
+    /// through [`super::Workspace::eligibility_guard`] or
+    /// [`super::Workspace::custody_guard`] either finishes first or observes the
+    /// durable puncture. Every verified fact this handle holds is dropped, so no
+    /// source verified before the puncture is served from the cache.
     pub fn apply_key_puncture_barrier(
         &mut self,
         barrier: &crate::keytree::KeyPunctureBarrier,
     ) -> crate::error::Result<crate::keytree::PunctureReport> {
         self.require_writable()?;
-        ensure_retention_punctures_table(&self.connection)?;
+        let _guard = self.exclusive_sweep_lock()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure_retention_punctures_table(&transaction)?;
         let report = if let Some(mut tree) =
             crate::keytree::PuncturableTree::open_existing(&self.root, &barrier.scope)?
         {
@@ -755,7 +766,9 @@ impl super::Workspace {
                 was_already_punctured: true,
             }
         };
-        record_puncture_barrier_in(&self.connection, barrier)?;
+        record_puncture_barrier_in(&transaction, barrier)?;
+        transaction.commit()?;
+        self.facts().forget_all();
         Ok(report)
     }
 

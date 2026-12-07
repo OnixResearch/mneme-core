@@ -328,7 +328,7 @@ fn a_record_payload_purged_after_a_barrier_is_a_barrier_change() {
         .expect("row")
         .expect("present");
     let snapshot = workspace
-        .load_snapshot_checked(row.clone(), generation, super::PayloadCheck::FromDisk)
+        .load_snapshot_checked(row.clone(), generation)
         .expect("snapshot");
     let assertion = snapshot
         .records
@@ -344,13 +344,13 @@ fn a_record_payload_purged_after_a_barrier_is_a_barrier_change() {
     // Nothing moved during the read, so the absence is still the payload's
     // own integrity failure.
     let unchanged = workspace
-        .load_snapshot_checked(row.clone(), generation, super::PayloadCheck::FromDisk)
+        .load_snapshot_checked(row.clone(), generation)
         .expect_err("missing record payload");
     assert!(matches!(unchanged, crate::error::Failure::Integrity { .. }));
 
     workspace.advance_eligibility_barrier().expect("barrier");
     let stale = workspace
-        .load_snapshot_checked(row, generation, super::PayloadCheck::FromDisk)
+        .load_snapshot_checked(row, generation)
         .expect_err("barrier moved during the read");
     assert!(matches!(
         stale,
@@ -416,7 +416,7 @@ fn a_source_payload_purged_after_a_barrier_is_a_barrier_change() {
         .expect("row")
         .expect("present");
     let snapshot = workspace
-        .load_snapshot_checked(row.clone(), generation, super::PayloadCheck::FromDisk)
+        .load_snapshot_checked(row.clone(), generation)
         .expect("snapshot");
     let digest = snapshot
         .records
@@ -428,13 +428,13 @@ fn a_source_payload_purged_after_a_barrier_is_a_barrier_change() {
         .expect("purge the committed source blob");
 
     let unchanged = workspace
-        .load_snapshot_checked(row.clone(), generation, super::PayloadCheck::FromDisk)
+        .load_snapshot_checked(row.clone(), generation)
         .expect_err("missing source payload");
     assert!(matches!(unchanged, crate::error::Failure::Integrity { .. }));
 
     workspace.advance_eligibility_barrier().expect("barrier");
     let stale = workspace
-        .load_snapshot_checked(row, generation, super::PayloadCheck::FromDisk)
+        .load_snapshot_checked(row, generation)
         .expect_err("barrier moved during the read");
     assert!(matches!(
         stale,
@@ -548,7 +548,6 @@ fn a_cached_envelope_that_disagrees_with_its_ledger_row_fails_closed() {
                 &identity,
                 record.payload_digest(),
                 snapshot.revision,
-                super::PayloadCheck::Cached,
             )
             .expect("cached lookup")
             .is_some()
@@ -559,7 +558,6 @@ fn a_cached_envelope_that_disagrees_with_its_ledger_row_fails_closed() {
             &identity,
             mneme_core::ContentDigest::of_source_bytes(b"another payload"),
             snapshot.revision,
-            super::PayloadCheck::Cached,
         )
         .expect_err("a payload digest the ledger row does not record");
     assert!(matches!(
@@ -839,5 +837,28 @@ fn revision_delta_tracks_inserts_replacements_reverse_steps_and_forgets() {
         forget_delta
             .forgotten_identities
             .contains(&mneme_core::fixtures::assertion_id())
+    );
+}
+
+#[test]
+fn a_revision_delta_reads_closed_intervals_through_the_last_sequence_index() {
+    let temp = tempfile::tempdir().expect("temp");
+    let workspace = committed_workspace(temp.path());
+    let explain = format!(
+        "EXPLAIN QUERY PLAN {}",
+        super::SQL_MEMBERSHIP_CLOSED_BETWEEN
+    );
+    let mut statement = workspace.connection.prepare(&explain).expect("plan");
+    let plan = statement
+        .query_map(rusqlite::params![0_i64, 1_i64], |row| {
+            row.get::<_, String>(3)
+        })
+        .expect("plan rows")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("plan details");
+    assert!(
+        plan.iter()
+            .any(|detail| detail.contains("record_membership_closed")),
+        "closed intervals are found by range on last_sequence: {plan:?}"
     );
 }

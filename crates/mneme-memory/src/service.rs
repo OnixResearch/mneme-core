@@ -277,12 +277,44 @@ pub fn view_context(
     snapshot: &mneme_store::Snapshot,
 ) -> crate::failure::Result<ViewContext> {
     let history = flatten_history(workspace.record_histories(snapshot)?);
-    let wanted = wanted_revisions(snapshot, &history)?;
+    let wanted = wanted_revisions(
+        snapshot.revision,
+        snapshot.records.iter().chain(history.values()),
+    )?;
     let revision_sequences = workspace.revision_sequences_for(&wanted)?;
     Ok(ViewContext {
         history,
         revision_sequences,
     })
+}
+
+impl ViewContext {
+    /// The history and revision sequences a view needs to answer questions
+    /// about `records` only.
+    ///
+    /// The retained history of the requested records is loaded and nothing
+    /// else, so the cost follows the request instead of the snapshot's whole
+    /// history. For every requested record the history is exactly what
+    /// [`view_context`] holds for it, and the same forgotten-identity and
+    /// restore refusals apply; the sequences cover the pinned revision and every
+    /// revision a requested decision or derivation names.
+    pub fn for_records(
+        workspace: &mneme_store::Workspace,
+        snapshot: &mneme_store::Snapshot,
+        records: &std::collections::BTreeSet<mneme_core::RecordId>,
+    ) -> crate::failure::Result<Self> {
+        let history = flatten_history(workspace.record_histories_of(snapshot, records)?);
+        let requested = snapshot
+            .records
+            .iter()
+            .filter(|record| records.contains(&record.record_id));
+        let wanted = wanted_revisions(snapshot.revision, requested.chain(history.values()))?;
+        let revision_sequences = workspace.revision_sequences_for(&wanted)?;
+        Ok(ViewContext {
+            history,
+            revision_sequences,
+        })
+    }
 }
 
 /// Flatten a complete history already admitted by the store's streaming bound.
@@ -299,23 +331,20 @@ fn flatten_history(
         .collect()
 }
 
-/// The workspace revisions a view over `snapshot` looks up.
+/// The workspace revisions a view pinned to `revision` looks up for `records`.
 ///
 /// A view resolves a decision's input revision and a derivation's evaluation
 /// revision, so those revisions' sequences are the ones it consults, together
 /// with the pinned revision itself. Records are read from the snapshot and from
 /// its retained history: a decision retained only in history still has its
 /// input revision looked up.
-fn wanted_revisions(
-    snapshot: &mneme_store::Snapshot,
-    history: &std::collections::BTreeMap<
-        (mneme_core::RecordId, mneme_core::RevisionId),
-        mneme_core::RecordEnvelope,
-    >,
+fn wanted_revisions<'a>(
+    revision: mneme_core::WorkspaceRevisionId,
+    records: impl Iterator<Item = &'a mneme_core::RecordEnvelope>,
 ) -> crate::failure::Result<std::collections::BTreeSet<mneme_core::WorkspaceRevisionId>> {
     let mut wanted = std::collections::BTreeSet::new();
-    wanted.insert(snapshot.revision);
-    for record in snapshot.records.iter().chain(history.values()) {
+    wanted.insert(revision);
+    for record in records {
         match record.kind {
             mneme_core::RecordKind::Decision => {
                 let decision = crate::model::DecisionView::parse(record.clone())?;

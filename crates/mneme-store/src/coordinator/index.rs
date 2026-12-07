@@ -213,19 +213,6 @@ pub(super) fn apply_suppressions(
     Ok(())
 }
 
-/// Clear and deterministically repopulate all projection tables from an already
-/// verified snapshot record slice.
-pub(super) fn replace_all_from_records(
-    transaction: &rusqlite::Transaction<'_>,
-    records: &[mneme_core::RecordEnvelope],
-) -> crate::error::Result<()> {
-    clear_tables(transaction)?;
-    for record in records {
-        upsert_record(transaction, record)?;
-    }
-    Ok(())
-}
-
 fn select_active_metadata_rows(
     transaction: &rusqlite::Transaction<'_>,
 ) -> crate::error::Result<Vec<ActiveMetadataRow>> {
@@ -340,25 +327,13 @@ pub(super) fn rebuild_from_ledger_in(
 }
 
 impl super::Workspace {
-    /// Rebuild the metadata projection from a verified snapshot, falling back to
-    /// reading active blobs from disk if a concurrent commit moved the ledger.
-    pub(super) fn rebuild_metadata_projection(
-        &mut self,
-        snapshot: &super::Snapshot,
-    ) -> crate::error::Result<()> {
+    /// Rebuild the metadata projection from the active ledger records, verifying
+    /// each record blob it reads, inside one immediate transaction.
+    pub(super) fn repair_metadata_projection(&mut self) -> crate::error::Result<()> {
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let current = super::revision_from_blob(&super::meta_blob(
-            &transaction,
-            super::META_CURRENT_REVISION,
-        )?)?;
-        let generation = super::meta_u64(&transaction, super::META_GENERATION)?;
-        if current == snapshot.revision && generation == snapshot.eligibility_generation {
-            replace_all_from_records(&transaction, &snapshot.records)?;
-        } else {
-            rebuild_from_ledger_in(&transaction, &self.root)?;
-        }
+        rebuild_from_ledger_in(&transaction, &self.root)?;
         transaction.commit()?;
         Ok(())
     }
@@ -1357,7 +1332,7 @@ mod tests {
     }
 
     #[test]
-    fn recover_rebuilds_corrupted_projection_tables_from_ledger() {
+    fn scrub_rebuilds_corrupted_projection_tables_from_ledger() {
         let temp = tempfile::tempdir().expect("temp");
         let mut workspace =
             super::super::Workspace::create(temp.path(), config(1_000)).expect("create");
@@ -1414,7 +1389,12 @@ mod tests {
                 .is_empty()
         );
 
-        workspace.recover().expect("recover");
+        let report = workspace
+            .scrub_workspace(&crate::ScrubControl::new(), &mut |_| {})
+            .expect("scrub")
+            .into_report()
+            .expect("an uncancelled scrub completes");
+        assert!(report.is_projection_repaired);
         let entities = workspace
             .query_entities(&EntityQuery {
                 scope: None,

@@ -262,11 +262,14 @@ impl ApiService {
             refuse_forbidden_record(index, record, &self.session.principal)?;
         }
         let mut workspace = self.open()?;
-        let snapshot = workspace
-            .snapshot()
-            .map_err(crate::error::ApiError::from_store)?;
-        for record in records {
-            self.guard_identity(&snapshot, record)?;
+        {
+            // Only the records the command names are loaded and verified.
+            let handle = workspace
+                .current_snapshot_handle()
+                .map_err(crate::error::ApiError::from_store)?;
+            for record in records {
+                self.guard_identity(&handle, record)?;
+            }
         }
         let batch = mneme_memory::Batch {
             actor: self.session.principal.clone(),
@@ -297,13 +300,12 @@ impl ApiService {
     /// committed command must reach the engine's replay path unchanged.
     fn guard_identity(
         &self,
-        snapshot: &mneme_store::Snapshot,
+        snapshot: &mneme_store::SnapshotHandle<'_>,
         draft: &mneme_core::RecordEnvelope,
     ) -> crate::error::CallResult<()> {
         let Some(existing) = snapshot
-            .records
-            .iter()
-            .find(|record| record.record_id == draft.record_id)
+            .get(draft.record_id)
+            .map_err(crate::error::ApiError::from_store)?
         else {
             return Ok(());
         };
@@ -1361,12 +1363,11 @@ impl ApiService {
             ));
         }
         let snapshot = workspace
-            .snapshot_at(base, None)
+            .snapshot_handle(base, None)
             .map_err(crate::error::ApiError::from_store)?;
         if let Some(record) = snapshot
-            .records
-            .iter()
-            .find(|record| record.record_id == assertion)
+            .get(assertion)
+            .map_err(crate::error::ApiError::from_store)?
         {
             if !self.allows(&record.scope) {
                 return Err(self.absent_error(workspace, assertion));
@@ -1377,7 +1378,7 @@ impl ApiService {
                     "requested record is not an assertion",
                 ));
             }
-            return Ok(record.clone());
+            return Ok(record);
         }
         let current = workspace
             .current_revision()
