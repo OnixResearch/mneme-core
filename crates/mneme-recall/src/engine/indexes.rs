@@ -1,11 +1,12 @@
 //! Lexical and vector indexes kept across recall calls.
 //!
 //! An index holds text read through one pinned view, so it is served only with
-//! that exact view. A view is served again only after its revision, custody
-//! and source-blob state are confirmed unchanged; a view loaded or advanced
-//! again is a different view, so no index built before a key puncture, a
-//! suppression or a source-blob change can be served after it. The cache is a
-//! bounded least-recently-used map, so caller-chosen instants cannot grow it.
+//! that exact view. A view is served again only after its revision, custody,
+//! source-blob and key-tree state are confirmed unchanged; a view loaded or
+//! advanced again is a different view, so no index built before a key
+//! puncture, a suppression, a key-tree change or a source-blob change can be
+//! served after it. The cache is a bounded least-recently-used map, so
+//! caller-chosen instants cannot grow it.
 // Octet structural exception: domain-qualified names and macro-only imports are intentional
 
 struct Entry {

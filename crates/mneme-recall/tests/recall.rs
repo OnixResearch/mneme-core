@@ -4021,21 +4021,50 @@ fn add_sealed_source(harness: &mut Harness) -> mneme_core::ContentDigest {
     mneme_core::ContentDigest::of_source_bytes(SEALED_TEXT.as_bytes())
 }
 
-/// Puncture the key slot that encrypts `digest` in the encrypted scope.
-fn puncture_sealed(harness: &mut Harness, digest: mneme_core::ContentDigest) {
-    let tree = mneme_store::PuncturableTree::open_existing(&harness.root, &sealed_scope())
+/// A recall of the encrypted fixture source by a caller of its scope.
+fn sealed_request(revision: mneme_core::WorkspaceRevisionId) -> mneme_recall::Request {
+    mneme_recall::Request::lexical(
+        "recall-test",
+        sealed_scope(),
+        revision,
+        mneme_core::Timestamp::from_nanos(2_000),
+        "quokka passphrase",
+    )
+}
+
+/// The encrypted scope's key tree and the slot that encrypts `digest` in it.
+fn sealed_slot(
+    root: &std::path::Path,
+    digest: mneme_core::ContentDigest,
+) -> (mneme_store::PuncturableTree, u32) {
+    let tree = mneme_store::PuncturableTree::open_existing(root, &sealed_scope())
         .expect("key tree")
         .expect("encrypted scope");
     let key_slot = tree
         .slot_for_digest(digest)
         .expect("slot lookup")
         .expect("bound slot");
-    let generation = harness
-        .workspace
-        .eligibility_generation()
-        .expect("generation");
-    harness
-        .workspace
+    (tree, key_slot)
+}
+
+/// Destroy the key that encrypts `digest` without recording a barrier row,
+/// as a puncture that stops between the two does.
+fn destroy_sealed_key(root: &std::path::Path, digest: mneme_core::ContentDigest, generation: u64) {
+    let (mut tree, key_slot) = sealed_slot(root, digest);
+    tree.puncture_slot(key_slot, generation)
+        .expect("puncture key slot");
+}
+
+/// Puncture the key slot that encrypts `digest` in the encrypted scope through
+/// `workspace`, recording its barrier.
+fn puncture_sealed(
+    workspace: &mut mneme_store::Workspace,
+    root: &std::path::Path,
+    digest: mneme_core::ContentDigest,
+) {
+    let (_, key_slot) = sealed_slot(root, digest);
+    let generation = workspace.eligibility_generation().expect("generation");
+    workspace
         .apply_key_puncture_barrier(&mneme_store::KeyPunctureBarrier {
             scope: sealed_scope(),
             key_slot,
@@ -4046,10 +4075,7 @@ fn puncture_sealed(harness: &mut Harness, digest: mneme_core::ContentDigest) {
         })
         .expect("puncture");
     assert_eq!(
-        harness
-            .workspace
-            .eligibility_generation()
-            .expect("generation"),
+        workspace.eligibility_generation().expect("generation"),
         generation,
         "a key puncture leaves the eligibility generation unchanged"
     );
@@ -4078,13 +4104,7 @@ fn a_punctured_encrypted_source_is_never_served_from_a_warm_service() {
     let digest = add_sealed_source(&mut harness);
     let root = harness.root.clone();
     let revision = harness.workspace.current_revision().expect("revision");
-    let scoped = mneme_recall::Request::lexical(
-        "recall-test",
-        sealed_scope(),
-        revision,
-        mneme_core::Timestamp::from_nanos(2_000),
-        "quokka passphrase",
-    );
+    let scoped = sealed_request(revision);
     let mut operator = scoped.clone();
     operator.access = mneme_memory::Access::Operator;
     // An operator reading another scope holds the encrypted scope's records
@@ -4106,7 +4126,7 @@ fn a_punctured_encrypted_source_is_never_served_from_a_warm_service() {
     assert_eq!(service.pinned_view_stats().reused, 3);
     assert_eq!(service.cached_index_count(), 3);
 
-    puncture_sealed(&mut harness, digest);
+    puncture_sealed(&mut harness.workspace, &root, digest);
     for request in &requests {
         let warm = service.recall(request.clone());
         assert!(!reveals_sealed_text(&warm), "{request:?}");
@@ -4118,8 +4138,26 @@ fn a_punctured_encrypted_source_is_never_served_from_a_warm_service() {
 }
 
 /// How long the simulated puncture barrier holds the workspace lock before it
-/// punctures, so a recall started under it reaches publication first.
+/// destroys the key, so a recall started under it must wait for the lock.
 const BARRIER_HOLD: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Take the workspace lock exclusively on a descriptor of its own, as a
+/// custody writer does.
+fn lock_exclusively(root: &std::path::Path) -> std::fs::File {
+    let lock = std::fs::File::open(root.join(mneme_store::coordinator::LOCK_FILE))
+        .expect("workspace lock file");
+    lock.lock().expect("exclusive workspace lock");
+    lock
+}
+
+/// A recall on a fresh service over a fresh handle of `root`.
+fn fresh_outcome(
+    root: &std::path::Path,
+    request: mneme_recall::Request,
+) -> Result<mneme_recall::Response, mneme_recall::QueryError> {
+    let mut fresh = open_reader(root);
+    mneme_recall::Service::new(&mut fresh).recall(request)
+}
 
 #[test]
 fn a_puncture_under_the_workspace_lock_is_observed_before_publication() {
@@ -4127,33 +4165,35 @@ fn a_puncture_under_the_workspace_lock_is_observed_before_publication() {
     let digest = add_sealed_source(&mut harness);
     let root = harness.root.clone();
     let revision = harness.workspace.current_revision().expect("revision");
-    let request = mneme_recall::Request::lexical(
-        "recall-test",
-        sealed_scope(),
-        revision,
-        mneme_core::Timestamp::from_nanos(2_000),
-        "quokka passphrase",
-    );
+    let mut request = sealed_request(revision);
+    // The recall must outwait the barrier, never time out under it.
+    request.max_time_ms = 10_000;
     let mut reader = open_reader(&root);
     let mut service = mneme_recall::Service::new(&mut reader);
     for _ in 0..2 {
         assert!(reveals_sealed_text(&service.recall(request.clone())));
     }
     assert_eq!(service.pinned_view_stats().reused, 1);
+    let generation = harness
+        .workspace
+        .eligibility_generation()
+        .expect("generation");
 
     let locked = std::sync::Barrier::new(2);
     let (warm, returned, released) = std::thread::scope(|threads| {
-        // A puncture barrier holds the workspace lock exclusively while it
-        // punctures, so a recall publishing meanwhile must wait for it.
+        // A puncture holds the workspace lock exclusively while it destroys
+        // the key. It records its barrier row only after this thread let go
+        // of the lock, so a barrier that takes the lock itself never waits on
+        // a lock its own thread still holds.
         let barrier = threads.spawn(|| {
-            let lock = std::fs::File::open(root.join(mneme_store::coordinator::LOCK_FILE))
-                .expect("workspace lock file");
-            lock.lock().expect("exclusive workspace lock");
+            let lock = lock_exclusively(&root);
             locked.wait();
             std::thread::sleep(BARRIER_HOLD);
-            puncture_sealed(&mut harness, digest);
+            destroy_sealed_key(&root, digest, generation);
             let released = std::time::Instant::now();
             lock.unlock().expect("release workspace lock");
+            drop(lock);
+            puncture_sealed(&mut harness.workspace, &root, digest);
             released
         });
         locked.wait();
@@ -4162,11 +4202,163 @@ fn a_puncture_under_the_workspace_lock_is_observed_before_publication() {
         let released = barrier.join().expect("barrier thread");
         (warm, returned, released)
     });
-    assert!(returned >= released, "recall published under the barrier");
+    assert!(returned >= released, "recall answered under the barrier");
     assert!(!reveals_sealed_text(&warm), "{}", recall_outcome(&warm));
-    let mut fresh = open_reader(&root);
-    let cold = mneme_recall::Service::new(&mut fresh).recall(request);
+    // With the barrier recorded, the warm service answers as a cold one.
+    let settled = service.recall(request.clone());
+    let cold = fresh_outcome(&root, request);
+    assert!(!reveals_sealed_text(&settled));
+    assert_eq!(recall_outcome(&settled), recall_outcome(&cold));
+}
+
+/// How long a custody writer holds the workspace lock, far past the short
+/// request budget below.
+const LONG_HOLD: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+#[test]
+fn waiting_for_the_workspace_lock_never_outlasts_the_request_budget() {
+    let mut harness = Harness::new();
+    add_sealed_source(&mut harness);
+    let root = harness.root.clone();
+    let revision = harness.workspace.current_revision().expect("revision");
+    let request = sealed_request(revision);
+    let mut reader = open_reader(&root);
+    let mut service = mneme_recall::Service::new(&mut reader);
+    for _ in 0..2 {
+        assert!(reveals_sealed_text(&service.recall(request.clone())));
+    }
+    let mut short = request.clone();
+    short.max_time_ms = 50;
+
+    let locked = std::sync::Barrier::new(2);
+    let (stopped, returned, released) = std::thread::scope(|threads| {
+        let holder = threads.spawn(|| {
+            let lock = lock_exclusively(&root);
+            locked.wait();
+            std::thread::sleep(LONG_HOLD);
+            let released = std::time::Instant::now();
+            lock.unlock().expect("release workspace lock");
+            released
+        });
+        locked.wait();
+        let stopped = service.recall(short.clone());
+        let returned = std::time::Instant::now();
+        let released = holder.join().expect("lock holder");
+        (stopped, returned, released)
+    });
+    assert!(
+        returned < released,
+        "recall waited out the lock past its budget"
+    );
+    let stopped = stopped.expect("a stopped recall still answers");
+    assert_eq!(stopped.status, mneme_recall::Execution::Timeout);
+    assert!(stopped.candidates.is_empty());
+    // Nothing changed under the lock, so the service answers again once it is free.
+    assert!(reveals_sealed_text(&service.recall(request)));
+}
+
+/// A recall on a fresh service over a fresh read-only handle of `root`.
+fn read_only_outcome(
+    root: &std::path::Path,
+    request: mneme_recall::Request,
+) -> Result<mneme_recall::Response, mneme_recall::QueryError> {
+    let mut fresh =
+        mneme_store::Workspace::open_read_only(root, workspace_config()).expect("read-only");
+    mneme_recall::Service::new(&mut fresh).recall(request)
+}
+
+#[test]
+fn a_read_only_service_observes_custody_committed_after_it_opened() {
+    let mut harness = Harness::new();
+    let digest = add_sealed_source(&mut harness);
+    let revision = harness.workspace.current_revision().expect("revision");
+    let Harness {
+        _temp,
+        root,
+        workspace,
+    } = harness;
+    drop(workspace);
+    // With no writer and no live write-ahead log, the read-only handle reads
+    // the ledger as an immutable file that never shows a later write.
+    let wal = root.join(format!("{}-wal", mneme_store::coordinator::LEDGER_FILE));
+    assert!(!wal.exists());
+    let mut reader =
+        mneme_store::Workspace::open_read_only(&root, workspace_config()).expect("read-only");
+    let mut service = mneme_recall::Service::new(&mut reader);
+    let sealed = sealed_request(revision);
+    let base = lexical_at(revision, "widen scope");
+    for _ in 0..2 {
+        assert!(reveals_sealed_text(&service.recall(sealed.clone())));
+        assert!(cites_base_source(
+            &service.recall(base.clone()).expect("base")
+        ));
+    }
+    assert_eq!(service.pinned_view_stats().reused, 2);
+
+    let mut writer = mneme_store::Workspace::open(&root, workspace_config()).expect("writer");
+    // A barrier on a scope without a key tree changes only ledger rows.
+    writer
+        .apply_key_puncture_barrier(&mneme_store::KeyPunctureBarrier {
+            scope: scope(),
+            key_slot: 7,
+            generation: 1,
+            digest: None,
+            signer_key_id: None,
+            signature_hex: None,
+        })
+        .expect("barrier row");
+    let before = service.pinned_view_stats();
+    let warm = service.recall(base.clone());
+    let after = service.pinned_view_stats();
+    assert_eq!(after.reused, before.reused, "{}", recall_outcome(&warm));
+    assert!(after.invalidated > before.invalidated);
+    assert_eq!(
+        recall_outcome(&warm),
+        recall_outcome(&read_only_outcome(&root, base))
+    );
+
+    puncture_sealed(&mut writer, &root, digest);
+    let warm = service.recall(sealed.clone());
+    let cold = read_only_outcome(&root, sealed);
+    assert!(!reveals_sealed_text(&warm), "{}", recall_outcome(&warm));
+    assert!(!reveals_sealed_text(&cold));
     assert_eq!(recall_outcome(&warm), recall_outcome(&cold));
+}
+
+#[test]
+fn a_key_destroyed_without_its_barrier_row_drops_the_warm_view() {
+    let mut harness = Harness::new();
+    let digest = add_sealed_source(&mut harness);
+    let root = harness.root.clone();
+    let revision = harness.workspace.current_revision().expect("revision");
+    let request = sealed_request(revision);
+    let mut reader = open_reader(&root);
+    let mut service = mneme_recall::Service::new(&mut reader);
+    for _ in 0..2 {
+        assert!(reveals_sealed_text(&service.recall(request.clone())));
+    }
+    assert_eq!(service.pinned_view_stats().reused, 1);
+
+    let generation = harness
+        .workspace
+        .eligibility_generation()
+        .expect("generation");
+    destroy_sealed_key(&root, digest, generation);
+    let barriers = harness
+        .workspace
+        .key_puncture_barriers(&sealed_scope())
+        .expect("barriers");
+    assert!(barriers.is_empty(), "no barrier row was recorded");
+    let before = service.pinned_view_stats();
+    let warm = service.recall(request.clone());
+    let after = service.pinned_view_stats();
+    assert!(!reveals_sealed_text(&warm), "{}", recall_outcome(&warm));
+    assert_eq!(after.reused, before.reused);
+    assert!(after.invalidated > before.invalidated);
+    assert_eq!(
+        recall_outcome(&warm),
+        recall_outcome(&fresh_outcome(&root, request))
+    );
 }
 
 /// The on-disk blob of the base fixture's retained source.
@@ -4267,6 +4459,9 @@ fn an_in_place_rewrite_that_restores_mtime_breaks_the_source_seal() {
         "{}",
         recall_outcome(&cold)
     );
+    // The warm load reads the blob again itself, so it refuses exactly as the
+    // cold one even though its handle verified the blob before the rewrite.
+    assert_eq!(recall_outcome(&warm), recall_outcome(&cold));
 }
 
 #[test]

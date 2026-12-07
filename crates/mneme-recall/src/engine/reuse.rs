@@ -2,11 +2,13 @@
 //!
 //! A view is reused only at the exact key it was built for, while the workspace
 //! head, the eligibility generation, the custody state it was built under and
-//! the on-disk identity of every required source blob are all unchanged. When
-//! the head moves under the same generation and custody, a
-//! view pinned at the old head is advanced by [`mneme_store::Workspace::revision_delta`]
-//! and yields the same snapshot, history and revision sequences a fresh load
-//! would. Any refusal falls back to a fresh load.
+//! the on-disk identity of every required source blob and of the scope key
+//! trees are all unchanged. Custody is read through a fresh handle under the
+//! shared workspace lock. When the head moves under the same generation and
+//! custody, a view pinned at the old head is advanced by
+//! [`mneme_store::Workspace::revision_delta`] and yields the same snapshot,
+//! history and revision sequences a fresh load would. Any refusal falls back
+//! to a fresh load.
 // Octet structural exception: domain-qualified names and macro-only imports are intentional
 
 pub(crate) mod carry;
@@ -72,12 +74,11 @@ impl CustodyMark {
 }
 
 /// One pinned view served to a recall attempt, the custody state it was served
-/// under, and whether the service keeps it for later calls.
+/// under, and the key-tree identity it was loaded under.
 pub(crate) struct Served {
     pub(crate) pinned: std::sync::Arc<crate::engine::PinnedView>,
     pub(crate) custody: CustodyMark,
-    /// Whether anything derived from this view may be cached with it.
-    pub(crate) is_cached: bool,
+    pub(crate) keys: integrity::KeyTreeStamp,
 }
 
 /// The retained state behind a view that a delta advance continues from.
@@ -98,13 +99,12 @@ pub(crate) struct CachedView {
 }
 
 impl CachedView {
-    /// This view as served to one attempt; `is_cached` says whether the
-    /// service keeps the view and anything derived from it.
-    pub(crate) fn served(&self, is_cached: bool) -> Served {
+    /// This view as served to one attempt.
+    pub(crate) fn served(&self) -> Served {
         Served {
             pinned: std::sync::Arc::clone(&self.pinned),
             custody: self.custody.clone(),
-            is_cached,
+            keys: self.seal.keys().clone(),
         }
     }
 }
@@ -125,11 +125,11 @@ struct Slot {
 }
 
 /// What a reuse check needs to read from the workspace for one cached view.
-pub(crate) struct Probe {
+pub(crate) struct Probe<'a> {
     pub(crate) sequence: u64,
     pub(crate) scopes: std::collections::BTreeSet<mneme_core::ScopeId>,
-    /// Whether every required source blob still has its verified identity.
-    pub(crate) is_sealed: bool,
+    /// The on-disk identities the cached view was sealed with.
+    pub(crate) seal: &'a integrity::SourceSeal,
 }
 
 /// A bounded least-recently-used cache of pinned views.
@@ -153,15 +153,22 @@ impl ViewCache {
         self.slots.clear();
     }
 
+    /// Every scope whose custody guards a cached view, at most the scopes of
+    /// the views this cache keeps.
+    pub(crate) fn scopes(&self) -> std::collections::BTreeSet<mneme_core::ScopeId> {
+        self.slots
+            .values()
+            .flat_map(|slot| slot.cached.custody.punctures.keys().cloned())
+            .collect()
+    }
+
     /// The reads a reuse of `key` must confirm, when a view cached at `key`
-    /// was read at the current workspace `head`. The view's required source
-    /// blobs under `root` are checked here, as a fresh load would check them.
+    /// was read at the current workspace `head`.
     pub(crate) fn probe(
         &self,
         key: &ViewKey,
         head: mneme_core::WorkspaceRevisionId,
-        root: &std::path::Path,
-    ) -> Option<Probe> {
+    ) -> Option<Probe<'_>> {
         let slot = self.slots.get(key)?;
         if slot.cached.head != head {
             return None;
@@ -169,7 +176,7 @@ impl ViewCache {
         Some(Probe {
             sequence: slot.cached.pinned.view.snapshot().sequence,
             scopes: slot.cached.custody.scopes(),
-            is_sealed: slot.cached.seal.is_intact(root),
+            seal: &slot.cached.seal,
         })
     }
 
@@ -234,12 +241,6 @@ impl ViewCache {
     pub(crate) fn insert_advanced(&mut self, key: ViewKey, cached: CachedView) {
         self.stats.advanced = self.stats.advanced.saturating_add(1);
         self.insert(key, cached);
-    }
-
-    /// Count a freshly loaded view that custody state changed under, so it is
-    /// served once but never cached.
-    pub(crate) fn note_built_uncached(&mut self) {
-        self.stats.built = self.stats.built.saturating_add(1);
     }
 
     fn insert(&mut self, key: ViewKey, cached: CachedView) {
