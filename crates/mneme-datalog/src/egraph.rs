@@ -2842,6 +2842,13 @@ pub(crate) fn run_rebuild_round(
     lattice_specs: &std::collections::BTreeMap<String, LatticeMerge>,
     rebuild_rounds: u64,
 ) -> RebuildRoundStatus {
+    // Canonicalization re-keys rows that premises name by their original terms.
+    let (facts, justifications) = crate::lineage::materialized(
+        std::mem::take(&mut evaluation.facts),
+        std::mem::take(&mut evaluation.justifications),
+    );
+    evaluation.facts = facts;
+    evaluation.justifications = justifications;
     let r = rebuild_step(RebuildInput {
         eclasses: std::mem::take(&mut evaluation.eclasses),
         facts: std::mem::take(&mut evaluation.facts),

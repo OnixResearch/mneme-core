@@ -435,6 +435,7 @@ fn check_present(
     } else {
         projected
     };
+    let present_supports = crate::lineage::resolved_supports(&build.facts, present_supports);
     Some(MissingExplanation {
         predicate: predicate.to_owned(),
         terms: terms.to_vec(),
@@ -1135,6 +1136,7 @@ fn check_ground_negative(
     } else {
         projected
     };
+    let blocker_supports = crate::lineage::resolved_supports(&state.build.facts, blocker_supports);
     GroundCheck::Failed(blocking_negation_reason(
         rule,
         &atom.predicate,

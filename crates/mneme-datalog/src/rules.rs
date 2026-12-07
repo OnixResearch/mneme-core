@@ -1253,6 +1253,11 @@ fn vault_build_id_values(vaults: &[VaultBuildId<'_>]) -> Vec<mneme_core::Value> 
         .collect()
 }
 
+/// Content digest of one rule bundle's normalized form; rule order does not matter.
+pub(crate) fn bundle_digest(bundle: &crate::RuleBundle) -> String {
+    mneme_core::ContentDigest::of_payload(&bundle_value(bundle)).to_hex()
+}
+
 fn bundle_value(bundle: &crate::RuleBundle) -> mneme_core::Value {
     let base = bundle
         .base_predicates

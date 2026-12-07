@@ -65,8 +65,6 @@ struct FactContents {
 /// The premises one binding instantiates.
 struct PremiseSet {
     premises: Vec<crate::Premise>,
-    sources: std::collections::BTreeSet<crate::SourceKey>,
-    roots: std::collections::BTreeSet<mneme_core::RecordId>,
     vaults: std::collections::BTreeSet<String>,
     validity: crate::FactValidity,
     is_interval_truncated: bool,

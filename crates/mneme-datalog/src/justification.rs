@@ -44,6 +44,11 @@ fn hex_nibble(nibble: u8) -> char {
 }
 
 /// One premise hyperedge link inside a [`Node`].
+///
+/// The stored `canonical_roots` and `sources` are local: a premise naming a
+/// materialized fact does not copy that fact's transitive provenance at intern
+/// time. [`Hypergraph::project_derivations`] and
+/// [`Hypergraph::minimal_environments`] fold it on demand.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PremiseEdge {
     pub predicate: String,
@@ -81,6 +86,9 @@ impl PremiseEdge {
 }
 
 /// One content-addressed justification hyperedge deriving [`Node::head`].
+///
+/// `canonical_roots` and `sources` hold the provenance this rule application
+/// adds itself; the graph resolves the transitive sets when they are read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Node {
     pub id: NodeId,
@@ -155,6 +163,8 @@ pub struct Hypergraph {
     by_fact: std::collections::BTreeMap<FactRef, std::collections::BTreeSet<NodeId>>,
     dependents: std::collections::BTreeMap<FactRef, std::collections::BTreeSet<NodeId>>,
     max_nodes: u64,
+    /// Number of entries in `nodes`, kept alongside it so interning stays O(log n).
+    stored_nodes: u64,
     truncated: bool,
 }
 
@@ -172,17 +182,14 @@ impl Hypergraph {
             by_fact: std::collections::BTreeMap::new(),
             dependents: std::collections::BTreeMap::new(),
             max_nodes,
+            stored_nodes: 0,
             truncated: false,
         }
     }
 
     /// Number of interned justification nodes.
-    pub fn node_count(&self) -> u64 {
-        let mut count = 0_u64;
-        for _ in self.nodes.keys() {
-            count = count.saturating_add(1);
-        }
-        count
+    pub const fn node_count(&self) -> u64 {
+        self.stored_nodes
     }
 
     /// Whether the justification graph contains no stored nodes.
@@ -224,7 +231,57 @@ impl Hypergraph {
         head: FactRef,
         derivation: &crate::Derivation,
     ) -> Option<NodeId> {
-        let premises: Vec<PremiseEdge> = derivation
+        let is_full = self.node_count() >= self.max_nodes;
+        if is_full && !self.by_fact.contains_key(&head) {
+            // No node of `head` exists to merge into, so no digest is needed.
+            self.truncated = true;
+            return None;
+        }
+        let id = compute_node_id(
+            &head,
+            &derivation.rule_id,
+            &derivation.premises,
+            &derivation.vaults,
+        );
+        if self.nodes.contains_key(&id) {
+            let premises = self.premise_edges(derivation);
+            let canonical_roots = edge_roots(&premises);
+            if let Some(existing) = self.nodes.get_mut(&id) {
+                existing.merge(derivation, &premises, &canonical_roots);
+            }
+            return Some(id);
+        }
+        if is_full {
+            self.truncated = true;
+            return None;
+        }
+        let premises = self.premise_edges(derivation);
+        let node = Node {
+            id,
+            head: head.clone(),
+            rule_id: derivation.rule_id.clone(),
+            rule_version: derivation.rule_version.clone(),
+            canonical_roots: edge_roots(&premises),
+            premises,
+            sources: derivation.sources.clone(),
+            vaults: derivation.vaults.clone(),
+            temporal_parameters: derivation.temporal_parameters.clone(),
+            epistemic: derivation.epistemic,
+            truncated: derivation.truncated,
+        };
+        for edge in &node.premises {
+            let dep_key = (edge.predicate.clone(), edge.terms.clone());
+            self.dependents.entry(dep_key).or_default().insert(id);
+        }
+        self.by_fact.entry(head).or_default().insert(id);
+        self.nodes.insert(id, node);
+        self.stored_nodes = self.stored_nodes.saturating_add(1);
+        Some(id)
+    }
+
+    /// Premise hyperedges of one derivation, linked to the premise facts' current nodes.
+    fn premise_edges(&self, derivation: &crate::Derivation) -> Vec<PremiseEdge> {
+        derivation
             .premises
             .iter()
             .map(|premise| {
@@ -234,9 +291,10 @@ impl Hypergraph {
                 } else {
                     self.node_ids_for(&premise_ref)
                 };
+                let (predicate, terms) = premise_ref;
                 PremiseEdge {
-                    predicate: premise.predicate.clone(),
-                    terms: premise.terms.clone(),
+                    predicate,
+                    terms,
                     premise_node_ids,
                     canonical: premise.canonical,
                     canonical_roots: premise.canonical_roots.clone(),
@@ -249,40 +307,7 @@ impl Hypergraph {
                     epistemic: premise.epistemic,
                 }
             })
-            .collect();
-        let canonical_roots = premises
-            .iter()
-            .flat_map(|edge| edge.canonical_roots.iter().copied())
-            .collect::<std::collections::BTreeSet<_>>();
-        let id = compute_node_id(&head, &derivation.rule_id, &premises, &derivation.vaults);
-        if let Some(existing) = self.nodes.get_mut(&id) {
-            existing.merge(derivation, &premises, &canonical_roots);
-            return Some(id);
-        }
-        if self.node_count() >= self.max_nodes {
-            self.truncated = true;
-            return None;
-        }
-        let node = Node {
-            id,
-            head: head.clone(),
-            rule_id: derivation.rule_id.clone(),
-            rule_version: derivation.rule_version.clone(),
-            premises,
-            sources: derivation.sources.clone(),
-            canonical_roots,
-            vaults: derivation.vaults.clone(),
-            temporal_parameters: derivation.temporal_parameters.clone(),
-            epistemic: derivation.epistemic,
-            truncated: derivation.truncated,
-        };
-        for edge in &node.premises {
-            let dep_key = (edge.predicate.clone(), edge.terms.clone());
-            self.dependents.entry(dep_key).or_default().insert(id);
-        }
-        self.by_fact.entry(head).or_default().insert(id);
-        self.nodes.insert(id, node);
-        Some(id)
+            .collect()
     }
 
     /// Remove all justifications for `fact` and return the reverse-dependent facts
@@ -324,6 +349,9 @@ impl Hypergraph {
     }
 
     /// Project up to `max_supports` derivations for `fact` back into [`crate::Derivation`].
+    ///
+    /// Every fact premise carries the transitive canonical roots and sources
+    /// folded over the justifications reachable from it.
     pub fn project_derivations(
         &self,
         fact: &FactRef,
@@ -348,12 +376,13 @@ impl Hypergraph {
             if node.truncated {
                 is_truncated = true;
             }
-            out.push(node.to_derivation(revision, scope));
+            out.push(self.resolved_derivation(node, revision, scope));
             emitted = emitted.saturating_add(1);
         }
         (out, is_truncated)
     }
 
+    /// Unresolved projection; callers holding the build's facts resolve it there.
     pub(crate) fn project_derivations_bounded(
         &self,
         fact: &FactRef,
@@ -383,6 +412,9 @@ impl Hypergraph {
     }
 
     /// Extract ATMS subsumption-minimal canonical record environments supporting `fact`.
+    ///
+    /// One environment is every canonical record one justification rests on,
+    /// transitively through the justifications of its premise facts.
     pub fn minimal_environments(
         &self,
         fact: &FactRef,
@@ -392,7 +424,7 @@ impl Hypergraph {
             .nodes_for(fact)
             .into_iter()
             .filter(|node| node.epistemic.is_active())
-            .map(|node| node.canonical_roots.clone())
+            .map(|node| self.node_environment(node))
             .collect();
         candidates
             .sort_by(|left, right| left.len().cmp(&right.len()).then_with(|| left.cmp(right)));
@@ -412,8 +444,61 @@ impl Hypergraph {
         minimal
     }
 
+    /// Transitive provenance one fact rests on, folded over the justifications
+    /// reachable from it through premise edges.
+    fn fact_closure(&self, fact: &FactRef) -> crate::lineage::Closure {
+        let mut visited = std::collections::BTreeSet::new();
+        let mut pending = vec![fact.clone()];
+        let mut closure = crate::lineage::Closure::default();
+        while let Some(current) = pending.pop() {
+            if visited.contains(&current) {
+                continue;
+            }
+            for node in self.nodes_for(&current) {
+                pending.extend(edge_facts(node));
+                closure.roots.extend(node_roots(node));
+                closure.sources.extend(node_sources(node));
+            }
+            visited.insert(current);
+        }
+        closure
+    }
+
+    /// Every canonical record one justification rests on.
+    fn node_environment(&self, node: &Node) -> std::collections::BTreeSet<mneme_core::RecordId> {
+        let premise_roots = edge_facts(node).flat_map(|fact| self.fact_closure(&fact).roots);
+        node_roots(node).chain(premise_roots).collect()
+    }
+
+    /// Project one node with every fact premise resolved transitively.
+    fn resolved_derivation(
+        &self,
+        node: &Node,
+        revision: mneme_core::WorkspaceRevisionId,
+        scope: &mneme_core::ScopeId,
+    ) -> crate::Derivation {
+        crate::lineage::derivation_with(node.to_derivation(revision, scope), |premise| {
+            Some(self.fact_closure(&(premise.predicate.clone(), premise.terms.clone())))
+        })
+    }
+
+    /// This graph with resolved transitive provenance copied into every stored
+    /// fact premise.
+    pub(crate) fn with_materialized_premises<'c, F>(self, closure_of: F) -> Self
+    where
+        F: Fn(&FactRef) -> Option<&'c crate::lineage::Closure>,
+    {
+        let nodes = self
+            .nodes
+            .into_iter()
+            .map(|(id, node)| (id, materialized_node(node, &closure_of)))
+            .collect();
+        Hypergraph { nodes, ..self }
+    }
+
     fn remove_node(&mut self, id: NodeId) -> Option<Node> {
         let node = self.nodes.remove(&id)?;
+        self.stored_nodes = self.stored_nodes.saturating_sub(1);
         if let Some(set) = self.by_fact.get_mut(&node.head) {
             set.remove(&id);
             if set.is_empty() {
@@ -433,45 +518,154 @@ impl Hypergraph {
     }
 }
 
+/// `bytes` followed by `field`, framed by its length.
+///
+/// Every identity field is framed, so distinct justifications never share
+/// identity bytes. Identities live only in memory, so the platform width of a
+/// length never leaves the process.
+fn framed(mut bytes: Vec<u8>, field: &[u8]) -> Vec<u8> {
+    bytes.extend_from_slice(&field.len().to_le_bytes());
+    bytes.extend_from_slice(field);
+    bytes
+}
+
+/// `bytes` followed by a framed count and each value's canonical encoding.
+fn framed_values(bytes: Vec<u8>, values: &[mneme_core::Value]) -> Vec<u8> {
+    values.iter().fold(
+        framed(bytes, &values.len().to_le_bytes()),
+        |bytes, value| framed(bytes, &mneme_core::encode(value)),
+    )
+}
+
+/// `bytes` followed by a presence flag and, when present, the framed field.
+fn framed_optional(bytes: Vec<u8>, field: Option<&[u8]>) -> Vec<u8> {
+    match field {
+        Some(field) => framed(framed(bytes, &[1]), field),
+        None => framed(bytes, &[0]),
+    }
+}
+
+fn framed_premise(bytes: Vec<u8>, premise: &crate::Premise) -> Vec<u8> {
+    let bytes = framed(bytes, premise.predicate.as_bytes());
+    let bytes = framed_values(bytes, &premise.terms);
+    let canonical = premise
+        .canonical
+        .as_ref()
+        .map(|record| &record.as_bytes()[..]);
+    let bytes = framed_optional(bytes, canonical);
+    let bytes = framed_optional(bytes, premise.vault.as_ref().map(String::as_bytes));
+    framed(bytes, &[u8::from(premise.absent)])
+}
+
 fn compute_node_id(
     head: &FactRef,
     rule_id: &str,
-    premises: &[PremiseEdge],
+    premises: &[crate::Premise],
     vaults: &std::collections::BTreeSet<String>,
 ) -> NodeId {
-    let premise_values = premises
+    let bytes = framed(Vec::new(), b"justification-node-v2");
+    let bytes = framed(bytes, head.0.as_bytes());
+    let bytes = framed_values(bytes, &head.1);
+    let bytes = framed(bytes, rule_id.as_bytes());
+    let bytes = framed(bytes, &premises.len().to_le_bytes());
+    let bytes = premises.iter().fold(bytes, framed_premise);
+    let bytes = framed(bytes, &vaults.len().to_le_bytes());
+    let bytes = vaults
         .iter()
+        .fold(bytes, |bytes, vault| framed(bytes, vault.as_bytes()));
+    NodeId(mneme_core::HashAlgorithm::Blake3.hash_bytes(&bytes))
+}
+
+/// Canonical records the premise edges themselves name.
+fn edge_roots(premises: &[PremiseEdge]) -> std::collections::BTreeSet<mneme_core::RecordId> {
+    premises
+        .iter()
+        .flat_map(|edge| edge.canonical_roots.iter().copied())
+        .collect()
+}
+
+/// Premise facts one justification names; a canonical node's premise is its record.
+fn edge_facts(node: &Node) -> impl Iterator<Item = FactRef> + '_ {
+    let is_leaf = node.rule_id == crate::lineage::CANONICAL_RULE_ID;
+    node.premises
+        .iter()
+        .filter(move |edge| !is_leaf && !edge.absent)
+        .map(|edge| (edge.predicate.clone(), edge.terms.clone()))
+}
+
+/// Canonical records one justification and its present premises store.
+fn node_roots(node: &Node) -> impl Iterator<Item = mneme_core::RecordId> + '_ {
+    let edges = node.premises.iter().filter(|edge| !edge.absent);
+    node.canonical_roots
+        .iter()
+        .copied()
+        .chain(edges.flat_map(|edge| edge.canonical_roots.iter().copied()))
+}
+
+/// Source roots one justification and its present premises store.
+fn node_sources(node: &Node) -> impl Iterator<Item = crate::SourceKey> + '_ {
+    let edges = node.premises.iter().filter(|edge| !edge.absent);
+    node.sources
+        .iter()
+        .copied()
+        .chain(edges.flat_map(|edge| edge.sources.iter().copied()))
+}
+
+/// `edge` with one premise fact's resolved provenance added.
+fn materialized_edge(edge: PremiseEdge, closure: &crate::lineage::Closure) -> PremiseEdge {
+    PremiseEdge {
+        canonical_roots: edge
+            .canonical_roots
+            .into_iter()
+            .chain(closure.roots.iter().copied())
+            .collect(),
+        sources: edge
+            .sources
+            .into_iter()
+            .chain(closure.sources.iter().copied())
+            .collect(),
+        ..edge
+    }
+}
+
+/// `node` with every present fact premise carrying its resolved provenance.
+fn materialized_node<'c, F>(node: Node, closure_of: &F) -> Node
+where
+    F: Fn(&FactRef) -> Option<&'c crate::lineage::Closure>,
+{
+    if node.rule_id == crate::lineage::CANONICAL_RULE_ID {
+        return node;
+    }
+    let premises: Vec<PremiseEdge> = node
+        .premises
+        .into_iter()
         .map(|edge| {
-            mneme_core::Value::record_named(
-                "justification-premise",
-                vec![
-                    mneme_core::Value::string(edge.predicate.clone()),
-                    mneme_core::Value::sequence(edge.terms.clone()),
-                    edge.canonical.map_or_else(
-                        || mneme_core::Value::symbol("derived"),
-                        mneme_core::RecordId::to_value,
-                    ),
-                    edge.vault.as_ref().map_or_else(
-                        || mneme_core::Value::symbol("multi"),
-                        |v| mneme_core::Value::string(v.clone()),
-                    ),
-                    mneme_core::Value::Boolean(edge.absent),
-                ],
-            )
+            let fact = (edge.predicate.clone(), edge.terms.clone());
+            match (!edge.absent).then(|| closure_of(&fact)).flatten() {
+                Some(closure) => materialized_edge(edge, closure),
+                None => edge,
+            }
         })
         .collect();
-    let payload = mneme_core::Value::record_named(
-        "justification-node-v1",
-        vec![
-            mneme_core::Value::string(head.0.clone()),
-            mneme_core::Value::sequence(head.1.clone()),
-            mneme_core::Value::string(rule_id.to_owned()),
-            mneme_core::Value::sequence(premise_values),
-            mneme_core::Value::set(vaults.iter().cloned().map(mneme_core::Value::string)),
-        ],
-    );
-    let digest = mneme_core::ContentDigest::of_payload(&payload);
-    NodeId(*digest.as_bytes())
+    let edges = premises.iter().filter(|edge| !edge.absent);
+    Node {
+        canonical_roots: node
+            .canonical_roots
+            .into_iter()
+            .chain(
+                edges
+                    .clone()
+                    .flat_map(|edge| edge.canonical_roots.iter().copied()),
+            )
+            .collect(),
+        sources: node
+            .sources
+            .into_iter()
+            .chain(edges.flat_map(|edge| edge.sources.iter().copied()))
+            .collect(),
+        premises,
+        ..node
+    }
 }
 
 #[cfg(test)]

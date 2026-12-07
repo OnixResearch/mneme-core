@@ -88,6 +88,7 @@ pub fn validate_vault_alias(alias: &str) -> Result<(), Error> {
 
 pub mod egraph;
 pub mod justification;
+pub mod maintained;
 pub mod repl;
 pub mod temporal;
 pub mod zset;
@@ -103,6 +104,10 @@ pub use justification::{
 pub type JustificationGraph = justification::Hypergraph;
 pub type JustificationNode = justification::Node;
 pub type JustificationId = justification::NodeId;
+pub use maintained::{
+    StandingQuery, StandingViewLimits, StandingViewOutcome, StandingViewRefresh,
+    StandingViewRequest, StandingViews,
+};
 pub use repl::{ReplLimits, ReplSession, ReplSessionRequest, ReplStepSummary};
 pub use temporal::{DEFAULT_MAX_INTERVALS_PER_FACT, FactValidity, IntervalSet};
 pub use zset::{
@@ -599,7 +604,13 @@ pub struct Premise {
     /// [`Premise::canonical_roots`] names every record it rests on.
     pub canonical: Option<mneme_core::RecordId>,
     /// Every canonical record the premise fact rests on, transitively.
+    ///
+    /// Evaluation stores only the premise fact's identity; query rows and
+    /// explanations fold this set, and [`Premise::sources`], from the
+    /// derivation graph when they are read, so a firing costs the same at any
+    /// derivation depth.
     pub canonical_roots: std::collections::BTreeSet<mneme_core::RecordId>,
+    /// Every source/revision root the premise fact rests on, transitively.
     pub sources: std::collections::BTreeSet<SourceKey>,
     pub source_availability: Option<String>,
     /// Originating vault alias when this premise comes from a single vault.
@@ -791,11 +802,14 @@ impl Build {
 #[derive(Clone, Debug)]
 pub(crate) struct FactData {
     supports: Vec<Derivation>,
+    /// Source roots this row adds itself: a canonical row's record sources, or
+    /// what an aggregate folded from premises it dropped. Transitive sources
+    /// are resolved on read by [`lineage`].
     sources: std::collections::BTreeSet<SourceKey>,
     truncated: bool,
     /// The canonical record a base fact came from; `None` for derived facts.
     canonical: Option<mneme_core::RecordId>,
-    /// Every canonical record the fact rests on, transitively.
+    /// Canonical records this row adds itself, under the same rule as `sources`.
     canonical_roots: std::collections::BTreeSet<mneme_core::RecordId>,
     /// Originating vault aliases this fact rests on transitively.
     vaults: std::collections::BTreeSet<String>,
@@ -1074,6 +1088,7 @@ struct QueryCacheKey {
 mod engine;
 mod freejoin;
 mod ivm;
+mod lineage;
 mod provenance;
 mod rules;
 mod verdict;
@@ -1982,6 +1997,7 @@ pub(crate) fn query_result(
     };
     rows.truncate(limit);
     let is_truncated = total > limit;
+    let rows = lineage::resolved_rows(&build.facts, rows);
     let is_terminal_failure = matches!(
         build.status,
         ExecutionStatus::Timeout | ExecutionStatus::Cancelled | ExecutionStatus::Failed

@@ -1,5 +1,9 @@
 //! Pure premise instantiation, sequenced valid-time intersection, and bounded
 //! DatalogMTL / Allen interval support assembly for [`crate::engine`].
+//!
+//! A premise naming a materialized fact records only the fact's identity, not
+//! its transitive canonical roots or sources: one firing costs the same at any
+//! derivation depth, and [`crate::lineage`] folds the transitive sets on read.
 
 /// Read-only evaluation context needed to instantiate premises and derivations.
 pub(super) struct SupportContext<'a> {
@@ -28,8 +32,6 @@ struct LiteralEvalContext<'a> {
 }
 
 struct PremiseSupport {
-    sources: std::collections::BTreeSet<crate::SourceKey>,
-    roots: std::collections::BTreeSet<mneme_core::RecordId>,
     vaults: std::collections::BTreeSet<String>,
     validity: crate::FactValidity,
     is_interval_truncated: bool,
@@ -38,8 +40,6 @@ struct PremiseSupport {
 /// Output of evaluating one body literal into premises, validity, and budget steps.
 struct LiteralSupportOutput {
     premises: Vec<crate::Premise>,
-    sources: std::collections::BTreeSet<crate::SourceKey>,
-    roots: std::collections::BTreeSet<mneme_core::RecordId>,
     vaults: std::collections::BTreeSet<String>,
     validity: Option<crate::FactValidity>,
     is_interval_truncated: bool,
@@ -68,8 +68,6 @@ pub(super) fn instantiated_support(
     }
     let super::PremiseSet {
         premises,
-        sources,
-        roots,
         vaults,
         validity,
         is_interval_truncated,
@@ -90,7 +88,7 @@ pub(super) fn instantiated_support(
         rule_id: rule.id.clone(),
         rule_version: support_ctx.context.rule_bundle_version.clone(),
         premises,
-        sources: sources.clone(),
+        sources: std::collections::BTreeSet::new(),
         vaults: vaults.clone(),
         temporal_parameters,
         revision: support_ctx.context.served_revision,
@@ -101,9 +99,9 @@ pub(super) fn instantiated_support(
     Some(super::FactContents {
         terms,
         support,
-        sources,
+        sources: std::collections::BTreeSet::new(),
         canonical: None,
-        canonical_roots: roots,
+        canonical_roots: std::collections::BTreeSet::new(),
         vaults,
         validity,
         epistemic,
@@ -154,8 +152,6 @@ pub(super) fn aggregate_support(
 
 struct MergedAggregateSupport {
     premises: Vec<crate::Premise>,
-    sources: std::collections::BTreeSet<crate::SourceKey>,
-    roots: std::collections::BTreeSet<mneme_core::RecordId>,
     vaults: std::collections::BTreeSet<String>,
     validity: crate::FactValidity,
     epistemic: crate::EpistemicStatus,
@@ -170,16 +166,12 @@ fn combine_aggregate_sets(
 ) -> Option<MergedAggregateSupport> {
     let mut premises = Vec::with_capacity(sets.len());
     let mut seen: std::collections::BTreeSet<PremiseIdentity> = std::collections::BTreeSet::new();
-    let mut sources = std::collections::BTreeSet::new();
-    let mut roots = std::collections::BTreeSet::new();
     let mut vaults = std::collections::BTreeSet::new();
     let mut validity: Option<crate::FactValidity> = None;
     let mut is_interval_truncated = false;
     let mut epistemic = crate::EpistemicStatus::ONE;
     let mut steps = 0_u64;
     for premise_set in sets {
-        sources.extend(premise_set.sources);
-        roots.extend(premise_set.roots);
         vaults.extend(premise_set.vaults);
         is_interval_truncated = is_interval_truncated || premise_set.is_interval_truncated;
         validity = match validity {
@@ -215,8 +207,6 @@ fn combine_aggregate_sets(
     }
     Some(MergedAggregateSupport {
         premises,
-        sources,
-        roots,
         vaults,
         validity: validity.unwrap_or_else(crate::FactValidity::always),
         epistemic,
@@ -231,14 +221,18 @@ fn finalize_aggregate_contents(
     row: &super::AggregateRow,
     mut merged: MergedAggregateSupport,
 ) -> super::FactContents {
-    let is_truncated = merged.premises.len() > 64 || merged.is_interval_truncated;
-    merged.premises.truncate(64);
+    let is_truncated =
+        merged.premises.len() > MAX_AGGREGATE_PREMISES || merged.is_interval_truncated;
+    let dropped = merged
+        .premises
+        .split_off(merged.premises.len().min(MAX_AGGREGATE_PREMISES));
+    let kept = dropped_premise_closure(support_ctx, &dropped);
     let temporal_parameters = merged.validity.to_temporal_parameters();
     let support = crate::Derivation {
         rule_id: rule.id.clone(),
         rule_version: support_ctx.context.rule_bundle_version.clone(),
         premises: merged.premises,
-        sources: merged.sources.clone(),
+        sources: kept.sources.clone(),
         vaults: merged.vaults.clone(),
         temporal_parameters,
         revision: support_ctx.context.served_revision,
@@ -249,13 +243,34 @@ fn finalize_aggregate_contents(
     super::FactContents {
         terms: row.head_terms.clone(),
         support,
-        sources: merged.sources,
+        sources: kept.sources,
         canonical: None,
-        canonical_roots: merged.roots,
+        canonical_roots: kept.roots,
         vaults: merged.vaults,
         validity: merged.validity,
         epistemic: merged.epistemic,
     }
+}
+
+/// Premises an aggregate support keeps before marking itself truncated.
+const MAX_AGGREGATE_PREMISES: usize = 64;
+
+/// Transitive provenance of the premises an aggregate support drops.
+///
+/// The dropped premises no longer name their facts, so their provenance is
+/// folded once here and kept as the aggregate row's own provenance.
+fn dropped_premise_closure(
+    support_ctx: &SupportContext<'_>,
+    dropped: &[crate::Premise],
+) -> crate::lineage::Closure {
+    let mut kept = crate::lineage::Closure::default();
+    for premise in dropped.iter().filter(|premise| !premise.absent) {
+        let closure =
+            crate::lineage::fact_closure(support_ctx.facts, &premise.predicate, &premise.terms);
+        kept.roots.extend(closure.roots);
+        kept.sources.extend(closure.sources);
+    }
+    kept
 }
 
 fn apply_literal_output(
@@ -264,8 +279,6 @@ fn apply_literal_output(
     max_intervals: u64,
     remaining_steps: u64,
 ) -> Result<Option<(PremiseSupport, Vec<crate::Premise>, u64)>, ()> {
-    support.sources.extend(output.sources);
-    support.roots.extend(output.roots);
     support.vaults.extend(output.vaults);
     support.is_interval_truncated = support.is_interval_truncated || output.is_interval_truncated;
     let mut extra_steps = 0_u64;
@@ -299,8 +312,6 @@ pub(super) fn premises_for_binding(
     assert!(!rule.id.is_empty());
     let mut premises = Vec::with_capacity(rule.body.len());
     let mut support = PremiseSupport {
-        sources: std::collections::BTreeSet::new(),
-        roots: std::collections::BTreeSet::new(),
         vaults: std::collections::BTreeSet::new(),
         validity: crate::FactValidity::always(),
         is_interval_truncated: false,
@@ -349,8 +360,6 @@ pub(super) fn premises_for_binding(
     debug_assert!(premises.len() <= rule.body.len().saturating_mul(2));
     Some(super::PremiseSet {
         premises,
-        sources: support.sources,
-        roots: support.roots,
         vaults: support.vaults,
         validity: support.validity,
         is_interval_truncated: support.is_interval_truncated,
@@ -433,8 +442,6 @@ fn evaluate_literal_support(
 fn empty_literal_support() -> LiteralSupportOutput {
     LiteralSupportOutput {
         premises: Vec::new(),
-        sources: std::collections::BTreeSet::new(),
-        roots: std::collections::BTreeSet::new(),
         vaults: std::collections::BTreeSet::new(),
         validity: None,
         is_interval_truncated: false,
@@ -462,6 +469,10 @@ fn resolve_active_fact<'a>(
     Some((terms, data))
 }
 
+/// A premise naming one materialized fact by identity.
+///
+/// Its transitive canonical roots and sources stay empty during evaluation;
+/// [`crate::lineage`] resolves them from the fact when supports are read.
 fn make_fact_premise(
     predicate: &str,
     terms: super::FactKey,
@@ -476,8 +487,8 @@ fn make_fact_premise(
         predicate: predicate.to_owned(),
         terms,
         canonical: data.canonical,
-        canonical_roots: data.canonical_roots.clone(),
-        sources: data.sources.clone(),
+        canonical_roots: std::collections::BTreeSet::new(),
+        sources: std::collections::BTreeSet::new(),
         source_availability: data.supports.first().and_then(|proof| {
             proof
                 .premises
@@ -499,8 +510,6 @@ fn single_fact_output(
 ) -> LiteralSupportOutput {
     LiteralSupportOutput {
         premises: vec![premise],
-        sources: data.sources.clone(),
-        roots: data.canonical_roots.clone(),
         vaults: data.vaults.clone(),
         validity: Some(bounded.validity),
         is_interval_truncated: bounded.is_truncated,
@@ -613,21 +622,15 @@ fn since_literal_support(
     if bounded.set.is_empty() {
         return Ok(None);
     }
-    let mut sources = t_data.sources.clone();
-    let mut roots = t_data.canonical_roots.clone();
     let mut vaults = t_data.vaults.clone();
     let mut premises = Vec::with_capacity(2);
     if let Some((m_terms, m_data)) = maintained_match {
-        sources.extend(m_data.sources.iter().copied());
-        roots.extend(m_data.canonical_roots.iter().copied());
         vaults.extend(m_data.vaults.iter().cloned());
         premises.push(make_fact_premise(&maintained.predicate, m_terms, m_data));
     }
     premises.push(make_fact_premise(&trigger.predicate, t_terms, t_data));
     Ok(Some(LiteralSupportOutput {
         premises,
-        sources,
-        roots,
         vaults,
         validity: Some(crate::FactValidity::Known(bounded.set)),
         is_interval_truncated: bounded.is_truncated,
@@ -659,10 +662,6 @@ fn allen_literal_support(
     if bounded.set.is_empty() {
         return Ok(None);
     }
-    let mut sources = l_data.sources.clone();
-    sources.extend(r_data.sources.iter().copied());
-    let mut roots = l_data.canonical_roots.clone();
-    roots.extend(r_data.canonical_roots.iter().copied());
     let mut vaults = l_data.vaults.clone();
     vaults.extend(r_data.vaults.iter().cloned());
     Ok(Some(LiteralSupportOutput {
@@ -670,8 +669,6 @@ fn allen_literal_support(
             make_fact_premise(&left.predicate, l_terms, l_data),
             make_fact_premise(&right.predicate, r_terms, r_data),
         ],
-        sources,
-        roots,
         vaults,
         validity: Some(crate::FactValidity::Known(bounded.set)),
         is_interval_truncated: bounded.is_truncated,
@@ -743,8 +740,6 @@ fn negative_literal_support(
     };
     Some(LiteralSupportOutput {
         premises: vec![premise],
-        sources: std::collections::BTreeSet::new(),
-        roots: std::collections::BTreeSet::new(),
         vaults,
         validity: None,
         is_interval_truncated: false,

@@ -89,7 +89,11 @@ struct IncrementalStepContext {
 
 enum RuleChangeKind {
     Added(String),
-    Retracted { is_egraph_rule: bool },
+    Retracted {
+        is_egraph_rule: bool,
+    },
+    /// A whole program evaluated over a session that holds only base facts.
+    Installed,
 }
 
 struct CommitEGraphRuleArgs {
@@ -134,6 +138,48 @@ impl ReplSession {
             requested_was_head,
         );
         let base = load_session_base(workspace, &request, &program, &context, start)?;
+        Self::from_base(base, program, context, request)
+    }
+
+    /// Open a session at one revision that already evaluates every rule of
+    /// `program` from scratch, so later revisions can advance it by deltas.
+    pub(crate) fn open_program(
+        workspace: &mut mneme_store::Workspace,
+        request: ReplSessionRequest,
+        program: crate::RuleProgram,
+    ) -> Result<Self, crate::Error> {
+        let start = crate::engine::evaluation_start();
+        let head_revision = workspace.current_revision()?;
+        let revision = request.revision.unwrap_or(head_revision);
+        let generation = workspace.eligibility_generation()?;
+        let context = build_session_context(
+            revision,
+            &request,
+            generation,
+            &program.bundle,
+            revision == head_revision,
+        );
+        let base = load_session_base(workspace, &request, &program, &context, start)?;
+        let base_program = base_only_bundle(&program.bundle)
+            .validate()
+            .map_err(crate::Error::InvalidBundle)?;
+        let mut session = Self::from_base(base, base_program, context, request)?;
+        let heads = program
+            .bundle
+            .rules
+            .iter()
+            .map(|rule| rule.head.predicate.clone())
+            .collect();
+        let _ = session.apply_incremental(program, heads, RuleChangeKind::Installed)?;
+        Ok(session)
+    }
+
+    fn from_base(
+        base: crate::engine::BaseSnapshot,
+        program: crate::RuleProgram,
+        context: crate::BuildContext,
+        request: ReplSessionRequest,
+    ) -> Result<Self, crate::Error> {
         let initial_rows = count_store_rows(&base.facts)?;
         if initial_rows > request.limits.max_total_rows {
             return Err(crate::Error::LimitExceeded(
@@ -1528,6 +1574,16 @@ fn initial_bundle(complete_predicates: &std::collections::BTreeSet<String>) -> c
         complete_predicates: complete,
         rules: Vec::new(),
     })
+}
+
+/// `bundle` with its base declarations and none of its rules.
+fn base_only_bundle(bundle: &crate::RuleBundle) -> crate::RuleBundle {
+    let mut base_only = bundle.clone();
+    base_only.rules.clear();
+    base_only
+        .complete_predicates
+        .retain(|predicate| bundle.base_predicates.contains_key(predicate));
+    base_only
 }
 
 /// Compute all derived predicates that depend (directly or transitively) on `seed`.
