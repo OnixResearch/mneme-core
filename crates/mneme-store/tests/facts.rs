@@ -2871,3 +2871,306 @@ fn recovery_refuses_a_corrupted_head_manifest_before_publishing() {
     assert_eq!(state, "pending", "no publication resumed");
     assert!(!working.exists(), "nothing was published");
 }
+
+// Read-only handles whose ledger connection was opened as immutable.
+
+/// The ledger write-ahead files present at `root`.
+fn ledger_sidecars(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    ["-wal", "-shm"]
+        .iter()
+        .map(|suffix| root.join(format!("{}{suffix}", mneme_store::LEDGER_FILE)))
+        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .collect()
+}
+
+/// A read-only handle opened while no writer holds the ledger, so its
+/// connection treats the ledger as immutable, warmed by one snapshot.
+fn immutable_read_only(root: &std::path::Path) -> (mneme_store::Workspace, mneme_store::Snapshot) {
+    assert!(
+        ledger_sidecars(root).is_empty(),
+        "the closed writer left no write-ahead files"
+    );
+    let read_only = mneme_store::Workspace::open_read_only(root, config(1_500)).expect("read-only");
+    let warm = read_only.snapshot().expect("warm");
+    assert!(
+        ledger_sidecars(root).is_empty(),
+        "the ledger was opened as immutable, creating no write-ahead files"
+    );
+    (read_only, warm)
+}
+
+#[test]
+fn an_immutable_read_only_handle_observes_a_later_forget() {
+    let temp = tempfile::tempdir().expect("temp");
+    committed_root(temp.path());
+    let assertion = mneme_core::fixtures::assertion_id();
+    let (read_only, warm) = immutable_read_only(temp.path());
+    assert!(
+        warm.records
+            .iter()
+            .any(|record| record.record_id == assertion)
+    );
+    assert_eq!(read_only.eligibility_generation().expect("generation"), 1);
+    let pinned = read_only.current_snapshot_handle().expect("pin");
+
+    let mut writer = open(temp.path(), 2_000);
+    writer
+        .commit(audit_barrier_command(
+            warm.revision,
+            "forget-immutable",
+            forget_identity_barrier(assertion, "assertion", 2),
+        ))
+        .expect("forget the assertion");
+    drop(writer);
+
+    assert_eq!(read_only.eligibility_generation().expect("generation"), 2);
+    let after = read_only.snapshot().expect("snapshot after the forget");
+    assert_eq!(after.sequence, 2);
+    assert!(
+        after
+            .records
+            .iter()
+            .all(|record| record.record_id != assertion)
+    );
+    assert!(matches!(
+        read_only.record_revisions(assertion),
+        Err(mneme_store::Failure::RetentionSuppressed { .. })
+    ));
+    assert!(
+        !matches!(read_only.current_record(assertion), Ok(Some(_))),
+        "the forgotten record is not served"
+    );
+    assert!(matches!(
+        pinned.get(assertion),
+        Err(mneme_store::Failure::BarrierAdvanced { .. })
+    ));
+    // An empty answer is refused the same way as a served one.
+    let absent = mneme_core::RecordId::from_bytes([0xee; 16]);
+    assert!(matches!(
+        pinned.get(absent),
+        Err(mneme_store::Failure::BarrierAdvanced { .. })
+    ));
+    assert!(matches!(
+        pinned.revisions_of(absent),
+        Err(mneme_store::Failure::BarrierAdvanced { .. })
+    ));
+    assert!(matches!(
+        read_only.recheck_generation(1),
+        Err(mneme_store::Failure::BarrierAdvanced {
+            pinned: 1,
+            current: 2
+        })
+    ));
+    assert!(read_only.read_trace().ledger_reopens >= 1);
+}
+
+#[test]
+fn an_immutable_read_only_handle_observes_a_later_commit_and_scrub() {
+    let temp = tempfile::tempdir().expect("temp");
+    committed_root(temp.path());
+    let (read_only, _warm) = immutable_read_only(temp.path());
+    let epoch = read_only
+        .custody_guard(1, None)
+        .expect("guard")
+        .custody()
+        .invalidation_epoch;
+
+    let mut writer = open(temp.path(), 2_000);
+    let added = mneme_core::RecordId::from_bytes([0x91; 16]);
+    commit_scoped_entity(&mut writer, &scope(), added, 0x92).expect("commit");
+    assert_eq!(read_only.current_sequence().expect("sequence"), 2);
+    let after = read_only.snapshot().expect("snapshot after the commit");
+    assert_eq!(after.sequence, 2);
+    assert!(after.records.iter().any(|record| record.record_id == added));
+
+    // Damage only a recorded blob length, so the scrub reports damage while no
+    // file a warm reuse checks moves.
+    let ledger = open_ledger(temp.path());
+    ledger
+        .execute(
+            "UPDATE blobs SET byte_length = byte_length + 1
+             WHERE digest = (SELECT digest FROM blobs ORDER BY digest LIMIT 1)",
+            [],
+        )
+        .expect("damage the recorded length");
+    drop(ledger);
+    assert!(!scrub(&mut writer).verify.is_healthy());
+
+    let reuses = read_only.read_trace().snapshot_reuses;
+    let _outcome = read_only.snapshot();
+    assert_eq!(
+        read_only.read_trace().snapshot_reuses,
+        reuses,
+        "no snapshot verified before the scrub's finding is reused"
+    );
+    assert!(
+        read_only
+            .custody_guard(1, None)
+            .expect("guard")
+            .custody()
+            .invalidation_epoch
+            > epoch,
+        "the durable invalidation epoch the scrub advanced is read"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unchanged_read_only_vault_never_reopens_its_ledger() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("vault");
+    committed_root(&root);
+    let ledger = root.join(mneme_store::LEDGER_FILE);
+    let mode = |path: &std::path::Path, bits: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).expect("chmod");
+    };
+    mode(&ledger, 0o444);
+    mode(&root, 0o555);
+
+    let read_only = mneme_store::Workspace::open_read_only(&root, config(1_500));
+    let reads = read_only.as_ref().map(|workspace| {
+        for _ in 0..3 {
+            workspace.snapshot().expect("snapshot");
+            workspace.eligibility_generation().expect("generation");
+            workspace.recheck_generation(1).expect("recheck");
+            drop(workspace.custody_guard(1, None).expect("guard"));
+            workspace
+                .current_snapshot_handle()
+                .expect("pin")
+                .get(mneme_core::fixtures::assertion_id())
+                .expect("on-demand read")
+                .expect("assertion");
+        }
+        workspace.read_trace()
+    });
+
+    mode(&root, 0o755);
+    mode(&ledger, 0o644);
+    let trace = reads.expect("a read-only handle opens the vault");
+    assert_eq!(
+        trace.ledger_reopens, 0,
+        "an unchanged ledger is never reopened"
+    );
+}
+
+#[test]
+fn an_encrypted_scope_read_from_a_writable_vault_creates_no_key_tree_sidecars() {
+    let temp = tempfile::tempdir().expect("temp");
+    let scope = confidential_scope();
+    let record = mneme_core::RecordId::from_bytes([0xa1; 16]);
+    let _revision = sealed_root(temp.path(), &scope, record);
+    let keytree = temp.path().join(mneme_store::keytree::KEYTREE_DIRECTORY);
+    let sidecars = || {
+        std::fs::read_dir(&keytree)
+            .expect("list the key trees")
+            .map(|entry| entry.expect("entry").file_name())
+            .filter(|name| !name.to_string_lossy().ends_with(".db"))
+            .collect::<Vec<_>>()
+    };
+    assert!(sidecars().is_empty(), "the closed writer left no sidecars");
+
+    let snapshot = mneme_store::Workspace::open_read_only(temp.path(), config(2_000))
+        .and_then(|workspace| workspace.snapshot())
+        .expect("a read-only handle decrypts the scope");
+    assert!(
+        snapshot
+            .records
+            .iter()
+            .any(|envelope| envelope.record_id == record)
+    );
+    assert!(sidecars().is_empty(), "the read created {:?}", sidecars());
+}
+
+#[test]
+fn a_delta_key_puncture_waits_for_a_reader_custody_guard() {
+    let temp = tempfile::tempdir().expect("temp");
+    let scope = confidential_scope();
+    let record = mneme_core::RecordId::from_bytes([0xb1; 16]);
+    let _revision = sealed_root(temp.path(), &scope, record);
+    let key_file = mneme_store::keytree::db_path(temp.path(), &scope);
+    let key_bytes = std::fs::read(&key_file).expect("key tree");
+    let reader = open(temp.path(), 1_500);
+    let generation = reader.eligibility_generation().expect("generation");
+    let guard = reader
+        .custody_guard(generation, Some(&scope))
+        .expect("shared fence");
+
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let owned = temp.path().to_path_buf();
+    let delta_scope = scope.clone();
+    let writer = std::thread::spawn(move || {
+        let outcome = (|| {
+            let mut workspace = mneme_store::Workspace::open(&owned, config(2_000))?;
+            let delta = mneme_store::portability::PortableDelta {
+                scope: delta_scope.clone(),
+                remote_revision: workspace.current_revision()?,
+                remote_sequence: workspace.current_sequence()?,
+                revisions: Vec::new(),
+                blobs: Vec::new(),
+                retention: Some(mneme_store::portability::PortableRetentionState {
+                    generation,
+                    suppressions: Vec::new(),
+                    prunings: Vec::new(),
+                    key_punctures: vec![mneme_store::KeyPunctureBarrier {
+                        scope: delta_scope,
+                        key_slot: 0xffff_fffe,
+                        generation,
+                        digest: None,
+                        signer_key_id: None,
+                        signature_hex: None,
+                    }],
+                }),
+            };
+            mneme_store::portability::ingest_delta(&delta, &mut workspace).map(drop)
+        })();
+        sender.send(()).expect("report completion");
+        outcome
+    });
+    assert!(
+        receiver
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
+        "the delta's puncture waits for the reader's shared fence"
+    );
+    // Nothing the guard vouches for changed while it was held.
+    let observer = open(temp.path(), 1_700);
+    assert_eq!(
+        observer.eligibility_generation().expect("generation"),
+        generation
+    );
+    assert!(
+        observer
+            .key_puncture_barriers(&scope)
+            .expect("barriers")
+            .is_empty()
+    );
+    assert_eq!(
+        std::fs::read(&key_file).expect("key tree"),
+        key_bytes,
+        "no key was erased under the guard"
+    );
+
+    drop(guard);
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the delta proceeds once the fence is released");
+    writer
+        .join()
+        .expect("writer thread")
+        .expect("ingest the delta");
+    assert_eq!(
+        observer
+            .key_puncture_barriers(&scope)
+            .expect("barriers")
+            .len(),
+        1
+    );
+    assert!(matches!(
+        reader.custody_guard(generation, Some(&scope)),
+        Err(mneme_store::Failure::CryptographicallyErased {
+            key_slot: 0xffff_fffe,
+            ..
+        })
+    ));
+}

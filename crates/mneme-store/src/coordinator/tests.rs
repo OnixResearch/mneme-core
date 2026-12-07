@@ -167,7 +167,7 @@ fn history_bound_refuses_before_decoding_an_over_budget_payload() {
     let total = expected.values().map(Vec::len).sum::<usize>();
     let exact = workspace
         .record_histories_in(
-            &workspace.connection,
+            &workspace.ledger().expect("ledger"),
             &snapshot,
             snapshot.revision,
             snapshot.eligibility_generation,
@@ -189,7 +189,7 @@ fn history_bound_refuses_before_decoding_an_over_budget_payload() {
     .expect("remove last blob");
     let over = workspace
         .record_histories_in(
-            &workspace.connection,
+            &workspace.ledger().expect("ledger"),
             &snapshot,
             snapshot.revision,
             snapshot.eligibility_generation,
@@ -199,7 +199,7 @@ fn history_bound_refuses_before_decoding_an_over_budget_payload() {
     assert!(matches!(over, crate::error::Failure::HistoryLimitExceeded));
     let within = workspace
         .record_histories_in(
-            &workspace.connection,
+            &workspace.ledger().expect("ledger"),
             &snapshot,
             snapshot.revision,
             snapshot.eligibility_generation,
@@ -324,7 +324,7 @@ fn a_record_payload_purged_after_a_barrier_is_a_barrier_change() {
     let mut workspace = committed_workspace(temp.path());
     let revision = workspace.current_revision().expect("current");
     let generation = workspace.eligibility_generation().expect("generation");
-    let row = super::revision_row_by_id(&workspace.connection, revision)
+    let row = super::revision_row_by_id(&workspace.ledger().expect("ledger"), revision)
         .expect("row")
         .expect("present");
     let snapshot = workspace
@@ -368,6 +368,7 @@ fn generation_barrier_takes_file_lock_before_waiting_for_sqlite_writer() {
     let mut sqlite_blocker = super::Workspace::open(&root, config()).expect("second handle");
     let transaction = sqlite_blocker
         .connection
+        .get_mut()
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .expect("hold SQLite writer lock");
     let (locked_sender, locked_receiver) = std::sync::mpsc::sync_channel(1);
@@ -412,7 +413,7 @@ fn a_source_payload_purged_after_a_barrier_is_a_barrier_change() {
     let mut workspace = committed_workspace(temp.path());
     let revision = workspace.current_revision().expect("current");
     let generation = workspace.eligibility_generation().expect("generation");
-    let row = super::revision_row_by_id(&workspace.connection, revision)
+    let row = super::revision_row_by_id(&workspace.ledger().expect("ledger"), revision)
         .expect("row")
         .expect("present");
     let snapshot = workspace
@@ -670,14 +671,12 @@ fn a_snapshot_load_keeps_one_revision_while_another_handle_commits() {
     let first = committed_workspace(temp.path());
     let mut second = super::Workspace::open(temp.path(), config()).expect("open");
     let pinned = first.snapshot().expect("pinned");
-    let row = super::revision_row_by_id(&first.connection, pinned.revision)
+    let row = super::revision_row_by_id(&first.ledger().expect("ledger"), pinned.revision)
         .expect("row")
         .expect("present");
 
-    let transaction = first
-        .connection
-        .unchecked_transaction()
-        .expect("read transaction");
+    let db = first.ledger().expect("ledger");
+    let transaction = db.unchecked_transaction().expect("read transaction");
     // The first statement of a load pins the ledger state every later statement
     // must see.
     let head = super::sweep::forgotten_suppressions_in(&transaction).expect("suppressions");
@@ -849,7 +848,8 @@ fn a_revision_delta_reads_closed_intervals_through_the_last_sequence_index() {
         "EXPLAIN QUERY PLAN {}",
         super::SQL_MEMBERSHIP_CLOSED_BETWEEN
     );
-    let mut statement = workspace.connection.prepare(&explain).expect("plan");
+    let db = workspace.ledger().expect("ledger");
+    let mut statement = db.prepare(&explain).expect("plan");
     let plan = statement
         .query_map(rusqlite::params![0_i64, 1_i64], |row| {
             row.get::<_, String>(3)

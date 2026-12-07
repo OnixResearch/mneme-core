@@ -30,7 +30,7 @@ impl super::Workspace {
         self.require_restore_suppression()?;
         let forgotten = self.forgotten_suppressions()?;
         let mut blocked_content = std::collections::BTreeSet::new();
-        for suppression in super::sweep::all_suppressions(&self.connection)? {
+        for suppression in super::sweep::all_suppressions(&*self.ledger()?)? {
             if suppression.mode == crate::lifecycle::SuppressionMode::Forgotten
                 && let Some(digest) = suppression.content_digest
             {
@@ -94,7 +94,7 @@ impl super::Workspace {
     pub(super) fn ledger_prunings(&self) -> crate::error::Result<Vec<RestoredPruning>> {
         let revision = self.current_revision()?;
         let bindings =
-            current_source_bindings(&self.connection, &self.root, revision, self.facts())?;
+            current_source_bindings(&*self.ledger()?, &self.root, revision, self.facts())?;
         Ok(bindings.prunings)
     }
 
@@ -119,6 +119,7 @@ impl super::Workspace {
         let facts = super::facts_from(&self.shared, &self.records);
         let transaction = self
             .connection
+            .get_mut()
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let application = RestoreApplication {
             operation_id: &operation_id,
@@ -219,7 +220,7 @@ impl super::Workspace {
     pub(super) fn forgotten_suppressions(
         &self,
     ) -> crate::error::Result<super::sweep::ForgottenSuppressions> {
-        super::sweep::forgotten_suppressions_in(&self.connection)
+        super::sweep::forgotten_suppressions_in(&*self.ledger()?)
     }
 
     pub(super) fn require_restore_suppression(&self) -> crate::error::Result<()> {

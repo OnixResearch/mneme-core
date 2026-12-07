@@ -218,12 +218,17 @@ fn blob_file_identity(
     if !metadata.is_file() {
         return None;
     }
+    metadata_identity(&metadata)
+}
+
+/// The identity one `symlink_metadata` call reports, of any kind of entry.
+fn metadata_identity(metadata: &std::fs::Metadata) -> Option<FileIdentity> {
     let modified = metadata.modified().ok()?;
-    let (device, inode) = metadata_device_and_inode(&metadata);
+    let (device, inode) = metadata_device_and_inode(metadata);
     Some(FileIdentity {
         byte_length: metadata.len(),
         modified,
-        changed: metadata_change_time(&metadata),
+        changed: metadata_change_time(metadata),
         device,
         inode,
     })
@@ -1344,7 +1349,15 @@ pub enum ProjectionResolution {
 /// An open workspace coordinator.
 pub struct Workspace {
     root: std::path::PathBuf,
-    connection: rusqlite::Connection,
+    /// The ledger connection; reads borrow it through [`Workspace::ledger`].
+    ///
+    /// A read-only handle replaces it when the ledger files change, so it sits
+    /// in a cell; a writable handle never replaces it.
+    connection: std::cell::RefCell<rusqlite::Connection>,
+    /// For a read-only handle, the ledger files its connection was opened
+    /// against; `None` for a writable handle, whose connection always sees the
+    /// ledger as committed.
+    ledger_files: std::cell::Cell<Option<reads::LedgerFiles>>,
     clock: Box<dyn Clock>,
     faults: Box<dyn FaultInjector>,
     blob_compression: crate::payload::BlobCompression,
@@ -1729,7 +1742,8 @@ impl Workspace {
         let hlc_last = read_max_hlc(&connection)?;
         Ok(Workspace {
             root,
-            connection,
+            connection: std::cell::RefCell::new(connection),
+            ledger_files: std::cell::Cell::new(None),
             clock: config.clock,
             faults: config.faults,
             blob_compression: crate::payload::BlobCompression::default(),
@@ -1836,6 +1850,9 @@ impl Workspace {
         }
         assert!(ledger.is_file());
         probe_read_only_lock(&root)?;
+        // Taken before the connection opens: a change that lands in between
+        // makes the next read reopen rather than go unnoticed.
+        let files = reads::ledger_files(&root);
         let connection = open_read_only_connection(&root)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version != LAYOUT_VERSION {
@@ -1871,7 +1888,8 @@ impl Workspace {
         let hlc_last = read_max_hlc(&connection)?;
         Ok(Workspace {
             root,
-            connection,
+            connection: std::cell::RefCell::new(connection),
+            ledger_files: std::cell::Cell::new(Some(files)),
             clock: config.clock,
             faults: config.faults,
             blob_compression: crate::payload::BlobCompression::default(),
@@ -1905,7 +1923,7 @@ impl Workspace {
     /// Current Hybrid Logical Clock watermark observed by this workspace handle
     /// or persisted in the ledger, whichever is newer.
     pub fn current_hlc(&self) -> crate::error::Result<mneme_kernel::hlc::HybridTimestamp> {
-        let stored = read_max_hlc(&self.connection)?;
+        let stored = read_max_hlc(&*self.ledger()?)?;
         let local = self.hlc_last.get();
         let newest = if mneme_kernel::hlc::is_before(local, stored) {
             self.hlc_last.set(stored);
@@ -1945,18 +1963,18 @@ impl Workspace {
         &self,
         revision: mneme_core::WorkspaceRevisionId,
     ) -> crate::error::Result<Option<mneme_kernel::hlc::HybridTimestamp>> {
-        let has_hlc = has_revision_hlc_columns(&self.connection)?;
+        let has_hlc = has_revision_hlc_columns(&*self.ledger()?)?;
         let row: Option<(i64, Option<i64>, Option<i64>)> = if has_hlc {
-            self.connection
+            self.ledger()?
                 .query_row(
                     "SELECT committed_at_ns, hlc_physical_ns, hlc_logical
-                     FROM revisions WHERE revision_id = ?1",
+             FROM revisions WHERE revision_id = ?1",
                     rusqlite::params![revision.as_bytes().as_slice()],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?
         } else {
-            self.connection
+            self.ledger()?
                 .query_row(
                     "SELECT committed_at_ns FROM revisions WHERE revision_id = ?1",
                     rusqlite::params![revision.as_bytes().as_slice()],
@@ -1983,7 +2001,7 @@ impl Workspace {
         read_hlc: mneme_kernel::hlc::HybridTimestamp,
     ) -> crate::error::Result<mneme_core::WorkspaceRevisionId> {
         let current_generation = self.eligibility_generation()?;
-        let has_hlc = has_revision_hlc_columns(&self.connection)?;
+        let has_hlc = has_revision_hlc_columns(&*self.ledger()?)?;
         let query = if has_hlc {
             "SELECT sequence, revision_id, committed_at_ns, eligibility_generation,
                     hlc_physical_ns, hlc_logical
@@ -1993,7 +2011,8 @@ impl Workspace {
                     NULL, NULL
              FROM revisions ORDER BY sequence DESC"
         };
-        let mut statement = self.connection.prepare(query)?;
+        let db = self.ledger()?;
+        let mut statement = db.prepare(query)?;
         let mut rows = statement.query([])?;
         let mut selected: Option<(mneme_core::WorkspaceRevisionId, u64)> = None;
         let mut genesis: Option<(mneme_core::WorkspaceRevisionId, u64)> = None;
@@ -2051,6 +2070,7 @@ impl Workspace {
         let guard = workspace.exclusive_sweep_lock()?;
         let transaction = workspace
             .connection
+            .get_mut()
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         set_meta(&transaction, META_RESTORE_PENDING, b"1")?;
         transaction.commit()?;
@@ -2127,7 +2147,7 @@ impl Workspace {
 
     /// The current committed revision identity.
     pub fn current_revision(&self) -> crate::error::Result<mneme_core::WorkspaceRevisionId> {
-        revision_from_blob(&meta_blob(&self.connection, META_CURRENT_REVISION)?)
+        revision_from_blob(&meta_blob(&*self.ledger()?, META_CURRENT_REVISION)?)
     }
 
     /// The workspace's genesis revision identity.
@@ -2135,7 +2155,7 @@ impl Workspace {
     /// A suppression ledger is bound to this identity, so a ledger exported from
     /// another workspace can never be applied here.
     pub fn genesis_revision(&self) -> crate::error::Result<mneme_core::WorkspaceRevisionId> {
-        read_genesis(&self.connection)
+        read_genesis(&*self.ledger()?)
     }
 
     /// The verified-fact cache this handle reads and fills.
@@ -2148,12 +2168,12 @@ impl Workspace {
 
     /// The current committed revision sequence.
     pub fn current_sequence(&self) -> crate::error::Result<u64> {
-        meta_u64(&self.connection, META_CURRENT_SEQUENCE)
+        meta_u64(&*self.ledger()?, META_CURRENT_SEQUENCE)
     }
 
     /// The current eligibility generation.
     pub fn eligibility_generation(&self) -> crate::error::Result<u64> {
-        meta_u64(&self.connection, META_GENERATION)
+        meta_u64(&*self.ledger()?, META_GENERATION)
     }
 
     /// Current status for interfaces and tests.
@@ -2162,7 +2182,8 @@ impl Workspace {
     /// revision, sequence, counts and generation always describe one commit
     /// rather than a mixture of two.
     pub fn status(&self) -> crate::error::Result<WorkspaceStatus> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let revision = revision_from_blob(&meta_blob(&transaction, META_CURRENT_REVISION)?)?;
         let sequence = meta_u64(&transaction, META_CURRENT_SEQUENCE)?;
         let record_count: i64 = transaction.query_row(
@@ -2207,6 +2228,7 @@ impl Workspace {
         after_lock();
         let transaction = self
             .connection
+            .get_mut()
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let next = meta_u64(&transaction, META_GENERATION)?.saturating_add(1);
         set_meta_u64(&transaction, META_GENERATION, next)?;
@@ -2253,7 +2275,7 @@ impl Workspace {
             ));
         }
         let row =
-            revision_row_by_id(&self.connection, registration.revision)?.ok_or_else(|| {
+            revision_row_by_id(&*self.ledger()?, registration.revision)?.ok_or_else(|| {
                 crate::error::Failure::Integrity {
                     revision: registration.revision,
                     reason: "projection names an unknown revision".to_owned(),
@@ -2262,6 +2284,7 @@ impl Workspace {
         let built_at = self.clock.now().nanos();
         let transaction = self
             .connection
+            .get_mut()
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let current = meta_u64(&transaction, META_GENERATION)?;
         if registration.eligibility_generation != current {
@@ -2319,16 +2342,16 @@ impl Workspace {
         if self.retention_participant(&participant.name)?.as_ref() == Some(&participant) {
             return Ok(participant);
         }
-        self.connection.execute(
+        self.ledger()?.execute(
             "INSERT INTO retention_participants (name, storage_role, supports_invalidation,
-                 supports_purge, checks_generation, inventory_locator, registered_at_ns)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(name) DO UPDATE SET storage_role = excluded.storage_role,
-                 supports_invalidation = excluded.supports_invalidation,
-                 supports_purge = excluded.supports_purge,
-                 checks_generation = excluded.checks_generation,
-                 inventory_locator = excluded.inventory_locator,
-                 registered_at_ns = excluded.registered_at_ns",
+             supports_purge, checks_generation, inventory_locator, registered_at_ns)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(name) DO UPDATE SET storage_role = excluded.storage_role,
+             supports_invalidation = excluded.supports_invalidation,
+             supports_purge = excluded.supports_purge,
+             checks_generation = excluded.checks_generation,
+             inventory_locator = excluded.inventory_locator,
+             registered_at_ns = excluded.registered_at_ns",
             rusqlite::params![
                 participant.name,
                 participant.storage_role,
@@ -2352,11 +2375,11 @@ impl Workspace {
         &self,
         name: &str,
     ) -> crate::error::Result<Option<crate::lifecycle::RetentionParticipant>> {
-        self.connection
+        self.ledger()?
             .query_row(
                 "SELECT name, storage_role, supports_invalidation, supports_purge,
-                        checks_generation, inventory_locator
-                 FROM retention_participants WHERE name = ?1",
+                checks_generation, inventory_locator
+         FROM retention_participants WHERE name = ?1",
                 rusqlite::params![name],
                 |row| {
                     Ok(crate::lifecycle::RetentionParticipant {
@@ -2376,11 +2399,11 @@ impl Workspace {
     /// Read a projection registration.
     pub fn projection(&self, name: &str) -> crate::error::Result<Option<ProjectionState>> {
         let row = self
-            .connection
+            .ledger()?
             .query_row(
                 "SELECT revision_id, revision_sequence, schema_version, rule_version,
-                        index_version, scope, eligibility_generation, built_at_ns
-                 FROM projections WHERE name = ?1",
+                index_version, scope, eligibility_generation, built_at_ns
+         FROM projections WHERE name = ?1",
                 rusqlite::params![name],
                 |row| {
                     Ok((
@@ -2540,7 +2563,7 @@ impl Workspace {
         pinned_generation: Option<u64>,
     ) -> crate::error::Result<Snapshot> {
         let _fence = self.begin_read()?;
-        let row = revision_row_by_id(&self.connection, revision)?.ok_or_else(|| {
+        let row = revision_row_by_id(&*self.ledger()?, revision)?.ok_or_else(|| {
             crate::error::Failure::Integrity {
                 revision,
                 reason: "revision is not present in the ledger".to_owned(),
@@ -2622,7 +2645,8 @@ impl Workspace {
         row: RevisionRow,
         generation: u64,
     ) -> crate::error::Result<Snapshot> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let loaded = self.cached_snapshot_in(&transaction, &row, generation);
         match loaded {
             Ok(snapshot) => {
@@ -2645,7 +2669,8 @@ impl Workspace {
         generation: u64,
         check: PayloadCheck,
     ) -> crate::error::Result<Snapshot> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let built = self.build_snapshot_in(&transaction, row, generation, check);
         self.count(|trace| trace.snapshot_builds = trace.snapshot_builds.saturating_add(1));
         match built {
@@ -2838,7 +2863,7 @@ impl Workspace {
         let algorithm = digest_32(full_digest)
             .ok()
             .and_then(|key| lengths.get(&key).map(|entry| entry.0.algorithm()))
-            .map_or_else(|| blob_algorithm(&self.connection, full_digest), Ok)?;
+            .map_or_else(|| blob_algorithm(&*self.ledger()?, full_digest), Ok)?;
         let digest = digest_with(
             envelope_digest,
             algorithm.symbol(),
@@ -2987,7 +3012,8 @@ impl Workspace {
         let _fence = self.begin_read()?;
         let context = self.current_revision()?;
         let generation = self.eligibility_generation()?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let loaded = self.record_revisions_in(&transaction, record_id, context, generation);
         match loaded {
             Ok(records) => {
@@ -3088,7 +3114,8 @@ impl Workspace {
         let _fence = self.begin_read()?;
         let context = self.current_revision()?;
         let generation = self.eligibility_generation()?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let loaded = self.record_histories_in(
             &transaction,
             snapshot,
@@ -3218,7 +3245,8 @@ impl Workspace {
         let _fence = self.begin_read()?;
         let context = self.current_revision()?;
         let generation = self.eligibility_generation()?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let loaded =
             self.record_histories_of_in(&transaction, snapshot, records, context, generation);
         match loaded {
@@ -3282,9 +3310,8 @@ impl Workspace {
         &self,
     ) -> crate::error::Result<std::collections::BTreeMap<mneme_core::WorkspaceRevisionId, u64>>
     {
-        let mut statement = self
-            .connection
-            .prepare("SELECT revision_id, sequence FROM revisions")?;
+        let db = self.ledger()?;
+        let mut statement = db.prepare("SELECT revision_id, sequence FROM revisions")?;
         let rows = statement.query_map([], |row| {
             Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
         })?;
@@ -3316,7 +3343,8 @@ impl Workspace {
         revisions: &std::collections::BTreeSet<mneme_core::WorkspaceRevisionId>,
     ) -> crate::error::Result<std::collections::BTreeMap<mneme_core::WorkspaceRevisionId, u64>>
     {
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let loaded = revision_sequences_lookup(&transaction, revisions);
         match loaded {
             Ok(sequences) => {
@@ -3346,7 +3374,8 @@ impl Workspace {
         if revisions.len() > MAX_NAMED_REVISIONS {
             return Err(crate::error::Failure::HistoryLimitExceeded);
         }
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let loaded = revision_commits_lookup(&transaction, revisions);
         match loaded {
             Ok(commits) => {
@@ -3374,7 +3403,8 @@ impl Workspace {
         let _fence = self.begin_read()?;
         let context = self.current_revision()?;
         let generation = self.eligibility_generation()?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let loaded = self.record_revision_commits_in(
             &transaction,
             record_id,
@@ -3517,7 +3547,7 @@ impl Workspace {
     ) -> crate::error::Result<Option<mneme_core::WorkspaceRevisionId>> {
         let _fence = self.begin_read()?;
         let stored = self
-            .connection
+            .ledger()?
             .query_row(
                 "SELECT revision_id FROM revisions WHERE sequence = ?1",
                 rusqlite::params![db_i64(sequence, "sequence")?],
@@ -3542,8 +3572,8 @@ impl Workspace {
         pinned_generation: Option<u64>,
     ) -> crate::error::Result<RevisionDelta> {
         let _fence = self.begin_read()?;
-        let row_from = require_revision_row(&self.connection, from)?;
-        let row_to = require_revision_row(&self.connection, to)?;
+        let row_from = require_revision_row(&*self.ledger()?, from)?;
+        let row_to = require_revision_row(&*self.ledger()?, to)?;
         let generation = self.eligibility_generation()?;
         if let Some(pinned) = pinned_generation
             && pinned != generation
@@ -3553,7 +3583,8 @@ impl Workspace {
                 current: generation,
             });
         }
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let delta = self
             .build_revision_delta_in(&transaction, &row_from, &row_to, generation)
             .map_err(|error| self.explain_barrier(error, generation));
@@ -4931,7 +4962,8 @@ impl Workspace {
     /// Digest of the current committed revision's manifest.
     #[allow(unknown_lints, assertion_density)] // returns Result instead of panicking on layout mismatches
     pub fn head_revision_digest(&self) -> crate::error::Result<mneme_core::ContentDigest> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let sequence = meta_u64(&transaction, META_CURRENT_SEQUENCE)?;
         let (digest_bytes, algorithm): (Vec<u8>, Option<String>) = transaction.query_row(
             "SELECT manifest_digest, manifest_algorithm FROM revisions WHERE sequence = ?1",

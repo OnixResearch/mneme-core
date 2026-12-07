@@ -29,7 +29,8 @@ impl super::Workspace {
         // Pruning decisions are derived from current source bindings, which the
         // recovery reader owns; read them before opening this transaction.
         let prunings = self.ledger_prunings()?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let loaded =
             self.export_portable_retention_in(&transaction, scope, context, generation, &prunings);
         match loaded {
@@ -134,6 +135,13 @@ impl super::Workspace {
     /// projections inside the same transaction, and advances the eligibility
     /// generation barrier monotonically. Returns `true` if any suppression or
     /// generation advanced.
+    ///
+    /// Like [`super::Workspace::apply_key_puncture_barrier`], the exclusive
+    /// workspace lock is taken before the ledger's writer lock and held until
+    /// the merge commits, so a reader holding the shared lock through
+    /// [`super::Workspace::custody_guard`] either finishes before a key is
+    /// punctured or the generation advances, or observes the change. Every
+    /// handle of this process then drops what it verified before the merge.
     pub(crate) fn merge_portable_retention(
         &mut self,
         scope: &mneme_core::ScopeId,
@@ -146,6 +154,7 @@ impl super::Workspace {
             ));
         }
         let rows = installation_rows(state)?;
+        let _guard = self.exclusive_sweep_lock()?;
         let current_sequence = self.current_sequence()?;
         let current_generation = self.eligibility_generation()?;
         let genesis = self.genesis_revision()?;
@@ -153,6 +162,7 @@ impl super::Workspace {
 
         let transaction = self
             .connection
+            .get_mut()
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let strongest_existing = collect_strongest_existing_suppressions(&transaction)?;
         let (merged_rows, applied_suppressions, has_strengthened) =
@@ -179,6 +189,11 @@ impl super::Workspace {
         transaction.commit()?;
 
         let has_changed = has_strengthened || is_generation_advanced || has_punctured;
+        // Recording a puncture advances the durable invalidation epoch even when
+        // the slot was already punctured, so the in-process epoch follows it.
+        if has_changed || !state.key_punctures.is_empty() {
+            self.announce_invalidation();
+        }
         if has_changed {
             self.realign_facts(next_generation);
             *self.requirements.borrow_mut() = None;
@@ -191,8 +206,8 @@ impl super::Workspace {
         &self,
         scope: &mneme_core::ScopeId,
     ) -> crate::error::Result<ForgottenFilter> {
-        let suppressions = super::sweep::forgotten_suppressions_in(&self.connection)?;
-        let content_digests = forgotten_digests(&self.connection, scope)?;
+        let suppressions = super::sweep::forgotten_suppressions_in(&*self.ledger()?)?;
+        let content_digests = forgotten_digests(&*self.ledger()?, scope)?;
         Ok(ForgottenFilter {
             identities: suppressions.identities,
             revisions: suppressions.revisions,
@@ -837,7 +852,7 @@ impl super::Workspace {
     /// Whether `scope` is encrypted in this workspace: by its name, by the
     /// ledger's record of its initialized key tree, or by a key file on disk.
     pub fn is_scope_encrypted(&self, scope: &mneme_core::ScopeId) -> crate::error::Result<bool> {
-        is_scope_encrypted_in(&self.connection, &self.root, scope)
+        is_scope_encrypted_in(&*self.ledger()?, &self.root, scope)
     }
 
     /// Decide whether a commit stages `scope`'s blobs encrypted, initializing
@@ -850,7 +865,7 @@ impl super::Workspace {
         &self,
         scope: &mneme_core::ScopeId,
     ) -> crate::error::Result<bool> {
-        if !is_scope_encrypted_in(&self.connection, &self.root, scope)? {
+        if !is_scope_encrypted_in(&*self.ledger()?, &self.root, scope)? {
             return Ok(false);
         }
         self.initialize_key_tree(scope)?;
@@ -860,10 +875,10 @@ impl super::Workspace {
     /// Open or create `scope`'s key tree and record it in the ledger, refusing
     /// a recorded key tree that was removed.
     fn initialize_key_tree(&self, scope: &mneme_core::ScopeId) -> crate::error::Result<()> {
-        require_key_tree_in(&self.connection, &self.root, scope)?;
+        require_key_tree_in(&*self.ledger()?, &self.root, scope)?;
         let _tree = crate::keytree::PuncturableTree::open_or_init(&self.root, scope)?;
         let is_named: Option<i64> =
-            rusqlite::OptionalExtension::optional(self.connection.query_row(
+            rusqlite::OptionalExtension::optional(self.ledger()?.query_row(
                 "SELECT 1 FROM encrypted_scopes WHERE key_file = ?1 AND scope IS NOT NULL",
                 rusqlite::params![crate::keytree::key_file_name(scope)],
                 |row| row.get(0),
@@ -871,9 +886,9 @@ impl super::Workspace {
         if is_named.is_some() {
             return Ok(());
         }
-        self.connection.execute(
+        self.ledger()?.execute(
             "INSERT INTO encrypted_scopes (key_file, scope) VALUES (?1, ?2)
-             ON CONFLICT(key_file) DO UPDATE SET scope = COALESCE(scope, excluded.scope)",
+         ON CONFLICT(key_file) DO UPDATE SET scope = COALESCE(scope, excluded.scope)",
             rusqlite::params![crate::keytree::key_file_name(scope), scope.to_string()],
         )?;
         Ok(())
@@ -897,6 +912,7 @@ impl super::Workspace {
         let _guard = self.exclusive_sweep_lock()?;
         let transaction = self
             .connection
+            .get_mut()
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         ensure_retention_punctures_table(&transaction)?;
         let report = if let Some(mut tree) =
@@ -923,10 +939,10 @@ impl super::Workspace {
         &self,
         scope: &mneme_core::ScopeId,
     ) -> crate::error::Result<Vec<crate::keytree::KeyPunctureBarrier>> {
-        if !super::table_exists(&self.connection, "retention_punctures")? {
+        if !super::table_exists(&*self.ledger()?, "retention_punctures")? {
             return Ok(Vec::new());
         }
-        load_puncture_barriers_in(&self.connection, scope)
+        load_puncture_barriers_in(&*self.ledger()?, scope)
     }
 
     /// Active maximal frontier revisions for `record_id` in `snapshot`, sorted
@@ -952,9 +968,9 @@ impl super::Workspace {
         &self,
         record_id: mneme_core::RecordId,
     ) -> crate::error::Result<mneme_kernel::calm::SuppressionLevel> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT mode FROM retention_suppressions WHERE target_id = ?1")?;
+        let db = self.ledger()?;
+        let mut statement =
+            db.prepare("SELECT mode FROM retention_suppressions WHERE target_id = ?1")?;
         let modes = statement
             .query_map(rusqlite::params![record_id.as_bytes().as_slice()], |row| {
                 row.get::<_, String>(0)

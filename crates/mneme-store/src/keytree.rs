@@ -283,12 +283,6 @@ fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
     left.dev() == right.dev() && left.ino() == right.ino()
 }
 
-/// Whether the current user may not write at `path` (permissions or a
-/// read-only mount).
-fn is_unwritable(path: &std::path::Path) -> bool {
-    rustix::fs::access(path, rustix::fs::Access::WRITE_OK).is_err()
-}
-
 /// Most key-tree entries one directory digest lists; a directory beyond it
 /// hashes to its own value, so it still invalidates every verified fact.
 const MAX_KEY_FILES: usize = 65_536;
@@ -399,10 +393,17 @@ impl PuncturableTree {
         let dir = root.join(KEYTREE_DIRECTORY);
         std::fs::create_dir_all(&dir).map_err(|error| crate::error::Failure::io(&dir, error))?;
         // A key-tree path that is a symbolic link or a special file is refused
-        // before SQLite could follow it.
+        // before SQLite could follow it, and SQLite itself refuses to open a
+        // path that a symbolic link replaced in between.
         let _existing = existing_key_file(root, scope)?;
         let path = db_path(root, scope);
-        let connection = rusqlite::Connection::open(&path)?;
+        let connection = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
         connection.execute_batch(KEYTREE_DDL)?;
         let tree = Self {
             scope: scope.clone(),
@@ -414,7 +415,8 @@ impl PuncturableTree {
 
     /// Open an existing GGM key tree for `scope` without creating a new one.
     ///
-    /// A key-tree path that is a symbolic link or not a regular file is refused.
+    /// A key-tree path that is a symbolic link or not a regular file is refused,
+    /// and SQLite opens it without following a link or creating a file.
     pub fn open_existing(
         root: &std::path::Path,
         scope: &mneme_core::ScopeId,
@@ -422,7 +424,12 @@ impl PuncturableTree {
         let Some(path) = existing_key_file(root, scope)? else {
             return Ok(None);
         };
-        let connection = rusqlite::Connection::open(&path)?;
+        let connection = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
         connection.execute_batch("PRAGMA secure_delete = ON; PRAGMA synchronous = FULL;")?;
         Ok(Some(Self {
             scope: scope.clone(),
@@ -432,10 +439,12 @@ impl PuncturableTree {
 
     /// Open an existing GGM key tree for `scope` for key derivation only.
     ///
-    /// The connection is read-only and never writes the key tree. On a
-    /// read-only location (permissions or mount) without a write-ahead log the
-    /// file is opened as immutable, so no `-wal` or `-shm` sidecar is created.
-    /// A key-tree path that is a symbolic link or not a regular file is refused.
+    /// The connection is read-only and never writes the key tree. Without a
+    /// non-empty write-ahead log, wherever the key tree lives, the file is
+    /// opened as immutable, so no `-wal` or `-shm` sidecar is created; with one,
+    /// it is opened read-only so its committed frames are read. A key-tree path
+    /// that is a symbolic link or not a regular file is refused, and SQLite
+    /// opens it without following a link.
     pub fn open_existing_read_only(
         root: &std::path::Path,
         scope: &mneme_core::ScopeId,
@@ -446,20 +455,20 @@ impl PuncturableTree {
         let mut wal = path.clone().into_os_string();
         wal.push("-wal");
         let has_wal = std::fs::symlink_metadata(&wal).is_ok_and(|metadata| metadata.len() > 0);
-        let is_read_only_location =
-            path.parent().is_some_and(is_unwritable) || is_unwritable(&path);
-        let connection = if is_read_only_location && !has_wal {
+        let connection = if has_wal {
+            rusqlite::Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?
+        } else {
             rusqlite::Connection::open_with_flags(
                 crate::coordinator::immutable_sqlite_uri(&path)?,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                     | rusqlite::OpenFlags::SQLITE_OPEN_URI
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?
-        } else {
-            rusqlite::Connection::open_with_flags(
-                &path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?
         };
         connection.pragma_update(None, "query_only", true)?;

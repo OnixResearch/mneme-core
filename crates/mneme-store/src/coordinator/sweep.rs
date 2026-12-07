@@ -10,12 +10,12 @@ impl super::Workspace {
         operation_id: &str,
     ) -> crate::error::Result<Option<crate::lifecycle::RetentionOperation>> {
         let row = self
-            .connection
+            .ledger()?
             .query_row(
                 "SELECT operation_id, operation_kind, actor, scope, policy_version, state,
-                        generation, outcome_revision, outcome_sequence, retained_metadata,
-                        created_at_ns, updated_at_ns
-                 FROM retention_operations WHERE operation_id = ?1",
+                generation, outcome_revision, outcome_sequence, retained_metadata,
+                created_at_ns, updated_at_ns
+         FROM retention_operations WHERE operation_id = ?1",
                 rusqlite::params![operation_id],
                 raw_retention_operation,
             )
@@ -31,13 +31,13 @@ impl super::Workspace {
         idempotency_key: &str,
     ) -> crate::error::Result<Option<crate::lifecycle::RetentionOperation>> {
         let row = self
-            .connection
+            .ledger()?
             .query_row(
                 "SELECT operation_id, operation_kind, actor, scope, policy_version, state,
-                        generation, outcome_revision, outcome_sequence, retained_metadata,
-                        created_at_ns, updated_at_ns
-                 FROM retention_operations
-                 WHERE actor = ?1 AND scope = ?2 AND idempotency_key = ?3",
+                generation, outcome_revision, outcome_sequence, retained_metadata,
+                created_at_ns, updated_at_ns
+         FROM retention_operations
+         WHERE actor = ?1 AND scope = ?2 AND idempotency_key = ?3",
                 rusqlite::params![actor, scope.to_string(), idempotency_key],
                 raw_retention_operation,
             )
@@ -50,9 +50,10 @@ impl super::Workspace {
         &self,
         operation_id: &str,
     ) -> crate::error::Result<Vec<crate::lifecycle::RetentionSelector>> {
-        let mut statement = self.connection.prepare(
+        let db = self.ledger()?;
+        let mut statement = db.prepare(
             "SELECT ordinal, selector_kind, target_id, target_revision, target_digest
-             FROM retention_selectors WHERE operation_id = ?1 ORDER BY ordinal",
+                 FROM retention_selectors WHERE operation_id = ?1 ORDER BY ordinal",
         )?;
         let rows = statement
             .query_map(rusqlite::params![operation_id], |row| {
@@ -78,7 +79,7 @@ impl super::Workspace {
                     .transpose()?,
                 digest: digest
                     .map(|bytes| {
-                        let algorithm = super::blob_algorithm(&self.connection, &bytes)?;
+                        let algorithm = super::blob_algorithm(&*self.ledger()?, &bytes)?;
                         super::digest_with(
                             &bytes,
                             algorithm.symbol(),
@@ -99,7 +100,7 @@ impl super::Workspace {
         &self,
         operation_id: &str,
     ) -> crate::error::Result<Vec<crate::lifecycle::RetentionSuppression>> {
-        Ok(all_suppressions(&self.connection)?
+        Ok(all_suppressions(&*self.ledger()?)?
             .into_iter()
             .filter(|suppression| suppression.operation_id == operation_id)
             .collect())
@@ -109,7 +110,7 @@ impl super::Workspace {
     pub fn active_suppressions(
         &self,
     ) -> crate::error::Result<Vec<crate::lifecycle::RetentionSuppression>> {
-        all_suppressions(&self.connection)
+        all_suppressions(&*self.ledger()?)
     }
 
     /// Managed locations and their cleanup state.
@@ -117,9 +118,10 @@ impl super::Workspace {
         &self,
         operation_id: &str,
     ) -> crate::error::Result<Vec<crate::lifecycle::RetentionLocationStateRecord>> {
-        let mut statement = self.connection.prepare(
+        let db = self.ledger()?;
+        let mut statement = db.prepare(
             "SELECT location_id, location_kind, locator, state, attempts, verified, detail_code
-             FROM retention_locations WHERE operation_id = ?1 ORDER BY location_id",
+                 FROM retention_locations WHERE operation_id = ?1 ORDER BY location_id",
         )?;
         let rows = statement
             .query_map(rusqlite::params![operation_id], |row| {
@@ -163,9 +165,9 @@ impl super::Workspace {
         operation_id: &str,
         state: crate::lifecycle::RetentionJobState,
     ) -> crate::error::Result<()> {
-        let changed = self.connection.execute(
+        let changed = self.ledger()?.execute(
             "UPDATE retention_operations SET state = ?1, updated_at_ns = ?2
-             WHERE operation_id = ?3",
+         WHERE operation_id = ?3",
             rusqlite::params![state.as_str(), self.clock.now().nanos(), operation_id],
         )?;
         if changed == 0 {
@@ -192,7 +194,7 @@ impl super::Workspace {
         locator: &str,
     ) -> crate::error::Result<crate::lifecycle::BlobPurgeOutcome> {
         let digest = super::recovery::digest_from_locator(
-            &self.connection,
+            &*self.ledger()?,
             &self.root,
             location_kind,
             locator,
@@ -207,6 +209,7 @@ impl super::Workspace {
         let facts = super::facts_from(&self.shared, &self.records);
         let transaction = self
             .connection
+            .get_mut()
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let requirements =
             cached_retention_requirements(&self.requirements, &self.root, &transaction, facts)?;
@@ -263,7 +266,7 @@ impl super::Workspace {
         let relative = crate::payload::validate_relative_path(relative)?;
         let relative_text = relative.to_string_lossy().into_owned();
         let digest = super::recovery::digest_from_locator(
-            &self.connection,
+            &*self.ledger()?,
             &self.root,
             "source-blob",
             digest_hex,
@@ -306,7 +309,7 @@ impl super::Workspace {
         relative: &str,
         digest: mneme_core::ContentDigest,
     ) -> crate::error::Result<bool> {
-        let requirements = self.cached_requirements(&self.connection)?;
+        let requirements = self.cached_requirements(&*self.ledger()?)?;
         if requirements.pending_paths.contains(relative) {
             return Ok(true);
         }
@@ -362,13 +365,13 @@ impl super::Workspace {
         location_id: &str,
         locator: &str,
     ) -> crate::error::Result<crate::lifecycle::BlobPurgeOutcome> {
-        let (relative, planned) =
-            match parse_participant_locator(&self.connection, &self.root, locator) {
-                Ok(parsed) => parsed,
-                Err(detail) => {
-                    return self.retain_participant_file(operation_id, location_id, detail);
-                }
-            };
+        let parsed = parse_participant_locator(&*self.ledger()?, &self.root, locator);
+        let (relative, planned) = match parsed {
+            Ok(parsed) => parsed,
+            Err(detail) => {
+                return self.retain_participant_file(operation_id, location_id, detail);
+            }
+        };
         if crate::payload::validate_relative_path(relative).is_err() {
             return self.retain_participant_file(
                 operation_id,
@@ -543,10 +546,10 @@ impl super::Workspace {
         operation_id: &str,
         location_id: &str,
     ) -> crate::error::Result<(String, String)> {
-        self.connection
+        self.ledger()?
             .query_row(
                 "SELECT location_kind, locator FROM retention_locations
-                 WHERE operation_id = ?1 AND location_id = ?2",
+         WHERE operation_id = ?1 AND location_id = ?2",
                 rusqlite::params![operation_id, location_id],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             )
@@ -589,7 +592,8 @@ impl super::Workspace {
         operation_id: &str,
     ) -> crate::error::Result<std::collections::BTreeSet<[u8; 32]>> {
         let mut targets = std::collections::BTreeSet::new();
-        let mut statement = self.connection.prepare(
+        let db = self.ledger()?;
+        let mut statement = db.prepare(
             "SELECT location_kind, locator FROM retention_locations WHERE operation_id = ?1",
         )?;
         let rows = statement
@@ -615,9 +619,10 @@ impl super::Workspace {
             }
             targets.insert(digest);
         }
-        let mut statement = self.connection.prepare(
+        let db = self.ledger()?;
+        let mut statement = db.prepare(
             "SELECT content_digest FROM retention_suppressions
-             WHERE operation_id = ?1 AND content_digest IS NOT NULL",
+                 WHERE operation_id = ?1 AND content_digest IS NOT NULL",
         )?;
         let rows = statement
             .query_map(rusqlite::params![operation_id], |row| {
@@ -691,7 +696,7 @@ impl super::Workspace {
         location_id: &str,
     ) -> crate::error::Result<()> {
         let targets = self.retention_target_digests(operation_id)?;
-        let is_found = match ledger_holds_targets(&self.connection, &targets) {
+        let is_found = match ledger_holds_targets(&*self.ledger()?, &targets) {
             Ok(is_found) => is_found,
             Err(_) => {
                 return self.record_location_state(
@@ -795,9 +800,10 @@ impl super::Workspace {
         operation_id: &str,
         locator: &str,
     ) -> crate::error::Result<Option<std::collections::BTreeSet<String>>> {
-        let mut statement = self.connection.prepare(
+        let db = self.ledger()?;
+        let mut statement = db.prepare(
             "SELECT locator FROM retention_locations
-             WHERE operation_id = ?1 AND location_kind = 'participant-file'",
+                 WHERE operation_id = ?1 AND location_kind = 'participant-file'",
         )?;
         let rows = statement.query_map(rusqlite::params![operation_id], |row| {
             row.get::<_, String>(0)
@@ -959,10 +965,11 @@ impl super::Workspace {
     pub fn retention_participants(
         &self,
     ) -> crate::error::Result<Vec<crate::lifecycle::RetentionParticipant>> {
-        let mut statement = self.connection.prepare(
+        let db = self.ledger()?;
+        let mut statement = db.prepare(
             "SELECT name, storage_role, supports_invalidation, supports_purge,
-                    checks_generation, inventory_locator
-             FROM retention_participants ORDER BY name",
+                        checks_generation, inventory_locator
+                 FROM retention_participants ORDER BY name",
         )?;
         let rows = statement
             .query_map([], |row| {
@@ -1033,7 +1040,7 @@ impl super::Workspace {
         update: RetentionLocationUpdate<'_>,
     ) -> crate::error::Result<()> {
         update_retention_location_in(
-            &self.connection,
+            &*self.ledger()?,
             self.clock.now().nanos(),
             operation_id,
             location_id,
@@ -1046,7 +1053,7 @@ impl super::Workspace {
     pub fn retention_required_digests(
         &self,
     ) -> crate::error::Result<std::collections::BTreeSet<[u8; 32]>> {
-        Ok(self.cached_requirements(&self.connection)?.digests)
+        Ok(self.cached_requirements(&*self.ledger()?)?.digests)
     }
 
     /// The required-digest and working-path sets for one ledger state.

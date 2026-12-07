@@ -332,6 +332,7 @@ impl super::Workspace {
     pub(super) fn repair_metadata_projection(&mut self) -> crate::error::Result<()> {
         let transaction = self
             .connection
+            .get_mut()
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         rebuild_from_ledger_in(&transaction, &self.root)?;
         transaction.commit()?;
@@ -347,7 +348,8 @@ impl super::Workspace {
         let _fence = self.begin_read()?;
         let max_rows = bounded_page_rows(query.limit)?;
         let context = self.current_revision()?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let page = query_entities_in(&transaction, query, max_rows, context)?;
         transaction.commit()?;
         Ok(page)
@@ -362,7 +364,8 @@ impl super::Workspace {
         let _fence = self.begin_read()?;
         let max_rows = bounded_page_rows(query.limit)?;
         let context = self.current_revision()?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let page = query_relations_in(&transaction, query, max_rows, context)?;
         transaction.commit()?;
         Ok(page)
@@ -377,7 +380,8 @@ impl super::Workspace {
         let _fence = self.begin_read()?;
         let max_rows = bounded_page_rows(query.limit)?;
         let context = self.current_revision()?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let page = query_documents_in(&transaction, query, max_rows, context)?;
         transaction.commit()?;
         Ok(page)
@@ -392,7 +396,8 @@ impl super::Workspace {
         let _fence = self.begin_read()?;
         let context = self.current_revision()?;
         let generation = self.eligibility_generation()?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         match self.current_record_in(&transaction, record_id, context, generation) {
             Ok(record) => {
                 transaction.commit()?;
@@ -1103,7 +1108,7 @@ mod tests {
             super::super::Workspace::create(temp.path(), config(1_000)).expect("create");
 
         let plan = query_plan_details(
-            &workspace.connection,
+            &workspace.ledger().expect("ledger"),
             "SELECT record_id FROM entities WHERE external_id = ?1 ORDER BY record_id LIMIT ?2",
             &[
                 rusqlite::types::Value::Text("ext-1".to_owned()),
@@ -1121,7 +1126,7 @@ mod tests {
         );
 
         let scoped_plan = query_plan_details(
-            &workspace.connection,
+            &workspace.ledger().expect("ledger"),
             "SELECT record_id FROM entities WHERE scope = ?1 AND external_id = ?2 ORDER BY record_id LIMIT ?3",
             &[
                 rusqlite::types::Value::Text(scope().to_string()),
@@ -1137,7 +1142,7 @@ mod tests {
         );
 
         let type_plan = query_plan_details(
-            &workspace.connection,
+            &workspace.ledger().expect("ledger"),
             "SELECT record_id FROM entities WHERE scope = ?1 AND entity_type = ?2 ORDER BY record_id LIMIT ?3",
             &[
                 rusqlite::types::Value::Text(scope().to_string()),
@@ -1153,7 +1158,7 @@ mod tests {
         );
 
         let from_plan = query_plan_details(
-            &workspace.connection,
+            &workspace.ledger().expect("ledger"),
             "SELECT record_id FROM relations WHERE from_id = ?1 ORDER BY record_id LIMIT ?2",
             &[
                 rusqlite::types::Value::Blob(vec![1_u8; 16]),
@@ -1168,7 +1173,7 @@ mod tests {
         );
 
         let doc_plan = query_plan_details(
-            &workspace.connection,
+            &workspace.ledger().expect("ledger"),
             "SELECT record_id FROM documents WHERE scope = ?1 ORDER BY record_id LIMIT ?2",
             &[
                 rusqlite::types::Value::Text(scope().to_string()),
@@ -1293,14 +1298,16 @@ mod tests {
 
         workspace
             .connection
+            .get_mut()
             .execute_batch(
                 "DROP TABLE entities;
-                 DROP TABLE relations;
-                 DROP TABLE documents;",
+         DROP TABLE relations;
+         DROP TABLE documents;",
             )
             .expect("drop projection tables");
         workspace
             .connection
+            .get_mut()
             .execute(
                 "DELETE FROM meta WHERE key = ?1",
                 rusqlite::params![super::super::META_METADATA_PROJECTION_FORMAT],
@@ -1379,6 +1386,7 @@ mod tests {
 
         workspace
             .connection
+            .get_mut()
             .execute_batch("DELETE FROM entities;")
             .expect("corrupt projection");
         assert!(

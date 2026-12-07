@@ -71,6 +71,9 @@ pub struct ReadTrace {
     /// Record and retained-source payloads read from disk and hashed, i.e. the
     /// loads no verified fact could answer.
     pub payloads_read: u64,
+    /// Read-only ledger connections reopened because the ledger or one of its
+    /// write-ahead files changed after the connection was opened.
+    pub ledger_reopens: u64,
 }
 
 /// The custody facts a verified read is bound to.
@@ -92,6 +95,34 @@ pub struct CustodyState {
     /// The durable invalidation epoch, advanced by every key puncture and by
     /// every scrub that finds damage.
     pub invalidation_epoch: u64,
+}
+
+/// The identities of a ledger and its two write-ahead files, each `None` while
+/// the file is absent.
+///
+/// A read-only handle records these when it opens its ledger connection. Its
+/// connection may treat the ledger as immutable, so before every use the handle
+/// takes them again (three `symlink_metadata` calls) and reopens the connection
+/// when they differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LedgerFiles {
+    ledger: Option<super::FileIdentity>,
+    wal: Option<super::FileIdentity>,
+    shm: Option<super::FileIdentity>,
+}
+
+/// The ledger files of the workspace at `root`, as they are now.
+pub(super) fn ledger_files(root: &std::path::Path) -> LedgerFiles {
+    let identity = |name: &str| {
+        std::fs::symlink_metadata(root.join(name))
+            .ok()
+            .and_then(|metadata| super::metadata_identity(&metadata))
+    };
+    LedgerFiles {
+        ledger: identity(super::LEDGER_FILE),
+        wal: identity(&format!("{}-wal", super::LEDGER_FILE)),
+        shm: identity(&format!("{}-shm", super::LEDGER_FILE)),
+    }
 }
 
 /// Everything one verified fact was verified under.
@@ -581,6 +612,40 @@ impl super::Workspace {
         self.trace.get()
     }
 
+    /// The ledger connection, current with the ledger on disk.
+    ///
+    /// A read-only handle may have opened its ledger as immutable, which
+    /// SQLite never re-reads and which ignores a write-ahead log created later.
+    /// So whenever the ledger or its write-ahead files no longer have the
+    /// identities the connection was opened against, the connection is reopened
+    /// before it is lent out; while they are unchanged nothing is reopened. A
+    /// connection already lent out belongs to a read that made this check when
+    /// it began, and is left in place.
+    pub(super) fn ledger(&self) -> crate::error::Result<std::cell::Ref<'_, rusqlite::Connection>> {
+        if let Some(opened) = self.ledger_files.get() {
+            self.reopen_changed_ledger(opened)?;
+        }
+        self.connection.try_borrow().map_err(|_| {
+            crate::error::Failure::InvalidCommand("the ledger connection is in use".to_owned())
+        })
+    }
+
+    /// Reopen a read-only handle's connection when the ledger files changed
+    /// since `opened`.
+    fn reopen_changed_ledger(&self, opened: LedgerFiles) -> crate::error::Result<()> {
+        let current = ledger_files(&self.root);
+        if current == opened {
+            return Ok(());
+        }
+        let Ok(mut connection) = self.connection.try_borrow_mut() else {
+            return Ok(());
+        };
+        *connection = super::open_read_only_connection(&self.root)?;
+        self.ledger_files.set(Some(current));
+        self.count(|trace| trace.ledger_reopens = trace.ledger_reopens.saturating_add(1));
+        Ok(())
+    }
+
     pub(super) fn count(&self, update: impl FnOnce(&mut ReadTrace)) {
         let mut trace = self.trace.get();
         update(&mut trace);
@@ -618,7 +683,10 @@ impl super::Workspace {
     /// Returns `false`, having dropped every fact, when the live stamp cannot be
     /// read; the caller then records nothing new.
     pub(super) fn realign_facts(&self, generation: u64) -> bool {
-        match self.cache_stamp_in(&self.connection, generation) {
+        let stamp = self
+            .ledger()
+            .and_then(|ledger| self.cache_stamp_in(&ledger, generation));
+        match stamp {
             Ok(stamp) => {
                 self.facts().align(stamp);
                 true
@@ -638,7 +706,7 @@ impl super::Workspace {
         if self.is_read_only {
             return Ok(());
         }
-        advance_invalidation_epoch_in(&self.connection)
+        advance_invalidation_epoch_in(&*self.ledger()?)
     }
 
     /// Drop every verified fact of this workspace held by any handle of this
@@ -650,18 +718,11 @@ impl super::Workspace {
 
     /// Whether the ledger records a pending restore, read live.
     ///
-    /// A read-only handle may read its ledger as immutable, so it asks a fresh
-    /// read-only connection; a writable handle's connection always sees the
-    /// ledger as committed.
+    /// [`super::Workspace::ledger`] reopens a read-only handle's connection
+    /// whenever the ledger files changed, so a marker another handle wrote after
+    /// this one opened is seen.
     pub(super) fn is_restore_pending(&self) -> crate::error::Result<bool> {
-        let marker = if self.is_read_only {
-            super::meta_blob_optional(
-                &super::open_read_only_connection(&self.root)?,
-                super::META_RESTORE_PENDING,
-            )?
-        } else {
-            super::meta_blob_optional(&self.connection, super::META_RESTORE_PENDING)?
-        };
+        let marker = super::meta_blob_optional(&*self.ledger()?, super::META_RESTORE_PENDING)?;
         Ok(marker.is_some_and(|value| !value.is_empty()))
     }
 
@@ -870,7 +931,8 @@ impl super::Workspace {
     pub(super) fn reusable_current_snapshot(
         &self,
     ) -> crate::error::Result<Option<super::Snapshot>> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let revision = super::revision_from_blob(&super::meta_blob(
             &transaction,
             super::META_CURRENT_REVISION,
@@ -919,7 +981,8 @@ impl super::Workspace {
                 current: generation,
             });
         }
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let pinned = self.pin_in(&transaction, revision, generation);
         match pinned {
             Ok((key, membership)) => {
@@ -963,7 +1026,8 @@ impl super::Workspace {
     ) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
         let _fence = self.begin_read()?;
         let generation = key.stamp.generation;
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let served = self.serve_pinned_in(&transaction, key, membership, positions);
         let served = match served {
             Ok(served) => {
@@ -1027,7 +1091,8 @@ impl super::Workspace {
     /// without loading any payload.
     fn revalidate_pinned(&self, key: &RevisionKey) -> crate::error::Result<()> {
         let _fence = self.begin_read()?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let checked = self.require_pinned_in(&transaction, key);
         match checked {
             Ok(()) => {
@@ -1162,7 +1227,9 @@ impl SnapshotHandle<'_> {
 
     /// The first visible revision of `record_id`, in snapshot order.
     ///
-    /// Only that record's payload is loaded and verified.
+    /// Only that record's payload is loaded and verified. An absent record is
+    /// reported only after the pinned custody state is revalidated live, so an
+    /// empty answer is refused exactly like a served one.
     pub fn get(
         &self,
         record_id: mneme_core::RecordId,
@@ -1173,6 +1240,7 @@ impl SnapshotHandle<'_> {
             .get(&record_id)
             .and_then(|positions| positions.first())
         else {
+            self.workspace.revalidate_pinned(&self.key)?;
             return Ok(None);
         };
         let mut records = self.serve(std::slice::from_ref(first))?;
@@ -1185,10 +1253,12 @@ impl SnapshotHandle<'_> {
         &self,
         record_id: mneme_core::RecordId,
     ) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
-        match self.membership.by_record.get(&record_id) {
-            Some(positions) => self.serve(positions),
-            None => Ok(Vec::new()),
-        }
+        let positions = self
+            .membership
+            .by_record
+            .get(&record_id)
+            .map_or(&[][..], Vec::as_slice);
+        self.serve(positions)
     }
 
     /// Every visible record of `kind`, in snapshot order, charged to `budget`
@@ -1242,6 +1312,9 @@ impl SnapshotHandle<'_> {
 
     fn serve(&self, positions: &[usize]) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
         if positions.is_empty() {
+            // Nothing to load, but an empty answer is still refused across a
+            // barrier, a restore marker or a custody change.
+            self.workspace.revalidate_pinned(&self.key)?;
             return Ok(Vec::new());
         }
         self.workspace
@@ -1303,13 +1376,14 @@ impl super::Workspace {
     /// ledger write is made. Under the lock the ledger is read once, live from
     /// disk, for the restore marker, the eligibility generation, the suppression
     /// and puncture digests and, when `scope` is given, that scope's key
-    /// punctures; a read-only handle reads it on a fresh read-only connection, so
-    /// a handle whose own connection treats the ledger as immutable still sees a
-    /// marker written after it opened. A pending restore, a generation other than
-    /// `pinned`, or a punctured scope is refused, and so is an encrypted scope
-    /// whose key file is missing, a symbolic link or not a regular file. The
-    /// returned custody state carries the key-tree digest, so a caller comparing
-    /// two guards sees a replaced or modified key file.
+    /// punctures; [`super::Workspace::ledger`] reopens a read-only handle's
+    /// connection whenever the ledger files changed, so a handle opened on an
+    /// immutable ledger still sees a marker written after it opened. A pending
+    /// restore, a generation other than `pinned`, or a punctured scope is
+    /// refused, and so is an encrypted scope whose key file is missing, a
+    /// symbolic link or not a regular file. The returned custody state carries
+    /// the key-tree digest, so a caller comparing two guards sees a replaced or
+    /// modified key file.
     pub fn custody_guard(
         &self,
         pinned: u64,
@@ -1323,15 +1397,8 @@ impl super::Workspace {
         };
         file.lock_shared()
             .map_err(|error| crate::error::Failure::io(&path, error))?;
-        let (generation, custody, punctures) = if self.is_read_only {
-            live_custody_in(
-                &super::open_read_only_connection(&self.root)?,
-                &self.root,
-                scope,
-            )?
-        } else {
-            live_custody_in(&self.connection, &self.root, scope)?
-        };
+        let (generation, custody, punctures) =
+            live_custody_in(&*self.ledger()?, &self.root, scope)?;
         if custody.is_restore_pending {
             return Err(restore_pending_failure());
         }

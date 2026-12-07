@@ -2208,9 +2208,12 @@ impl super::Workspace {
     /// handle's cache (or the cache it shares) is cleared, the in-process
     /// invalidation epoch of the workspace advances for every other handle of
     /// this process, and a writable handle advances the durable epoch for other
-    /// processes. A cancelled scrub returns the findings it made. When the
-    /// derived metadata projection is the only damage, a writable handle
-    /// rebuilds it from the verified ledger records.
+    /// processes. A cancelled scrub returns the findings it made. When the run
+    /// ends with any such damage recorded, every verified fact is dropped again
+    /// the same way, so a handle that re-warmed while the scrub ran does not
+    /// outlive the run's later findings. When the derived metadata projection
+    /// is the only damage, a writable handle rebuilds it from the verified
+    /// ledger records.
     pub fn scrub_workspace(
         &mut self,
         control: &ScrubControl,
@@ -2236,8 +2239,13 @@ impl super::Workspace {
         };
         let (affected_digests, affected_records) = affected_by(&verify);
         let is_payload_damaged = has_damage(&verify);
-        if let Some(error) = deferred {
-            self.invalidate_verified_facts().map_err(|_| error)?;
+        if is_payload_damaged {
+            // The first finding already invalidated every handle, but a handle
+            // may have re-warmed while the scrub went on; invalidating again
+            // once the run ends leaves none of them holding facts verified
+            // before its later findings.
+            self.invalidate_verified_facts()
+                .map_err(|error| deferred.unwrap_or(error))?;
         }
         if let Some(progress) = cancelled {
             return Ok(ScrubOutcome::Cancelled {
