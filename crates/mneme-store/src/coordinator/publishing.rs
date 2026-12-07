@@ -54,15 +54,17 @@ impl super::Workspace {
     }
 
     /// Startup recovery: remove orphans and working temporaries, check the
-    /// head's identity, and resume pending publication intents.
+    /// head's identity and manifest, and resume pending publication intents.
     ///
     /// The orphan sweep reads the ledger's blob set and deletes files inside one
     /// immediate transaction, so it cannot interleave with a commit between that
     /// commit's blob staging and its own ledger write.
     ///
     /// The work is proportional to pending state, never to the vault: no record
-    /// payload is read. Each payload is still hashed on its first read in the
-    /// process and refused there when it fails, and
+    /// payload is read. The head revision's manifest is rebuilt from its ledger
+    /// rows and must match its committed digest before any publication resumes,
+    /// so a corrupted head never publishes. Each payload is still hashed on its
+    /// first read in the process and refused there when it fails, and
     /// [`super::Workspace::scrub_workspace`] checks every payload in the
     /// background, reports damaged digests and the records that need them, and
     /// repairs the derived metadata projection.
@@ -82,6 +84,7 @@ impl super::Workspace {
         };
         let temporaries = crate::payload::cleanup_working_temporaries(&self.root)?;
         let revision = self.require_head_identity()?;
+        self.require_head_manifest(revision)?;
         let publications = self.publish_pending()?;
         #[cfg(feature = "trace-spec")]
         if let Ok(orphans_removed) = u64::try_from(orphan_blobs) {
@@ -117,6 +120,31 @@ impl super::Workspace {
             });
         }
         Ok(revision)
+    }
+
+    /// Require the head revision's manifest, rebuilt from its membership and
+    /// blob-journal rows, to match the digest its revision row committed.
+    ///
+    /// Only ledger rows are read; payloads stay with the scrub.
+    fn require_head_manifest(
+        &self,
+        revision: mneme_core::WorkspaceRevisionId,
+    ) -> crate::error::Result<()> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let checked = super::require_revision_row(&transaction, revision).and_then(|row| {
+            let records = super::manifest_record_set(&transaction, row.sequence, revision)?;
+            super::reconstructed_manifest(&transaction, &row, records).map(drop)
+        });
+        match checked {
+            Ok(()) => {
+                transaction.commit()?;
+                Ok(())
+            }
+            Err(error) => {
+                drop(transaction);
+                Err(error)
+            }
+        }
     }
 
     pub(super) fn publish_intent(

@@ -570,6 +570,7 @@ fn cached_file_identity(byte_length: usize) -> super::FileIdentity {
     super::FileIdentity {
         byte_length: u64::try_from(byte_length).expect("length"),
         modified: std::time::SystemTime::UNIX_EPOCH,
+        changed: (0, 0),
         device: 0,
         inode: 0,
     }

@@ -1391,7 +1391,8 @@ pub fn decrypt_enc_frame(
     use chacha20poly1305::aead::Aead;
 
     let parsed = parse_enc_frame(digest, disk_bytes)?;
-    let Some(tree) = crate::keytree::PuncturableTree::open_existing(keytree_root, &parsed.scope)?
+    let Some(tree) =
+        crate::keytree::PuncturableTree::open_existing_read_only(keytree_root, &parsed.scope)?
     else {
         return Err(crate::error::Failure::CryptographicallyErased {
             scope: parsed.scope.to_string(),

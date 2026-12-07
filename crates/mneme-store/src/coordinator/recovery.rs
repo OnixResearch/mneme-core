@@ -148,10 +148,9 @@ impl super::Workspace {
             rusqlite::params![super::META_RESTORE_PENDING],
         )?;
         transaction.commit()?;
-        self.is_restore_required = false;
         // The applied ledger advances the generation and purges restored
         // payloads, so anything this handle decoded before is unauthorized now.
-        self.facts().align(next);
+        self.realign_facts(next);
         #[cfg(feature = "trace-spec")]
         crate::trace::emit(crate::trace::Event::LedgerApplied(
             crate::trace::LedgerAppliedData {
@@ -173,7 +172,7 @@ impl super::Workspace {
         &self,
         bytes: &[u8],
     ) -> crate::error::Result<(RestoredLedger, u64, String)> {
-        if !self.is_restore_required {
+        if !self.is_restore_pending()? {
             return Err(crate::error::Failure::InvalidCommand(
                 "this workspace is not awaiting a restore suppression ledger".to_owned(),
             ));
@@ -224,7 +223,7 @@ impl super::Workspace {
     }
 
     pub(super) fn require_restore_suppression(&self) -> crate::error::Result<()> {
-        let marker = if self.is_restore_required {
+        let marker = if self.is_restore_pending()? {
             mneme_kernel::restore::Marker::Pending
         } else {
             mneme_kernel::restore::Marker::Clear

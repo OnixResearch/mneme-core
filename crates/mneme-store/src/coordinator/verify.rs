@@ -234,7 +234,14 @@ pub struct ScrubReport {
 pub enum ScrubOutcome {
     Completed(ScrubReport),
     /// Cancelled before every check ran; nothing is claimed healthy.
-    Cancelled(ScrubProgress),
+    ///
+    /// `partial` holds every finding made before the cancellation, with the
+    /// affected digests and records; damage it names was already acted on: every
+    /// verified fact of the workspace was dropped the moment it was found.
+    Cancelled {
+        progress: ScrubProgress,
+        partial: ScrubReport,
+    },
 }
 
 impl ScrubOutcome {
@@ -242,6 +249,16 @@ impl ScrubOutcome {
     pub fn into_report(self) -> Option<ScrubReport> {
         if let ScrubOutcome::Completed(report) = self {
             Some(report)
+        } else {
+            None
+        }
+    }
+
+    /// How far a cancelled scrub came and the findings it made; `None` when it
+    /// completed.
+    pub fn into_cancelled(self) -> Option<(ScrubProgress, ScrubReport)> {
+        if let ScrubOutcome::Cancelled { progress, partial } = self {
+            Some((progress, partial))
         } else {
             None
         }
@@ -256,9 +273,14 @@ pub fn verify_workspace(
     root: impl AsRef<std::path::Path>,
     mode: VerifyMode,
 ) -> crate::error::Result<VerifyReport> {
-    match verify_workspace_with(root, mode, &ScrubControl::new(), &mut |_| {})? {
+    let hooks = ScrubHooks {
+        control: &ScrubControl::new(),
+        progress: &mut |_| {},
+        on_damage: &mut || {},
+    };
+    match verify_workspace_with(root, mode, hooks)? {
         ScrubRun::Finished(report) => Ok(report),
-        ScrubRun::Cancelled(_) => Err(crate::error::Failure::InvalidCommand(
+        ScrubRun::Cancelled { .. } => Err(crate::error::Failure::InvalidCommand(
             "workspace verification was cancelled".to_owned(),
         )),
     }
@@ -267,7 +289,22 @@ pub fn verify_workspace(
 /// How one verification pass ended.
 pub(super) enum ScrubRun {
     Finished(VerifyReport),
-    Cancelled(ScrubProgress),
+    /// Cancelled; the report holds every finding made before it.
+    Cancelled {
+        progress: ScrubProgress,
+        partial: VerifyReport,
+    },
+}
+
+/// How a caller observes and steers one verification pass.
+pub(super) struct ScrubHooks<'a> {
+    /// Cancellation requested by the scrub's controller.
+    pub(super) control: &'a ScrubControl,
+    /// Called once per checked blob.
+    pub(super) progress: &'a mut dyn FnMut(ScrubProgress),
+    /// Called once, as soon as the first damage other than a metadata
+    /// projection mismatch is found and before any further progress report.
+    pub(super) on_damage: &'a mut dyn FnMut(),
 }
 
 /// Audit the workspace at `root`, reporting progress through the blob
@@ -275,8 +312,7 @@ pub(super) enum ScrubRun {
 pub(super) fn verify_workspace_with(
     root: impl AsRef<std::path::Path>,
     mode: VerifyMode,
-    control: &ScrubControl,
-    progress: &mut dyn FnMut(ScrubProgress),
+    hooks: ScrubHooks<'_>,
 ) -> crate::error::Result<ScrubRun> {
     let (root, mut connection) = open_audit_ledger(root.as_ref())?;
     // One read transaction: every query below sees the same ledger state.
@@ -303,18 +339,27 @@ pub(super) fn verify_workspace_with(
         verified: std::collections::BTreeSet::new(),
         live_framed_refs: crate::payload::FramedReferences::default(),
         record_owners: std::collections::BTreeMap::new(),
-        control,
-        progress,
+        control: hooks.control,
+        progress: hooks.progress,
+        on_damage: hooks.on_damage,
+        is_damage_reported: false,
         blobs_total: 0,
     };
     let has_finished = scrub.run()?;
+    if !has_finished {
+        // The findings made so far still name their records.
+        scrub.attach_owners();
+    }
     let checked = scrub.progress_now();
     let report = scrub.report;
     drop(transaction);
     if has_finished {
         Ok(ScrubRun::Finished(report))
     } else {
-        Ok(ScrubRun::Cancelled(checked))
+        Ok(ScrubRun::Cancelled {
+            progress: checked,
+            partial: report,
+        })
     }
 }
 
@@ -386,6 +431,10 @@ struct Scrub<'a> {
     control: &'a ScrubControl,
     /// Progress callback, called once per checked blob.
     progress: &'a mut dyn FnMut(ScrubProgress),
+    /// Damage callback, called once at the first damaging finding.
+    on_damage: &'a mut dyn FnMut(),
+    /// Whether `on_damage` has run.
+    is_damage_reported: bool,
     /// Blob rows the inventory holds, for progress reports.
     blobs_total: u64,
 }
@@ -453,27 +502,34 @@ impl Scrub<'_> {
     }
 
     /// Check 1: every blob row against the file on disk.
+    ///
+    /// Rows are streamed from the ledger, cancellation is polled before every
+    /// row, and a full hash polls it between chunks, so a cancelled scrub stops
+    /// within one chunk of work.
     fn check_blobs(&mut self) -> crate::error::Result<()> {
-        let mut statement = self.connection.prepare(
+        let connection = self.connection;
+        let total: i64 =
+            connection.query_row("SELECT COUNT(*) FROM blobs", [], |row| row.get(0))?;
+        self.blobs_total = u64::try_from(total)
+            .map_err(|_| crate::error::Failure::ValueOutOfRange("blob count"))?;
+        let mut statement = connection.prepare(
             "SELECT digest, algorithm, profile, boundary, byte_length FROM blobs ORDER BY digest",
         )?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok(BlobRow {
-                    digest: row.get(0)?,
-                    algorithm: row.get(1)?,
-                    profile: row.get(2)?,
-                    boundary: row.get(3)?,
-                    byte_length: row.get(4)?,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        self.blobs_total = u64::try_from(rows.len())
-            .map_err(|_| crate::error::Failure::ValueOutOfRange("blob count"))?;
-        for row in rows {
+        let mut rows = statement.query([])?;
+        loop {
             if self.control.is_cancelled() {
                 return Ok(());
             }
+            let Some(row) = rows.next()? else {
+                break;
+            };
+            let row = BlobRow {
+                digest: row.get(0)?,
+                algorithm: row.get(1)?,
+                profile: row.get(2)?,
+                boundary: row.get(3)?,
+                byte_length: row.get(4)?,
+            };
             self.report.blobs_checked = self.report.blobs_checked.saturating_add(1);
             self.check_blob(&row);
             let progress = self.progress_now();
@@ -592,7 +648,11 @@ impl Scrub<'_> {
                 self.verified.insert(bytes);
                 self.check_outboard_file(path, digest, expected);
             }
-            VerifyMode::Full => match hash_file(path, digest.algorithm()) {
+            VerifyMode::Full => match hash_file(path, digest.algorithm(), self.control) {
+                // A cancelled hash proves nothing either way; the scrub stops.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::Interrupted
+                        && self.control.is_cancelled() => {}
                 Ok((_, length)) if length != expected => self.push(blob_issue(
                     IssueKind::SizeMismatch,
                     &digest.to_hex(),
@@ -1075,20 +1135,23 @@ impl Scrub<'_> {
     }
 
     /// Check 2a: every record revision names a ledger blob.
+    ///
+    /// Rows are streamed and cancellation is polled before each one.
     fn check_records(&mut self) -> crate::error::Result<()> {
-        let mut statement = self
-            .connection
+        let connection = self.connection;
+        let mut statement = connection
             .prepare("SELECT record_id, revision_id, full_digest FROM records ORDER BY record_id, revision_id")?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        for (record, revision, full) in rows {
+        let mut rows = statement.query([])?;
+        loop {
+            if self.control.is_cancelled() {
+                return Ok(());
+            }
+            let Some(row) = rows.next()? else {
+                break;
+            };
+            let record = row.get::<_, Vec<u8>>(0)?;
+            let revision = row.get::<_, Vec<u8>>(1)?;
+            let full = row.get::<_, Vec<u8>>(2)?;
             self.report.records_checked = self.report.records_checked.saturating_add(1);
             let owner = format!("{}@{}", hex(&record), hex(&revision));
             let Ok(full) = <[u8; 32]>::try_from(full.as_slice()) else {
@@ -1135,6 +1198,9 @@ impl Scrub<'_> {
         let mut sources: std::collections::BTreeMap<[u8; 32], Vec<String>> =
             std::collections::BTreeMap::new();
         for (digest, owners) in envelopes {
+            if self.control.is_cancelled() {
+                return Ok(());
+            }
             let Some(content) = self.digest_of(digest) else {
                 continue;
             };
@@ -1550,6 +1616,9 @@ impl Scrub<'_> {
         let mut statement = self.connection.prepare(query)?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
+            if self.control.is_cancelled() {
+                return Ok(None);
+            }
             let sequence = super::db_u64(row.get::<_, i64>(0)?, "sequence")?;
             let revision_bytes: Vec<u8> = row.get(1)?;
             let parent_bytes: Option<Vec<u8>> = row.get(2)?;
@@ -1813,6 +1882,12 @@ impl Scrub<'_> {
     }
 
     fn push(&mut self, issue: VerifyIssue) {
+        if issue.kind != IssueKind::ProjectionMismatch && !self.is_damage_reported {
+            // Invalidate before the progress report that follows this finding,
+            // so a caller that cancels there cannot leave a warm cache behind.
+            self.is_damage_reported = true;
+            (self.on_damage)();
+        }
         self.report.issues.push(issue);
     }
 
@@ -1907,9 +1982,13 @@ fn parse_digest(row: &BlobRow, bytes: [u8; 32]) -> Option<mneme_core::ContentDig
 }
 
 /// Stream a file through the algorithm's hasher; returns digest and length.
+///
+/// Cancellation is polled before every 64 KiB chunk, so a large blob stops
+/// within one chunk; a cancelled hash fails as [`std::io::ErrorKind::Interrupted`].
 fn hash_file(
     path: &std::path::Path,
     algorithm: mneme_core::HashAlgorithm,
+    control: &ScrubControl,
 ) -> std::io::Result<([u8; 32], u64)> {
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
@@ -1917,6 +1996,12 @@ fn hash_file(
     let mut buffer = vec![0_u8; STREAM_BUFFER_BYTES];
     let mut length = 0_u64;
     loop {
+        if control.is_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "scrub cancelled while hashing",
+            ));
+        }
         let read = file.read(&mut buffer)?;
         if read == 0 {
             break;
@@ -2116,40 +2201,54 @@ impl super::Workspace {
     /// and never claims the workspace healthy.
     ///
     /// It fails closed: when any blob, record, chain or manifest check fails,
-    /// every verified fact this handle (or the cache it shares) holds is
-    /// dropped, so no warm read serves a damaged payload without hashing it
-    /// again, and the report names the affected digests and the records that
-    /// reference them. When the derived metadata projection is the only damage,
-    /// a writable handle rebuilds it from the verified ledger records.
+    /// every verified fact of the workspace is dropped the moment the damage is
+    /// found — before the next progress report, so cancelling there cannot keep
+    /// a warm cache — and the report names the affected digests and the
+    /// records that reference them. The drop reaches every handle: this
+    /// handle's cache (or the cache it shares) is cleared, the in-process
+    /// invalidation epoch of the workspace advances for every other handle of
+    /// this process, and a writable handle advances the durable epoch for other
+    /// processes. A cancelled scrub returns the findings it made. When the
+    /// derived metadata projection is the only damage, a writable handle
+    /// rebuilds it from the verified ledger records.
     pub fn scrub_workspace(
         &mut self,
         control: &ScrubControl,
         progress: &mut dyn FnMut(ScrubProgress),
     ) -> crate::error::Result<ScrubOutcome> {
-        let verify = match verify_workspace_with(&self.root, VerifyMode::Full, control, progress)? {
-            ScrubRun::Finished(report) => report,
-            ScrubRun::Cancelled(reached) => return Ok(ScrubOutcome::Cancelled(reached)),
+        // The advance the damage callback makes is retried once after the scrub
+        // when it failed, and its error is then reported.
+        let mut deferred: Option<crate::error::Failure> = None;
+        let run = {
+            let workspace = &*self;
+            let hooks = ScrubHooks {
+                control,
+                progress,
+                on_damage: &mut || {
+                    deferred = workspace.invalidate_verified_facts().err();
+                },
+            };
+            verify_workspace_with(&workspace.root, VerifyMode::Full, hooks)?
         };
-        let damaged = verify
-            .issues
-            .iter()
-            .filter(|issue| issue.kind != IssueKind::ProjectionMismatch)
-            .collect::<Vec<_>>();
-        let affected_digests = damaged
-            .iter()
-            .filter_map(|issue| issue.digest.clone())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let affected_records = damaged
-            .iter()
-            .flat_map(|issue| issue.records.iter().cloned())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let is_payload_damaged = !damaged.is_empty();
-        if is_payload_damaged {
-            self.facts().forget_all();
+        let (verify, cancelled) = match run {
+            ScrubRun::Finished(report) => (report, None),
+            ScrubRun::Cancelled { progress, partial } => (partial, Some(progress)),
+        };
+        let (affected_digests, affected_records) = affected_by(&verify);
+        let is_payload_damaged = has_damage(&verify);
+        if let Some(error) = deferred {
+            self.invalidate_verified_facts().map_err(|_| error)?;
+        }
+        if let Some(progress) = cancelled {
+            return Ok(ScrubOutcome::Cancelled {
+                progress,
+                partial: ScrubReport {
+                    verify,
+                    affected_digests,
+                    affected_records,
+                    is_projection_repaired: false,
+                },
+            });
         }
         let is_projection_repaired =
             self.repair_projection_after_scrub(&verify, is_payload_damaged)?;
@@ -2160,7 +2259,40 @@ impl super::Workspace {
             is_projection_repaired,
         }))
     }
+}
 
+/// Whether a report holds any finding other than a metadata projection
+/// mismatch.
+fn has_damage(verify: &VerifyReport) -> bool {
+    verify
+        .issues
+        .iter()
+        .any(|issue| issue.kind != IssueKind::ProjectionMismatch)
+}
+
+/// The sorted digests and records the damaging findings of a report name.
+fn affected_by(verify: &VerifyReport) -> (Vec<String>, Vec<String>) {
+    let damaged = verify
+        .issues
+        .iter()
+        .filter(|issue| issue.kind != IssueKind::ProjectionMismatch)
+        .collect::<Vec<_>>();
+    let affected_digests = damaged
+        .iter()
+        .filter_map(|issue| issue.digest.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let affected_records = damaged
+        .iter()
+        .flat_map(|issue| issue.records.iter().cloned())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    (affected_digests, affected_records)
+}
+
+impl super::Workspace {
     /// Rebuild the metadata projection when it is the only damage a scrub found.
     fn repair_projection_after_scrub(
         &mut self,
@@ -2172,5 +2304,25 @@ impl super::Workspace {
         }
         self.repair_metadata_projection()?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_cancelled_hash_stops_without_reading_the_rest_of_a_large_blob() {
+        let temp = tempfile::tempdir().expect("temp");
+        let path = temp.path().join("large");
+        let bytes = vec![0x5a_u8; 8 * super::STREAM_BUFFER_BYTES];
+        std::fs::write(&path, &bytes).expect("write a large blob");
+        let control = super::ScrubControl::new();
+        let (_, length) = super::hash_file(&path, mneme_core::HashAlgorithm::Sha256, &control)
+            .expect("an uncancelled hash reads every chunk");
+        assert_eq!(length, u64::try_from(bytes.len()).expect("length"));
+
+        control.cancel();
+        let error = super::hash_file(&path, mneme_core::HashAlgorithm::Sha256, &control)
+            .expect_err("a cancelled hash stops at its next chunk");
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
     }
 }

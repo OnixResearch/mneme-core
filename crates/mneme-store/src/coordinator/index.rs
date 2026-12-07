@@ -344,7 +344,7 @@ impl super::Workspace {
         &self,
         query: &EntityQuery,
     ) -> crate::error::Result<MetadataPage<EntityMetadata>> {
-        self.require_restore_suppression()?;
+        let _fence = self.begin_read()?;
         let max_rows = bounded_page_rows(query.limit)?;
         let context = self.current_revision()?;
         let transaction = self.connection.unchecked_transaction()?;
@@ -359,7 +359,7 @@ impl super::Workspace {
         &self,
         query: &RelationQuery,
     ) -> crate::error::Result<MetadataPage<RelationMetadata>> {
-        self.require_restore_suppression()?;
+        let _fence = self.begin_read()?;
         let max_rows = bounded_page_rows(query.limit)?;
         let context = self.current_revision()?;
         let transaction = self.connection.unchecked_transaction()?;
@@ -374,7 +374,7 @@ impl super::Workspace {
         &self,
         query: &DocumentQuery,
     ) -> crate::error::Result<MetadataPage<DocumentMetadata>> {
-        self.require_restore_suppression()?;
+        let _fence = self.begin_read()?;
         let max_rows = bounded_page_rows(query.limit)?;
         let context = self.current_revision()?;
         let transaction = self.connection.unchecked_transaction()?;
@@ -389,7 +389,7 @@ impl super::Workspace {
         &self,
         record_id: mneme_core::RecordId,
     ) -> crate::error::Result<Option<mneme_core::RecordEnvelope>> {
-        self.require_restore_suppression()?;
+        let _fence = self.begin_read()?;
         let context = self.current_revision()?;
         let generation = self.eligibility_generation()?;
         let transaction = self.connection.unchecked_transaction()?;
@@ -424,7 +424,7 @@ impl super::Workspace {
         context: mneme_core::WorkspaceRevisionId,
         generation: u64,
     ) -> crate::error::Result<Option<mneme_core::RecordEnvelope>> {
-        self.facts().align(generation);
+        self.align_facts_in(connection, generation)?;
         let forgotten = super::sweep::forgotten_suppressions_in(connection)?;
         if forgotten.identities.contains(&record_id) {
             return Err(crate::error::Failure::RetentionSuppressed {

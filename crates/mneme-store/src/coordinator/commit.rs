@@ -177,8 +177,10 @@ impl super::Workspace {
     /// while that file is still in place. A retention commit advances the erasure
     /// generation first, so nothing decoded under the old generation survives it.
     fn remember_committed_records(&self, prepared: &super::PreparedCommit) {
+        if !self.realign_facts(prepared.next_generation) {
+            return;
+        }
         let facts = self.facts();
-        facts.align(prepared.next_generation);
         for record in &prepared.new_records {
             let digest = record.full_digest();
             let Some((_, length, _, _)) = prepared.staged.get(digest.as_bytes()) else {
@@ -515,7 +517,7 @@ impl super::Workspace {
             let value = record.to_value();
             let bytes = mneme_core::binary::encode(&value);
             let digest = mneme_core::ContentDigest::of_full_record(&value);
-            let staged_blob = if crate::keytree::is_scope_encrypted(&self.root, &record.scope) {
+            let staged_blob = if self.prepare_scope_encryption(&record.scope)? {
                 let (blob, _slot) = crate::payload::stage_encrypted(
                     &self.root,
                     digest,
@@ -559,7 +561,7 @@ impl super::Workspace {
         staged: &mut super::BlobIndex,
     ) -> crate::error::Result<()> {
         let policy = self.storage_policy();
-        let is_encrypted = crate::keytree::is_scope_encrypted(&self.root, scope);
+        let is_encrypted = self.prepare_scope_encryption(scope)?;
         let referenced: std::collections::BTreeSet<mneme_core::ContentDigest> = new_records
             .iter()
             .filter_map(super::validation::retained_source_digest)
@@ -675,7 +677,7 @@ impl super::Workspace {
         staged: &mut super::BlobIndex,
     ) -> crate::error::Result<()> {
         let policy = self.storage_policy();
-        let is_encrypted = crate::keytree::is_scope_encrypted(&self.root, scope);
+        let is_encrypted = self.prepare_scope_encryption(scope)?;
         debug_assert!(!self.root.as_os_str().is_empty());
         for candidate in candidates {
             crate::payload::validate_relative_path(&candidate.path)?;
@@ -730,7 +732,7 @@ impl super::Workspace {
         staged: &mut super::BlobIndex,
     ) -> crate::error::Result<()> {
         let policy = self.storage_policy();
-        let is_encrypted = crate::keytree::is_scope_encrypted(&self.root, scope);
+        let is_encrypted = self.prepare_scope_encryption(scope)?;
         for publication in publications {
             crate::payload::validate_relative_path(&publication.path)?;
             let digest = publication.desired_digest();

@@ -945,8 +945,22 @@ fn a_corrupt_membership_row_fails_the_snapshot_load() {
         .expect("corrupt a closed interval");
     assert_eq!(corrupted, 1, "exactly one closed interval is corrupted");
     drop(ledger);
-    // A handle that has not verified this revision rebuilds its membership and
-    // refuses it; the warm handle's verified revision is checked by the scrub.
+    // The warm handle's verified revision is keyed by the membership rows it
+    // was verified from, so the rewritten row misses the cache and the rebuild
+    // refuses it, exactly as a handle that has not verified the revision does.
+    let warm = workspace
+        .snapshot()
+        .expect_err("the warm handle refuses too");
+    assert!(
+        matches!(&warm, mneme_store::Failure::Integrity { .. }),
+        "expected an integrity failure, got {warm:?}"
+    );
+    assert!(matches!(
+        workspace
+            .current_snapshot_handle()
+            .expect_err("pinning rebuilds the membership"),
+        mneme_store::Failure::Integrity { .. }
+    ));
     let error = open(temp.path(), 2_000)
         .snapshot()
         .expect_err("two revisions of one record");
@@ -1141,18 +1155,22 @@ fn an_untouched_payload_is_served_from_the_cache_without_a_content_read() {
         .find(|record| record.record_id == mneme_core::fixtures::entity_id())
         .expect("entity");
     let path = mneme_store::payload::blob_path(temp.path(), entity.full_digest());
-    // Deny reads without touching the identity the cache validates: a hit needs
-    // no content read, so this handle still serves the verified envelope while any
-    // reader must fail. The suite runs as the unprivileged owner of the tempdir.
-    let permissions = std::fs::metadata(&path).expect("metadata").permissions();
-    let mut denied = permissions.clone();
-    denied.set_mode(0o000);
-    std::fs::set_permissions(&path, denied).expect("deny reads");
-
+    // A hit needs no content read: the warm read serves the verified envelopes
+    // and reads no payload.
+    let reads = workspace.read_trace().payloads_read;
     let second = workspace
         .snapshot()
         .expect("the verified decode is served without reading the blob");
     assert_eq!(snapshot_identities(&second), snapshot_identities(&first));
+    assert_eq!(workspace.read_trace().payloads_read, reads);
+
+    // Deny reads. Changing the mode moves the blob's change time, so even the
+    // warm handle re-reads it from now on. The suite runs as the unprivileged
+    // owner of the tempdir.
+    let permissions = std::fs::metadata(&path).expect("metadata").permissions();
+    let mut denied = permissions.clone();
+    denied.set_mode(0o000);
+    std::fs::set_permissions(&path, denied).expect("deny reads");
 
     // A handle that has not decoded the record must read it and fails closed.
     assert!(matches!(
@@ -1311,19 +1329,19 @@ fn a_shared_cache_serves_a_second_handle_without_a_content_read() {
         .find(|record| record.record_id == mneme_core::fixtures::entity_id())
         .expect("entity");
     let path = mneme_store::payload::blob_path(temp.path(), entity.full_digest());
-    // Deny reads without touching the identity the shared facts validated: a
-    // fact needs no content read, so the second handle still serves it while any
-    // handle that must read the bytes fails.
-    let permissions = std::fs::metadata(&path).expect("metadata").permissions();
-    let mut denied = permissions.clone();
-    denied.set_mode(0o000);
-    std::fs::set_permissions(&path, denied).expect("deny reads");
-
+    // A fact the first handle verified needs no content read in the second.
     let second = open_shared(temp.path(), 2_000, &cache);
     let served = second
         .snapshot()
         .expect("a fact the first handle verified needs no content read");
     assert_eq!(snapshot_identities(&served), snapshot_identities(&snapshot));
+    assert_eq!(second.read_trace().payloads_read, 0);
+
+    // Deny reads: any handle that must read the bytes now fails.
+    let permissions = std::fs::metadata(&path).expect("metadata").permissions();
+    let mut denied = permissions.clone();
+    denied.set_mode(0o000);
+    std::fs::set_permissions(&path, denied).expect("deny reads");
 
     // A handle with its own cache has verified nothing and must read the blob.
     assert!(matches!(
@@ -1470,16 +1488,18 @@ fn a_verified_source_is_served_from_its_identity_without_a_content_read() {
         mneme_core::ContentDigest::of_source_bytes(mneme_core::fixtures::SOURCE_TEXT.as_bytes());
     let path = mneme_store::payload::blob_path(temp.path(), source);
     let first = workspace.snapshot().expect("first snapshot");
-    let permissions = std::fs::metadata(&path).expect("metadata").permissions();
-    let mut denied = permissions.clone();
-    denied.set_mode(0o000);
-    std::fs::set_permissions(&path, denied).expect("deny reads");
-
     // The verified identity replaces the content read of an unchanged source.
+    let reads = workspace.read_trace().payloads_read;
     let second = workspace
         .snapshot()
         .expect("an unchanged verified source is not read again");
     assert_eq!(snapshot_identities(&second), snapshot_identities(&first));
+    assert_eq!(workspace.read_trace().payloads_read, reads);
+
+    let permissions = std::fs::metadata(&path).expect("metadata").permissions();
+    let mut denied = permissions.clone();
+    denied.set_mode(0o000);
+    std::fs::set_permissions(&path, denied).expect("deny reads");
     // A handle that has not verified the source reads and hashes it.
     assert!(matches!(
         open(temp.path(), 2_000)
@@ -1851,17 +1871,19 @@ fn record_histories_serves_verified_blobs_without_a_content_read() {
         .first()
         .expect("first revision");
     let path = mneme_store::payload::blob_path(temp.path(), superseded.full_digest());
-    let permissions = std::fs::metadata(&path).expect("metadata").permissions();
-    let mut denied = permissions.clone();
-    denied.set_mode(0o000);
-    std::fs::set_permissions(&path, denied).expect("deny reads");
-
-    // Denying reads without touching identity: a verified history needs no read.
+    // A verified history needs no content read.
+    let reads = history.workspace.read_trace().payloads_read;
     let served = history
         .workspace
         .record_histories(&history.head)
         .expect("a verified history needs no content read");
     assert_eq!(served, warmed);
+    assert_eq!(history.workspace.read_trace().payloads_read, reads);
+
+    let permissions = std::fs::metadata(&path).expect("metadata").permissions();
+    let mut denied = permissions.clone();
+    denied.set_mode(0o000);
+    std::fs::set_permissions(&path, denied).expect("deny reads");
     // A handle that has verified nothing must read the revision and fails closed.
     assert!(matches!(
         open(temp.path(), 2_500)
@@ -2210,7 +2232,8 @@ fn opening_one_record_loads_only_that_record() {
     let target = ids.get(3).copied().expect("target");
     let workspace = open(temp.path(), 2_000);
     let handle = workspace.current_snapshot_handle().expect("pin");
-    assert_eq!(handle.record_count(), 24);
+    assert_eq!(handle.record_count().expect("count"), 24);
+    assert!(handle.contains(target).expect("contains"));
     assert_eq!(
         workspace.read_trace().records_loaded,
         0,
@@ -2222,20 +2245,41 @@ fn opening_one_record_loads_only_that_record() {
     assert_eq!(workspace.read_trace().records_loaded, 1);
     assert_eq!(workspace.read_trace().snapshot_builds, 0);
 
-    let in_range = handle.range(target..=target).expect("range");
+    let mut budget = mneme_store::ScanBudget::new(1);
+    let in_range = handle.range(target..=target, &mut budget).expect("range");
     assert_eq!(in_range, vec![one]);
+    assert_eq!(budget.remaining(), 0, "the range charged its one record");
+    let mut budget = mneme_store::ScanBudget::new(24);
     assert_eq!(
         handle
-            .by_kind(mneme_core::RecordKind::Entity)
+            .by_kind(mneme_core::RecordKind::Entity, &mut budget)
             .expect("kind")
             .len(),
         24
     );
     assert!(
         handle
-            .by_kind(mneme_core::RecordKind::Document)
+            .by_kind(mneme_core::RecordKind::Document, &mut budget)
             .expect("kind")
             .is_empty()
+    );
+
+    // A budget too small for the request refuses before any payload is read.
+    let loaded = workspace.read_trace().records_loaded;
+    let mut short = mneme_store::ScanBudget::new(23);
+    assert!(matches!(
+        handle.by_kind(mneme_core::RecordKind::Entity, &mut short),
+        Err(mneme_store::Failure::ValueOutOfRange(_))
+    ));
+    assert!(matches!(
+        handle.range(.., &mut short),
+        Err(mneme_store::Failure::ValueOutOfRange(_))
+    ));
+    assert_eq!(short.remaining(), 23, "a refused read charges nothing");
+    assert_eq!(
+        workspace.read_trace().records_loaded,
+        loaded,
+        "a refused read loads no payload"
     );
 
     let mut short = mneme_store::ScanBudget::new(5);
@@ -2315,10 +2359,15 @@ fn a_scrub_reports_progress_and_stops_when_cancelled() {
     let outcome = workspace
         .scrub_workspace(&control, &mut |_| canceller.cancel())
         .expect("cancelled scrub");
-    assert!(matches!(
-        outcome,
-        mneme_store::ScrubOutcome::Cancelled(progress) if progress.blobs_checked == 1
-    ));
+    let (progress, partial) = outcome.into_cancelled().expect("the scrub was cancelled");
+    assert_eq!(progress.blobs_checked, 1);
+    assert!(progress.blobs_total > 1, "blobs remained when it stopped");
+    assert_eq!(partial.verify.blobs_checked, 1);
+    assert_eq!(
+        partial.verify.revisions_verified, 0,
+        "no later phase ran after the cancellation"
+    );
+    assert!(partial.verify.is_healthy());
 }
 
 /// Whether `action` waits while a reader holds the shared custody fence and
@@ -2410,4 +2459,415 @@ fn a_key_puncture_serializes_with_a_reader_fence_and_the_read_only_guard_refuses
         .custody_guard(generation, None)
         .expect("a fence without a scope ignores scope punctures");
     assert_eq!(unscoped.eligibility_generation(), generation);
+}
+
+// Restore-marker, key-custody, scrub-invalidation and ledger-tamper regressions
+// for reads served from another handle's verified state.
+
+fn is_restore_refusal<T: std::fmt::Debug>(result: mneme_store::Result<T>) -> bool {
+    matches!(
+        result,
+        Err(mneme_store::Failure::MissingRetentionState { .. })
+    )
+}
+
+#[test]
+fn a_restore_through_another_handle_stops_every_read_of_an_earlier_handle() {
+    let temp = tempfile::tempdir().expect("temp");
+    let ids = many_entities_root(temp.path(), 3);
+    let target = ids.first().copied().expect("target");
+    let earlier = open(temp.path(), 1_500);
+    let snapshot = earlier.snapshot().expect("warm read");
+    let genesis = earlier.genesis_revision().expect("genesis");
+    let head = snapshot.revision;
+    let records = ids
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+
+    let restored =
+        mneme_store::Workspace::open_restored(temp.path(), config(2_000)).expect("restore");
+
+    assert!(is_restore_refusal(
+        earlier.record_histories_of(&snapshot, &records)
+    ));
+    assert!(is_restore_refusal(earlier.record_histories(&snapshot)));
+    assert!(is_restore_refusal(earlier.record_revisions(target)));
+    assert!(is_restore_refusal(
+        earlier.revision_delta(genesis, head, None)
+    ));
+    assert!(is_restore_refusal(earlier.revision_at_sequence(1)));
+    assert!(is_restore_refusal(earlier.snapshot_at(head, None)));
+    assert!(is_restore_refusal(earlier.current_snapshot_handle()));
+    assert!(is_restore_refusal(earlier.current_record(target)));
+    drop(restored);
+}
+
+fn confidential_scope() -> mneme_core::ScopeId {
+    mneme_core::ScopeId::new(mneme_core::ScopeClass::User, "confidential-facts").expect("scope")
+}
+
+/// Commit one entity into `scope`, returning the committed revision.
+fn commit_scoped_entity(
+    workspace: &mut mneme_store::Workspace,
+    scope: &mneme_core::ScopeId,
+    record_id: mneme_core::RecordId,
+    tag: u8,
+) -> mneme_store::Result<mneme_core::WorkspaceRevisionId> {
+    let mut draft = entity_record(
+        record_id,
+        mneme_core::RevisionId::from_bytes([tag; 16]),
+        None,
+        "sealed",
+    );
+    draft.scope = scope.clone();
+    let base = workspace.current_revision()?;
+    let key = format!("scoped-{tag}");
+    workspace
+        .commit(record_command(
+            base,
+            scope,
+            &key,
+            vec![draft],
+            Vec::new(),
+            Vec::new(),
+        ))
+        .map(|outcome| outcome.revision)
+}
+
+/// A workspace holding one entity committed into `scope`.
+fn sealed_root(
+    root: &std::path::Path,
+    scope: &mneme_core::ScopeId,
+    record_id: mneme_core::RecordId,
+) -> mneme_core::WorkspaceRevisionId {
+    let mut creator = mneme_store::Workspace::create(root, config(1_000)).expect("create");
+    if !mneme_store::keytree::is_scope_encrypted(root, scope) {
+        creator
+            .enable_scope_encryption(scope)
+            .expect("opt the scope in");
+    }
+    commit_scoped_entity(&mut creator, scope, record_id, 0x52).expect("commit")
+}
+
+#[test]
+fn a_key_puncture_through_another_handle_stops_a_warm_handle_serving_plaintext() {
+    let temp = tempfile::tempdir().expect("temp");
+    let scope = confidential_scope();
+    let record = mneme_core::RecordId::from_bytes([0x51; 16]);
+    let revision = sealed_root(temp.path(), &scope, record);
+    let warm = open(temp.path(), 1_500);
+    let before = warm.snapshot_at(revision, None).expect("warm read");
+    let digest = before
+        .records
+        .iter()
+        .find(|envelope| envelope.record_id == record)
+        .expect("sealed record")
+        .full_digest();
+    let frame = mneme_store::payload::read_raw_frame(temp.path(), digest).expect("frame");
+    assert!(mneme_store::payload::is_encrypted_frame(&frame));
+    assert!(
+        warm.current_snapshot_handle()
+            .expect("pin")
+            .get(record)
+            .expect("warm on-demand read")
+            .is_some()
+    );
+
+    let key_slot = mneme_store::PuncturableTree::open_existing(temp.path(), &scope)
+        .expect("open key tree")
+        .expect("key tree")
+        .slot_for_digest(digest)
+        .expect("slot lookup")
+        .expect("bound slot");
+    let mut writer = open(temp.path(), 2_000);
+    let generation = writer.eligibility_generation().expect("generation");
+    writer
+        .apply_key_puncture_barrier(&mneme_store::KeyPunctureBarrier {
+            scope: scope.clone(),
+            key_slot,
+            generation,
+            digest: Some(digest),
+            signer_key_id: None,
+            signature_hex: None,
+        })
+        .expect("puncture");
+
+    let cold = open(temp.path(), 2_500)
+        .snapshot_at(revision, None)
+        .expect_err("a cold handle cannot decrypt the punctured record");
+    let warm_error = warm
+        .snapshot_at(revision, None)
+        .expect_err("the warm handle refuses like a cold one");
+    assert_eq!(
+        std::mem::discriminant(&warm_error),
+        std::mem::discriminant(&cold),
+        "warm {warm_error:?} and cold {cold:?} refusals differ"
+    );
+    let pinned = warm
+        .current_snapshot_handle()
+        .expect("pinning reads no payload");
+    assert!(
+        pinned.get(record).is_err(),
+        "no punctured plaintext on demand"
+    );
+}
+
+#[test]
+fn removing_an_opted_in_key_tree_fails_reads_guards_and_commits_closed() {
+    let temp = tempfile::tempdir().expect("temp");
+    let scope = mneme_core::ScopeId::new(mneme_core::ScopeClass::User, "journal").expect("scope");
+    let record = mneme_core::RecordId::from_bytes([0x61; 16]);
+    let _revision = sealed_root(temp.path(), &scope, record);
+    let mut warm = open(temp.path(), 1_500);
+    assert!(warm.snapshot().is_ok(), "warm read");
+    let generation = warm.eligibility_generation().expect("generation");
+    drop(
+        warm.custody_guard(generation, Some(&scope))
+            .expect("guard while the key tree exists"),
+    );
+
+    let key_file = mneme_store::keytree::db_path(temp.path(), &scope);
+    std::fs::remove_file(&key_file).expect("remove the key tree");
+
+    assert!(
+        warm.is_scope_encrypted(&scope).expect("encryption state"),
+        "the ledger keeps the scope encrypted"
+    );
+    assert!(warm.snapshot().is_err(), "no warm plaintext");
+    assert!(
+        warm.current_snapshot_handle()
+            .and_then(|handle| handle.get(record))
+            .is_err(),
+        "no plaintext on demand"
+    );
+    assert!(matches!(
+        warm.custody_guard(generation, Some(&scope)),
+        Err(mneme_store::Failure::MissingRetentionState { .. })
+    ));
+    let other = mneme_core::RecordId::from_bytes([0x62; 16]);
+    assert!(
+        commit_scoped_entity(&mut warm, &scope, other, 0x63).is_err(),
+        "a commit neither downgrades to plaintext nor starts a new key tree"
+    );
+    assert!(
+        std::fs::symlink_metadata(&key_file).is_err(),
+        "no replacement key tree was created"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_key_tree_is_refused_instead_of_followed() {
+    let temp = tempfile::tempdir().expect("temp");
+    let scope = confidential_scope();
+    let record = mneme_core::RecordId::from_bytes([0x71; 16]);
+    let _revision = sealed_root(temp.path(), &scope, record);
+    let key_file = mneme_store::keytree::db_path(temp.path(), &scope);
+    let elsewhere = temp.path().join("elsewhere.db");
+    std::fs::rename(&key_file, &elsewhere).expect("move the key tree");
+    std::os::unix::fs::symlink(&elsewhere, &key_file).expect("link the key tree");
+
+    let workspace = open(temp.path(), 1_500);
+    let generation = workspace.eligibility_generation().expect("generation");
+    assert!(
+        workspace.snapshot().is_err(),
+        "a linked key tree decrypts nothing"
+    );
+    assert!(workspace.custody_guard(generation, Some(&scope)).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_encrypted_scope_reads_from_a_read_only_workspace_without_sidecars() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("vault");
+    let scope = confidential_scope();
+    let record = mneme_core::RecordId::from_bytes([0x81; 16]);
+    let _revision = sealed_root(&root, &scope, record);
+    let keytree = root.join(mneme_store::keytree::KEYTREE_DIRECTORY);
+    let key_file = mneme_store::keytree::db_path(&root, &scope);
+    let mode = |path: &std::path::Path, bits: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).expect("chmod");
+    };
+    mode(&key_file, 0o444);
+    mode(&keytree, 0o555);
+    mode(&root, 0o555);
+    // A user that bypasses permission checks (root) cannot observe the guard.
+    let probe = keytree.join("probe");
+    let is_enforced = std::fs::File::create(&probe).is_err();
+
+    let read = mneme_store::Workspace::open_read_only(&root, config(2_000))
+        .and_then(|workspace| workspace.snapshot());
+    let sidecars = std::fs::read_dir(&keytree)
+        .expect("list the key trees")
+        .map(|entry| entry.expect("entry").file_name())
+        .filter(|name| !name.to_string_lossy().ends_with(".db"))
+        .collect::<Vec<_>>();
+
+    mode(&root, 0o755);
+    mode(&keytree, 0o755);
+    mode(&key_file, 0o644);
+    if !is_enforced {
+        std::fs::remove_file(&probe).expect("remove the probe");
+        return;
+    }
+    let snapshot = read.expect("a read-only handle decrypts the scope");
+    assert!(
+        snapshot
+            .records
+            .iter()
+            .any(|envelope| envelope.record_id == record)
+    );
+    assert!(sidecars.is_empty(), "the read created {sidecars:?}");
+}
+
+#[test]
+fn a_scrub_cancelled_at_its_first_damage_still_invalidates_every_handle() {
+    let temp = tempfile::tempdir().expect("temp");
+    committed_root(temp.path());
+    let mut scrubber = open(temp.path(), 1_500);
+    let other = open(temp.path(), 1_600);
+    let read_only =
+        mneme_store::Workspace::open_read_only(temp.path(), config(1_700)).expect("read-only");
+    for handle in [&scrubber, &other, &read_only] {
+        handle.snapshot().expect("warm");
+    }
+
+    // Damage only the ledger's recorded length of the first blob the scrub
+    // checks: no blob file changes, so nothing a warm reuse checks moves.
+    let ledger = open_ledger(temp.path());
+    let damaged: Vec<u8> = ledger
+        .query_row(
+            "SELECT digest FROM blobs ORDER BY digest LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("first blob");
+    ledger
+        .execute(
+            "UPDATE blobs SET byte_length = byte_length + 1 WHERE digest = ?1",
+            rusqlite::params![damaged],
+        )
+        .expect("damage the recorded length");
+    drop(ledger);
+    let reuses = other.read_trace().snapshot_reuses;
+    other.snapshot().expect("reuse before the scrub");
+    assert_eq!(
+        other.read_trace().snapshot_reuses,
+        reuses.saturating_add(1),
+        "before the scrub the warm handle still reuses its snapshot"
+    );
+
+    let control = mneme_store::ScrubControl::new();
+    let canceller = control.clone();
+    let (progress, partial) = scrubber
+        .scrub_workspace(&control, &mut |_| canceller.cancel())
+        .expect("scrub")
+        .into_cancelled()
+        .expect("cancelled on the first progress report");
+    assert_eq!(progress.blobs_checked, 1);
+    let damaged_hex = damaged
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    assert_eq!(partial.affected_digests, vec![damaged_hex]);
+    assert!(!partial.verify.is_healthy());
+
+    for handle in [&scrubber, &other, &read_only] {
+        let before = handle.read_trace().snapshot_reuses;
+        let _outcome = handle.snapshot();
+        assert_eq!(
+            handle.read_trace().snapshot_reuses,
+            before,
+            "no handle reuses a snapshot verified before the damage was found"
+        );
+    }
+}
+
+#[test]
+fn a_copy_that_shares_the_genesis_never_reuses_the_original_verified_revision() {
+    let temp = tempfile::tempdir().expect("temp");
+    let original = temp.path().join("original");
+    let copy = temp.path().join("copy");
+    committed_root(&original);
+    // A closed workspace's files are its whole state, so a file-by-file copy
+    // is a second workspace with the same genesis.
+    let mut pending = vec![(original.clone(), copy.clone())];
+    while let Some((from, to)) = pending.pop() {
+        std::fs::create_dir_all(&to).expect("create a copied directory");
+        for entry in std::fs::read_dir(&from).expect("list a directory") {
+            let entry = entry.expect("entry");
+            let target = to.join(entry.file_name());
+            if entry.file_type().expect("file type").is_dir() {
+                pending.push((entry.path(), target));
+            } else {
+                std::fs::copy(entry.path(), target).expect("copy a file");
+            }
+        }
+    }
+    let cache = mneme_store::SharedRecordCache::new();
+    let first = open_shared(&original, 1_500, &cache);
+    let built = first.snapshot().expect("original read");
+    let second = open_shared(&copy, 1_600, &cache);
+    assert_eq!(second.snapshot().expect("copy read"), built);
+    let trace = second.read_trace();
+    assert_eq!(trace.snapshot_reuses, 0, "the copy reuses nothing");
+    assert_eq!(trace.membership_builds, 1, "the copy verifies its own rows");
+}
+
+#[test]
+fn recovery_refuses_a_corrupted_head_manifest_before_publishing() {
+    let temp = tempfile::tempdir().expect("temp");
+    let mut workspace = mneme_store::Workspace::create(temp.path(), config(1_000)).expect("create");
+    let genesis = workspace.current_revision().expect("genesis");
+    let seeded = workspace
+        .commit(fixture_command(genesis, "seed"))
+        .expect("seed records");
+    workspace
+        .commit(publication_command(
+            seeded.revision,
+            &scope(),
+            "publish",
+            "notes.adoc",
+            PUBLISHED_NOTE,
+        ))
+        .expect("publish");
+    drop(workspace);
+    let working = temp
+        .path()
+        .join(mneme_store::payload::WORKING_DIRECTORY)
+        .join("notes.adoc");
+    if working.exists() {
+        std::fs::remove_file(&working).expect("remove the published file");
+    }
+    let ledger = open_ledger(temp.path());
+    let pending = ledger
+        .execute("UPDATE publication_intents SET state = 'pending'", [])
+        .expect("reopen the intent");
+    assert_eq!(pending, 1);
+    let removed = ledger
+        .execute(
+            "DELETE FROM record_membership WHERE rowid =
+                 (SELECT MIN(rowid) FROM record_membership WHERE last_sequence IS NULL)",
+            [],
+        )
+        .expect("drop one head membership row");
+    assert_eq!(removed, 1);
+
+    let error = open(temp.path(), 2_000)
+        .recover()
+        .expect_err("a head whose manifest no longer reconstructs");
+    assert!(
+        matches!(&error, mneme_store::Failure::Integrity { .. }),
+        "expected an integrity failure, got {error:?}"
+    );
+    let state: String = ledger
+        .query_row("SELECT state FROM publication_intents", [], |row| {
+            row.get(0)
+        })
+        .expect("intent state");
+    assert_eq!(state, "pending", "no publication resumed");
+    assert!(!working.exists(), "nothing was published");
 }

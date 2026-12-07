@@ -304,7 +304,7 @@ pub fn import(
     // Membership alone answers whether our record committed; no payload loads.
     let is_committed_here = workspace
         .snapshot_handle(outcome.revision, Some(outcome.eligibility_generation))?
-        .contains(source_id);
+        .contains(source_id)?;
     let pin = if is_committed_here {
         crate::SourcePin {
             source: source_id,

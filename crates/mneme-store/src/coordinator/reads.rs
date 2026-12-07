@@ -11,20 +11,30 @@
 //! and the [`CustodyState`] read from the ledger inside the read transaction, so
 //! a barrier, a restore marker, a suppression change or a key puncture changes
 //! the key and the next read never reuses state verified before it.
+//! The key also names the workspace by the device and inode of its root and
+//! ledger, so a copy that shares the genesis never shares a verified revision,
+//! and it carries a digest of the revision row and of every membership row the
+//! revision selects, so a ledger row rewritten behind a warm handle is rebuilt
+//! and refused instead of reused.
 //!
 //! What a reuse re-checks: every reuse reads the generation and the custody
 //! state live from the ledger, refuses a pending restore, and confirms with one
 //! metadata call per payload that every record blob and every required retained
 //! source still has the file identity it had when its bytes were hashed. A
 //! removed or rewritten payload therefore fails the reuse, and the read falls
-//! back to a full load that reports today's exact error. In-place corruption that
-//! preserves length and modification time is found by a cold read in another
-//! process or by [`super::Workspace::scrub_workspace`], as before.
+//! back to a full load that reports today's exact error. The identity includes
+//! the inode change time, which no rewrite can restore. A scrub that finds
+//! damage drops every verified fact of the workspace in every handle.
+//!
+//! Every content-serving read holds the shared workspace lock and reads the
+//! restore marker live under it, so a restore, puncture or barrier another
+//! handle makes under the exclusive lock either waits for the read or is seen
+//! by it.
 //!
 //! [`SnapshotHandle`] serves reads on demand from the verified membership: one
-//! record, the records of one kind or a record-identity range load and verify
-//! only those payloads, and a full scan is charged to an explicit
-//! [`ScanBudget`].
+//! record loads and verifies only that payload, and the records of one kind, a
+//! record-identity range or a full scan are charged to an explicit
+//! [`ScanBudget`] before any payload is read.
 
 use sha2::Digest;
 
@@ -58,12 +68,16 @@ pub struct ReadTrace {
     /// Record envelopes loaded and verified against their ledger rows by any
     /// read: snapshots, on-demand handle reads, histories and deltas.
     pub records_loaded: u64,
+    /// Record and retained-source payloads read from disk and hashed, i.e. the
+    /// loads no verified fact could answer.
+    pub payloads_read: u64,
 }
 
 /// The custody facts a verified read is bound to.
 ///
-/// Every field is read from the ledger, never from a handle, so a marker or a
-/// puncture another handle or process wrote is observed by the next read.
+/// Every field is read from the ledger or the key-tree directory, never from a
+/// handle, so a marker, a puncture or a key-file change another handle or
+/// process made is observed by the next read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CustodyState {
     /// Whether a restore is waiting for its retention ledger to be applied.
@@ -72,15 +86,37 @@ pub struct CustodyState {
     pub suppression_digest: [u8; 32],
     /// Digest of every recorded key-puncture barrier, in a canonical order.
     pub puncture_digest: [u8; 32],
+    /// Digest of every key-tree file's name, kind, device, inode, length, and
+    /// modification and change times.
+    pub keytree_digest: [u8; 32],
+    /// The durable invalidation epoch, advanced by every key puncture and by
+    /// every scrub that finds damage.
+    pub invalidation_epoch: u64,
+}
+
+/// Everything one verified fact was verified under.
+///
+/// A cache whose stamp differs from the live one drops every fact before it
+/// serves anything: an eligibility barrier, a custody change, or an
+/// invalidation this process announced for the workspace all change it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CacheStamp {
+    generation: u64,
+    custody: CustodyState,
+    /// The in-process invalidation epoch of the workspace root.
+    process_epoch: u64,
 }
 
 /// The identity one verified revision state is cached under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RevisionKey {
+    /// Device and inode of the workspace root, then of its ledger file.
+    workspace: [(u64, u64); 2],
     genesis: mneme_core::WorkspaceRevisionId,
     revision: mneme_core::WorkspaceRevisionId,
-    generation: u64,
-    custody: CustodyState,
+    stamp: CacheStamp,
+    /// Digest of the revision row and of every membership row it selects.
+    membership: [u8; 32],
 }
 
 /// One visible record revision of a verified membership.
@@ -305,9 +341,23 @@ fn rows_digest(
     if !super::table_exists(connection, table)? {
         return Ok(hasher.finalize().into());
     }
+    hash_rows(connection, &mut hasher, sql, [])?;
+    Ok(hasher.finalize().into())
+}
+
+/// Feed every row one statement selects into `hasher`.
+///
+/// Every selected column must be an SQL `quote(...)` literal, so each value
+/// hashes as one length-prefixed text that also names its storage type.
+fn hash_rows(
+    connection: &rusqlite::Connection,
+    hasher: &mut sha2::Sha256,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> crate::error::Result<()> {
     let mut statement = connection.prepare_cached(sql)?;
     let columns = statement.column_count();
-    let mut rows = statement.query([])?;
+    let mut rows = statement.query(params)?;
     while let Some(row) = rows.next()? {
         for column in 0..columns {
             let literal = row
@@ -320,12 +370,112 @@ fn rows_digest(
             hasher.update(literal);
         }
     }
+    Ok(())
+}
+
+/// The digest of one revision row and of every membership row it selects.
+///
+/// It is read on every reuse, so a revision or membership row rewritten in the
+/// ledger behind a warm handle changes the key: the reuse misses, and the full
+/// rebuild refuses the rewritten rows against the committed manifest. Only
+/// ledger rows are read, never a payload.
+fn membership_digest_in(
+    connection: &rusqlite::Connection,
+    row: &super::RevisionRow,
+) -> crate::error::Result<[u8; 32]> {
+    let mut hasher = sha2::Sha256::new();
+    let sequence = super::db_i64(row.sequence, "sequence")?;
+    hasher.update(b"revision\0");
+    hash_rows(
+        connection,
+        &mut hasher,
+        "SELECT quote(sequence), quote(revision_id), quote(parent_revision_id),
+                quote(manifest_digest), quote(manifest_algorithm),
+                quote(eligibility_generation)
+         FROM revisions WHERE sequence = ?1",
+        [sequence],
+    )?;
+    hasher.update(b"membership\0");
+    hash_rows(
+        connection,
+        &mut hasher,
+        "SELECT quote(record_id), quote(revision_id), quote(first_sequence),
+                quote(last_sequence)
+         FROM record_membership
+         WHERE first_sequence <= ?1 AND (last_sequence IS NULL OR last_sequence >= ?1)
+         ORDER BY record_id, revision_id, first_sequence",
+        [sequence],
+    )?;
     Ok(hasher.finalize().into())
 }
 
-/// The custody state the ledger records, read on the caller's connection.
+/// Device and inode of `path`, following no link it does not already name.
+fn path_identity(path: &std::path::Path) -> crate::error::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata =
+        std::fs::metadata(path).map_err(|error| crate::error::Failure::io(path, error))?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// Device and inode of a canonical workspace root.
+pub(super) fn root_identity(root: &std::path::Path) -> crate::error::Result<(u64, u64)> {
+    path_identity(root)
+}
+
+/// Process-wide invalidation epochs, keyed by workspace root identity, that
+/// every handle of this process consults.
+///
+/// A scrub that finds damage advances its workspace's epoch here as soon as it
+/// sees the damage, so every other handle in the process — read-only ones
+/// included, which cannot write the durable epoch — drops its verified facts on
+/// its next read.
+#[allow(unknown_lints, global_state)] // the one process-wide invalidation fan-out every handle of a workspace must observe
+static EPOCH_REGISTRY: std::sync::Mutex<std::collections::BTreeMap<(u64, u64), u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The registry's entries, recovering from a lock a stopped thread poisoned:
+/// an epoch only ever grows, so the map is still meaningful.
+fn registry_entries() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<(u64, u64), u64>>
+{
+    EPOCH_REGISTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The in-process invalidation epoch of the workspace rooted at `identity`.
+fn process_epoch(identity: (u64, u64)) -> u64 {
+    registry_entries().get(&identity).copied().unwrap_or(0)
+}
+
+/// Advance the in-process invalidation epoch of the workspace at `identity`.
+fn advance_process_epoch(identity: (u64, u64)) {
+    let mut entries = registry_entries();
+    let epoch = entries.entry(identity).or_insert(0);
+    *epoch = epoch.saturating_add(1);
+}
+
+/// The durable invalidation epoch the ledger records.
+fn invalidation_epoch_in(connection: &rusqlite::Connection) -> crate::error::Result<u64> {
+    if super::meta_blob_optional(connection, super::META_INVALIDATION_EPOCH)?.is_none() {
+        return Ok(0);
+    }
+    super::meta_u64(connection, super::META_INVALIDATION_EPOCH)
+}
+
+/// Advance the durable invalidation epoch on the caller's (writable)
+/// connection or transaction.
+pub(super) fn advance_invalidation_epoch_in(
+    connection: &rusqlite::Connection,
+) -> crate::error::Result<()> {
+    let next = invalidation_epoch_in(connection)?.saturating_add(1);
+    super::set_meta_u64(connection, super::META_INVALIDATION_EPOCH, next)
+}
+
+/// The custody state the ledger and the key-tree directory record, read on
+/// the caller's connection.
 pub(super) fn custody_state_in(
     connection: &rusqlite::Connection,
+    root: &std::path::Path,
 ) -> crate::error::Result<CustodyState> {
     let is_restore_pending = super::meta_blob_optional(connection, super::META_RESTORE_PENDING)?
         .is_some_and(|value| !value.is_empty());
@@ -348,6 +498,8 @@ pub(super) fn custody_state_in(
         is_restore_pending,
         suppression_digest,
         puncture_digest,
+        keytree_digest: crate::keytree::directory_digest(root),
+        invalidation_epoch: invalidation_epoch_in(connection)?,
     })
 }
 
@@ -435,26 +587,143 @@ impl super::Workspace {
         self.trace.set(trace);
     }
 
+    /// The stamp every fact verified now is bound to, read on the caller's
+    /// connection or transaction.
+    pub(super) fn cache_stamp_in(
+        &self,
+        connection: &rusqlite::Connection,
+        generation: u64,
+    ) -> crate::error::Result<CacheStamp> {
+        Ok(CacheStamp {
+            generation,
+            custody: custody_state_in(connection, &self.root)?,
+            process_epoch: process_epoch(self.identity),
+        })
+    }
+
+    /// Drop every verified fact that was not verified under the live stamp,
+    /// before a read serves anything from the cache.
+    pub(super) fn align_facts_in(
+        &self,
+        connection: &rusqlite::Connection,
+        generation: u64,
+    ) -> crate::error::Result<CacheStamp> {
+        let stamp = self.cache_stamp_in(connection, generation)?;
+        self.facts().align(stamp);
+        Ok(stamp)
+    }
+
+    /// Align the cache to the stamp a write just committed.
+    ///
+    /// Returns `false`, having dropped every fact, when the live stamp cannot be
+    /// read; the caller then records nothing new.
+    pub(super) fn realign_facts(&self, generation: u64) -> bool {
+        match self.cache_stamp_in(&self.connection, generation) {
+            Ok(stamp) => {
+                self.facts().align(stamp);
+                true
+            }
+            Err(_) => {
+                self.facts().forget_all();
+                false
+            }
+        }
+    }
+
+    /// Drop every verified fact of this workspace, in this handle and in every
+    /// other handle: the in-process epoch moves at once, and on a writable
+    /// handle the durable epoch moves too, so other processes follow.
+    pub(super) fn invalidate_verified_facts(&self) -> crate::error::Result<()> {
+        self.announce_invalidation();
+        if self.is_read_only {
+            return Ok(());
+        }
+        advance_invalidation_epoch_in(&self.connection)
+    }
+
+    /// Drop every verified fact of this workspace held by any handle of this
+    /// process, without writing the ledger.
+    pub(super) fn announce_invalidation(&self) {
+        self.facts().forget_all();
+        advance_process_epoch(self.identity);
+    }
+
+    /// Whether the ledger records a pending restore, read live.
+    ///
+    /// A read-only handle may read its ledger as immutable, so it asks a fresh
+    /// read-only connection; a writable handle's connection always sees the
+    /// ledger as committed.
+    pub(super) fn is_restore_pending(&self) -> crate::error::Result<bool> {
+        let marker = if self.is_read_only {
+            super::meta_blob_optional(
+                &super::open_read_only_connection(&self.root)?,
+                super::META_RESTORE_PENDING,
+            )?
+        } else {
+            super::meta_blob_optional(&self.connection, super::META_RESTORE_PENDING)?
+        };
+        Ok(marker.is_some_and(|value| !value.is_empty()))
+    }
+
+    /// Take the shared workspace lock for one content-serving read and refuse a
+    /// pending restore under it.
+    ///
+    /// [`super::Workspace::open_restored`], key punctures and eligibility
+    /// barriers take the exclusive lock, so a read holding this fence either
+    /// finishes before such a change lands or observes it.
+    pub(super) fn begin_read(&self) -> crate::error::Result<ReadFence> {
+        let fence = self.read_fence()?;
+        self.require_restore_suppression()?;
+        Ok(fence)
+    }
+
+    fn read_fence(&self) -> crate::error::Result<ReadFence> {
+        let path = self.root.join(super::LOCK_FILE);
+        let file = if self.is_read_only {
+            match std::fs::File::open(&path) {
+                Ok(file) => file,
+                // A read-only workspace without a lock file has no writer that
+                // could take the exclusive lock.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(ReadFence { file: None });
+                }
+                Err(error) => return Err(crate::error::Failure::io(&path, error)),
+            }
+        } else {
+            super::open_lock_file(&self.root)?
+        };
+        file.lock_shared()
+            .map_err(|error| crate::error::Failure::io(&path, error))?;
+        Ok(ReadFence { file: Some(file) })
+    }
+
     /// The cache key of one revision, read on the caller's transaction.
     ///
     /// A pending restore is refused here, from the ledger, so a marker another
-    /// handle wrote stops this handle's reads too.
+    /// handle wrote stops this handle's reads too. Every fact the cache holds is
+    /// aligned to the key's stamp before the key is used.
     fn revision_key_in(
         &self,
         connection: &rusqlite::Connection,
-        revision: mneme_core::WorkspaceRevisionId,
+        row: &super::RevisionRow,
         generation: u64,
     ) -> crate::error::Result<RevisionKey> {
-        let custody = custody_state_in(connection)?;
-        if custody.is_restore_pending {
+        let stamp = self.cache_stamp_in(connection, generation)?;
+        if stamp.custody.is_restore_pending {
             return Err(restore_pending_failure());
         }
-        Ok(RevisionKey {
+        let key = RevisionKey {
+            workspace: [
+                self.identity,
+                path_identity(&self.root.join(super::LEDGER_FILE))?,
+            ],
             genesis: super::read_genesis(connection)?,
-            revision,
-            generation,
-            custody,
-        })
+            revision: row.revision,
+            stamp,
+            membership: membership_digest_in(connection, row)?,
+        };
+        self.facts().align(stamp);
+        Ok(key)
     }
 
     /// The verified membership for `key`, built once and then reused.
@@ -469,7 +738,7 @@ impl super::Workspace {
             return Ok(membership);
         }
         let membership =
-            std::sync::Arc::new(verified_revision_in(connection, row, key.generation)?);
+            std::sync::Arc::new(verified_revision_in(connection, row, key.stamp.generation)?);
         self.count(|trace| trace.membership_builds = trace.membership_builds.saturating_add(1));
         facts.store_membership(key, std::sync::Arc::clone(&membership));
         Ok(membership)
@@ -559,11 +828,10 @@ impl super::Workspace {
         row: &super::RevisionRow,
         generation: u64,
     ) -> crate::error::Result<super::Snapshot> {
-        let key = self.revision_key_in(connection, row.revision, generation)?;
-        // A barrier committed anywhere drops what this handle decoded under the
-        // older generation before any of it can be served.
+        // A barrier or custody change committed anywhere drops what this handle
+        // decoded before any of it can be served.
+        let key = self.revision_key_in(connection, row, generation)?;
         let facts = self.facts();
-        facts.align(generation);
         if let Some(cached) = facts.cached_snapshot(&key) {
             if self.snapshot_still_verified(&cached) {
                 self.count(|trace| trace.snapshot_reuses = trace.snapshot_reuses.saturating_add(1));
@@ -608,10 +876,10 @@ impl super::Workspace {
             super::META_CURRENT_REVISION,
         )?)?;
         let generation = super::meta_u64(&transaction, super::META_GENERATION)?;
-        let key = self.revision_key_in(&transaction, revision, generation)?;
+        let row = super::require_revision_row(&transaction, revision)?;
+        let key = self.revision_key_in(&transaction, &row, generation)?;
         transaction.commit()?;
         let facts = self.facts();
-        facts.align(generation);
         let Some(cached) = facts.cached_snapshot(&key) else {
             return Ok(None);
         };
@@ -641,7 +909,7 @@ impl super::Workspace {
         revision: mneme_core::WorkspaceRevisionId,
         pinned_generation: Option<u64>,
     ) -> crate::error::Result<SnapshotHandle<'_>> {
-        self.require_restore_suppression()?;
+        let _fence = self.begin_read()?;
         let generation = self.eligibility_generation()?;
         if let Some(pinned) = pinned_generation
             && pinned != generation
@@ -676,25 +944,25 @@ impl super::Workspace {
         generation: u64,
     ) -> crate::error::Result<(RevisionKey, std::sync::Arc<VerifiedRevision>)> {
         let row = super::require_revision_row(connection, revision)?;
-        let key = self.revision_key_in(connection, revision, generation)?;
-        self.facts().align(generation);
+        let key = self.revision_key_in(connection, &row, generation)?;
         let membership = self.membership_in(connection, &row, key)?;
         Ok((key, membership))
     }
 
     /// Serve the members at `positions` of a pinned revision.
     ///
-    /// The generation and custody state are read again inside the read
-    /// transaction, and the generation once more after it, so no record is
-    /// served across a barrier, a restore marker or a custody change.
+    /// The shared workspace lock is held throughout, the generation and custody
+    /// state are read again inside the read transaction, and the generation once
+    /// more after it, so no record is served across a barrier, a restore marker
+    /// or a custody change.
     fn serve_pinned(
         &self,
         key: &RevisionKey,
         membership: &VerifiedRevision,
         positions: &[usize],
     ) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
-        self.require_restore_suppression()?;
-        let generation = key.generation;
+        let _fence = self.begin_read()?;
+        let generation = key.stamp.generation;
         let transaction = self.connection.unchecked_transaction()?;
         let served = self.serve_pinned_in(&transaction, key, membership, positions);
         let served = match served {
@@ -724,24 +992,66 @@ impl super::Workspace {
         membership: &VerifiedRevision,
         positions: &[usize],
     ) -> crate::error::Result<ServedRecords> {
+        self.require_pinned_in(connection, key)?;
+        self.serve_members_in(connection, membership, positions)
+    }
+
+    /// Require the live generation and custody state to be the ones `key` was
+    /// pinned under, aligning the cache to them.
+    fn require_pinned_in(
+        &self,
+        connection: &rusqlite::Connection,
+        key: &RevisionKey,
+    ) -> crate::error::Result<()> {
         let current = super::meta_u64(connection, super::META_GENERATION)?;
-        if current != key.generation {
+        if current != key.stamp.generation {
             return Err(crate::error::Failure::BarrierAdvanced {
-                pinned: key.generation,
+                pinned: key.stamp.generation,
                 current,
             });
         }
-        let custody = custody_state_in(connection)?;
-        if custody.is_restore_pending {
+        let stamp = self.cache_stamp_in(connection, current)?;
+        if stamp.custody.is_restore_pending {
             return Err(restore_pending_failure());
         }
-        if custody != key.custody {
+        if stamp != key.stamp {
             return Err(crate::error::Failure::MissingRetentionState {
                 reason: "custody state changed since the snapshot was pinned".to_owned(),
             });
         }
-        self.facts().align(key.generation);
-        self.serve_members_in(connection, membership, positions)
+        self.facts().align(stamp);
+        Ok(())
+    }
+
+    /// Revalidate a pinned revision's custody under the shared workspace lock,
+    /// without loading any payload.
+    fn revalidate_pinned(&self, key: &RevisionKey) -> crate::error::Result<()> {
+        let _fence = self.begin_read()?;
+        let transaction = self.connection.unchecked_transaction()?;
+        let checked = self.require_pinned_in(&transaction, key);
+        match checked {
+            Ok(()) => {
+                transaction.commit()?;
+                Ok(())
+            }
+            Err(error) => {
+                drop(transaction);
+                Err(error)
+            }
+        }
+    }
+}
+
+/// The shared workspace lock one content-serving read holds.
+pub(super) struct ReadFence {
+    file: Option<std::fs::File>,
+}
+
+impl Drop for ReadFence {
+    fn drop(&mut self) {
+        if let Some(file) = &self.file {
+            let _ = file.unlock();
+        }
     }
 }
 
@@ -827,18 +1137,27 @@ impl SnapshotHandle<'_> {
     }
 
     /// The pinned revision's snapshot index.
-    pub fn index(&self) -> &mneme_core::SnapshotIndex {
-        &self.membership.index
+    ///
+    /// The custody state the handle was pinned under is revalidated live first,
+    /// so no index naming erased or restored records is served across a
+    /// barrier, a restore marker or a puncture.
+    pub fn index(&self) -> crate::error::Result<&mneme_core::SnapshotIndex> {
+        self.workspace.revalidate_pinned(&self.key)?;
+        Ok(&self.membership.index)
     }
 
-    /// The number of visible record revisions the pinned revision holds.
-    pub fn record_count(&self) -> u64 {
-        self.membership.member_count
+    /// The number of visible record revisions the pinned revision holds, after
+    /// revalidating the pinned custody state live.
+    pub fn record_count(&self) -> crate::error::Result<u64> {
+        self.workspace.revalidate_pinned(&self.key)?;
+        Ok(self.membership.member_count)
     }
 
-    /// Whether the pinned revision holds a visible revision of `record_id`.
-    pub fn contains(&self, record_id: mneme_core::RecordId) -> bool {
-        self.membership.by_record.contains_key(&record_id)
+    /// Whether the pinned revision holds a visible revision of `record_id`,
+    /// after revalidating the pinned custody state live.
+    pub fn contains(&self, record_id: mneme_core::RecordId) -> crate::error::Result<bool> {
+        self.workspace.revalidate_pinned(&self.key)?;
+        Ok(self.membership.by_record.contains_key(&record_id))
     }
 
     /// The first visible revision of `record_id`, in snapshot order.
@@ -872,26 +1191,41 @@ impl SnapshotHandle<'_> {
         }
     }
 
-    /// Every visible record of `kind`, in snapshot order.
+    /// Every visible record of `kind`, in snapshot order, charged to `budget`
+    /// before any payload is read.
     pub fn by_kind(
         &self,
         kind: mneme_core::RecordKind,
-    ) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
-        match self.membership.by_kind.get(&kind) {
-            Some(positions) => self.serve(positions),
-            None => Ok(Vec::new()),
-        }
-    }
-
-    /// Every visible record whose identity falls in `range`, in snapshot order.
-    pub fn range(
-        &self,
-        range: impl std::ops::RangeBounds<mneme_core::RecordId>,
+        budget: &mut ScanBudget,
     ) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
         let positions = self
             .membership
+            .by_kind
+            .get(&kind)
+            .map_or(&[][..], Vec::as_slice);
+        budget.charge(count_of(positions.len())?)?;
+        self.serve(positions)
+    }
+
+    /// Every visible record whose identity falls in `range`, in snapshot order,
+    /// charged to `budget` before any position is collected or payload read.
+    pub fn range(
+        &self,
+        range: impl std::ops::RangeBounds<mneme_core::RecordId>,
+        budget: &mut ScanBudget,
+    ) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
+        let bounds = (range.start_bound().cloned(), range.end_bound().cloned());
+        let matched = self
+            .membership
             .by_record
-            .range(range)
+            .range(bounds)
+            .map(|(_, positions)| positions.len())
+            .fold(0_usize, usize::saturating_add);
+        budget.charge(count_of(matched)?)?;
+        let positions = self
+            .membership
+            .by_record
+            .range(bounds)
             .flat_map(|(_, positions)| positions.iter().copied())
             .collect::<Vec<_>>();
         self.serve(&positions)
@@ -902,7 +1236,7 @@ impl SnapshotHandle<'_> {
         &self,
         budget: &mut ScanBudget,
     ) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
-        budget.charge(self.record_count())?;
+        budget.charge(self.membership.member_count)?;
         self.serve(&self.membership.all_positions())
     }
 
@@ -913,6 +1247,12 @@ impl SnapshotHandle<'_> {
         self.workspace
             .serve_pinned(&self.key, &self.membership, positions)
     }
+}
+
+/// A record count as a budget charge.
+fn count_of(records: usize) -> crate::error::Result<u64> {
+    u64::try_from(records)
+        .map_err(|_| crate::error::Failure::ValueOutOfRange("snapshot scan budget"))
 }
 
 /// A shared workspace lock held while a reader checks and uses one custody
@@ -966,7 +1306,10 @@ impl super::Workspace {
     /// punctures; a read-only handle reads it on a fresh read-only connection, so
     /// a handle whose own connection treats the ledger as immutable still sees a
     /// marker written after it opened. A pending restore, a generation other than
-    /// `pinned`, or a punctured scope is refused.
+    /// `pinned`, or a punctured scope is refused, and so is an encrypted scope
+    /// whose key file is missing, a symbolic link or not a regular file. The
+    /// returned custody state carries the key-tree digest, so a caller comparing
+    /// two guards sees a replaced or modified key file.
     pub fn custody_guard(
         &self,
         pinned: u64,
@@ -981,9 +1324,13 @@ impl super::Workspace {
         file.lock_shared()
             .map_err(|error| crate::error::Failure::io(&path, error))?;
         let (generation, custody, punctures) = if self.is_read_only {
-            live_custody_in(&super::open_read_only_connection(&self.root)?, scope)?
+            live_custody_in(
+                &super::open_read_only_connection(&self.root)?,
+                &self.root,
+                scope,
+            )?
         } else {
-            live_custody_in(&self.connection, scope)?
+            live_custody_in(&self.connection, &self.root, scope)?
         };
         if custody.is_restore_pending {
             return Err(restore_pending_failure());
@@ -1013,15 +1360,22 @@ impl super::Workspace {
 }
 
 /// The generation, custody state and scope punctures one ledger state records.
+///
+/// When `scope` is encrypted its key file must be present as a plain regular
+/// file.
 fn live_custody_in(
     connection: &rusqlite::Connection,
+    root: &std::path::Path,
     scope: Option<&mneme_core::ScopeId>,
 ) -> crate::error::Result<(u64, CustodyState, Vec<crate::keytree::KeyPunctureBarrier>)> {
     let transaction = connection.unchecked_transaction()?;
     let generation = super::meta_u64(&transaction, super::META_GENERATION)?;
-    let custody = custody_state_in(&transaction)?;
+    let custody = custody_state_in(&transaction, root)?;
     let punctures = match scope {
-        Some(scope) => super::custody::load_puncture_barriers_in(&transaction, scope)?,
+        Some(scope) => {
+            super::custody::require_key_tree_in(&transaction, root, scope)?;
+            super::custody::load_puncture_barriers_in(&transaction, scope)?
+        }
         None => Vec::new(),
     };
     transaction.commit()?;

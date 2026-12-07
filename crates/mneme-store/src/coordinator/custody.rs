@@ -180,7 +180,7 @@ impl super::Workspace {
 
         let has_changed = has_strengthened || is_generation_advanced || has_punctured;
         if has_changed {
-            self.facts().align(next_generation);
+            self.realign_facts(next_generation);
             *self.requirements.borrow_mut() = None;
         }
         Ok(has_changed)
@@ -722,16 +722,160 @@ fn apply_portable_key_punctures(
         }
         record_puncture_barrier_in(transaction, barrier)?;
     }
+    // Every handle drops what it decrypted before these punctures.
+    super::reads::advance_invalidation_epoch_in(transaction)?;
     Ok(has_punctured)
+}
+
+/// The ledger's record of every scope whose key tree was initialized.
+///
+/// A key file is mutable and lives outside the ledger, so removing it must not
+/// make an encrypted scope read as plaintext: the scope stays encrypted while
+/// this row exists, and a read or commit that needs its missing key fails
+/// closed. Rows are keyed by the key file's name; the scope text is kept when
+/// it is known.
+const ENCRYPTED_SCOPES_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS encrypted_scopes (
+    key_file TEXT PRIMARY KEY,
+    scope TEXT
+);
+"#;
+
+/// Create the encrypted-scope table on a writable open and record every key
+/// file already present, so a ledger written before the table existed keeps
+/// treating those scopes as encrypted after their key files are removed.
+pub(super) fn ensure_encrypted_scopes(
+    connection: &rusqlite::Connection,
+    root: &std::path::Path,
+) -> crate::error::Result<()> {
+    connection.execute_batch(ENCRYPTED_SCOPES_DDL)?;
+    let directory = root.join(crate::keytree::KEYTREE_DIRECTORY);
+    if !std::fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) {
+        return Ok(());
+    }
+    let entries = std::fs::read_dir(&directory)
+        .map_err(|error| crate::error::Failure::io(&directory, error))?;
+    let mut insert = connection
+        .prepare("INSERT OR IGNORE INTO encrypted_scopes (key_file, scope) VALUES (?1, NULL)")?;
+    for entry in entries {
+        let entry = entry.map_err(|error| crate::error::Failure::io(&directory, error))?;
+        let name = entry.file_name();
+        if !crate::keytree::is_key_file_name(&name) {
+            continue;
+        }
+        if let Some(text) = name.to_str() {
+            insert.execute(rusqlite::params![text])?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the ledger records `scope`'s key tree as initialized.
+fn is_scope_recorded_in(
+    connection: &rusqlite::Connection,
+    scope: &mneme_core::ScopeId,
+) -> crate::error::Result<bool> {
+    if !super::table_exists(connection, "encrypted_scopes")? {
+        return Ok(false);
+    }
+    let found: Option<i64> = rusqlite::OptionalExtension::optional(connection.query_row(
+        "SELECT 1 FROM encrypted_scopes WHERE key_file = ?1",
+        rusqlite::params![crate::keytree::key_file_name(scope)],
+        |row| row.get(0),
+    ))?;
+    Ok(found.is_some())
+}
+
+/// Whether `scope` is encrypted in the workspace at `root`: by its name, by
+/// the ledger's record of its initialized key tree, or by a key file on disk.
+pub(super) fn is_scope_encrypted_in(
+    connection: &rusqlite::Connection,
+    root: &std::path::Path,
+    scope: &mneme_core::ScopeId,
+) -> crate::error::Result<bool> {
+    Ok(crate::keytree::is_scope_encrypted(root, scope) || is_scope_recorded_in(connection, scope)?)
+}
+
+/// The refusal for an encrypted scope whose key tree is gone.
+fn missing_key_tree(scope: &mneme_core::ScopeId) -> crate::error::Failure {
+    crate::error::Failure::MissingRetentionState {
+        reason: format!("the key tree of encrypted scope {scope} is missing"),
+    }
+}
+
+/// Require an encrypted scope's key file to be present as a plain regular
+/// file. A scope that is not encrypted passes.
+pub(super) fn require_key_tree_in(
+    connection: &rusqlite::Connection,
+    root: &std::path::Path,
+    scope: &mneme_core::ScopeId,
+) -> crate::error::Result<()> {
+    if !is_scope_encrypted_in(connection, root, scope)? {
+        return Ok(());
+    }
+    let is_recorded = is_scope_recorded_in(connection, scope)?;
+    match crate::keytree::existing_key_file(root, scope)? {
+        Some(_) => Ok(()),
+        // A confidential scope whose key tree was never initialized has no key
+        // to lose yet; once the ledger records it, its absence is a refusal.
+        None if is_recorded => Err(missing_key_tree(scope)),
+        None => Ok(()),
+    }
 }
 
 impl super::Workspace {
     /// Enable `MNENC01\0` GGM puncturable cryptographic erasure for `scope`.
     ///
     /// Confidential scopes enable encryption automatically; other scopes may
-    /// opt in explicitly with this call.
+    /// opt in explicitly with this call. The ledger records the scope, so it
+    /// stays encrypted even if its key file is later removed.
     pub fn enable_scope_encryption(&self, scope: &mneme_core::ScopeId) -> crate::error::Result<()> {
+        self.require_writable()?;
+        self.initialize_key_tree(scope)
+    }
+
+    /// Whether `scope` is encrypted in this workspace: by its name, by the
+    /// ledger's record of its initialized key tree, or by a key file on disk.
+    pub fn is_scope_encrypted(&self, scope: &mneme_core::ScopeId) -> crate::error::Result<bool> {
+        is_scope_encrypted_in(&self.connection, &self.root, scope)
+    }
+
+    /// Decide whether a commit stages `scope`'s blobs encrypted, initializing
+    /// and recording its key tree when it is encrypted.
+    ///
+    /// An encrypted scope whose recorded key tree was removed is refused, so a
+    /// commit never writes its content as plaintext and never silently starts
+    /// a new key tree in place of the lost one.
+    pub(super) fn prepare_scope_encryption(
+        &self,
+        scope: &mneme_core::ScopeId,
+    ) -> crate::error::Result<bool> {
+        if !is_scope_encrypted_in(&self.connection, &self.root, scope)? {
+            return Ok(false);
+        }
+        self.initialize_key_tree(scope)?;
+        Ok(true)
+    }
+
+    /// Open or create `scope`'s key tree and record it in the ledger, refusing
+    /// a recorded key tree that was removed.
+    fn initialize_key_tree(&self, scope: &mneme_core::ScopeId) -> crate::error::Result<()> {
+        require_key_tree_in(&self.connection, &self.root, scope)?;
         let _tree = crate::keytree::PuncturableTree::open_or_init(&self.root, scope)?;
+        let is_named: Option<i64> =
+            rusqlite::OptionalExtension::optional(self.connection.query_row(
+                "SELECT 1 FROM encrypted_scopes WHERE key_file = ?1 AND scope IS NOT NULL",
+                rusqlite::params![crate::keytree::key_file_name(scope)],
+                |row| row.get(0),
+            ))?;
+        if is_named.is_some() {
+            return Ok(());
+        }
+        self.connection.execute(
+            "INSERT INTO encrypted_scopes (key_file, scope) VALUES (?1, ?2)
+             ON CONFLICT(key_file) DO UPDATE SET scope = COALESCE(scope, excluded.scope)",
+            rusqlite::params![crate::keytree::key_file_name(scope), scope.to_string()],
+        )?;
         Ok(())
     }
 
@@ -742,8 +886,9 @@ impl super::Workspace {
     /// until the barrier row is committed, so a reader holding the shared lock
     /// through [`super::Workspace::eligibility_guard`] or
     /// [`super::Workspace::custody_guard`] either finishes first or observes the
-    /// durable puncture. Every verified fact this handle holds is dropped, so no
-    /// source verified before the puncture is served from the cache.
+    /// durable puncture. The durable invalidation epoch advances in the same
+    /// transaction and the in-process epoch right after it, so no handle of any
+    /// process serves a record or source it decrypted before the puncture.
     pub fn apply_key_puncture_barrier(
         &mut self,
         barrier: &crate::keytree::KeyPunctureBarrier,
@@ -767,8 +912,9 @@ impl super::Workspace {
             }
         };
         record_puncture_barrier_in(&transaction, barrier)?;
+        super::reads::advance_invalidation_epoch_in(&transaction)?;
         transaction.commit()?;
-        self.facts().forget_all();
+        self.announce_invalidation();
         Ok(report)
     }
 
