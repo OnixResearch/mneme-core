@@ -441,13 +441,19 @@ fn request_scopes(
     scopes
 }
 
-/// The scopes whose key punctures guard a view over `snapshot`.
-fn view_scopes(
+/// The scopes whose custody and key punctures guard `request`'s view over
+/// `snapshot`: the scopes it names and every scope of a record its access can
+/// be served. A scoped caller's view never holds a record outside its access,
+/// so no change to another scope can alter what it is served; an operator's
+/// view holds every scope in the snapshot.
+fn custody_scopes(
     snapshot: &mneme_store::Snapshot,
-    mut scopes: std::collections::BTreeSet<mneme_core::ScopeId>,
+    request: &crate::model::Request,
 ) -> std::collections::BTreeSet<mneme_core::ScopeId> {
+    let access = request.view_access();
+    let mut scopes = request_scopes(request);
     for record in &snapshot.records {
-        if !scopes.contains(&record.scope) {
+        if !scopes.contains(&record.scope) && access.allows(&record.scope) {
             scopes.insert(record.scope.clone());
         }
     }
@@ -858,7 +864,7 @@ impl<'w> Service<'w> {
         if self.barrier_map(result, generation)? != head {
             return Ok(None);
         }
-        let scopes = view_scopes(&advanced.snapshot, request_scopes(request));
+        let scopes = custody_scopes(&advanced.snapshot, request);
         let (after, settled) = crate::engine::custody::observe(&root, &scopes, generation, budget)?;
         let is_held = punctures_held(&custody.punctures, &after.punctures);
         if !is_held || after.suppressions != custody.suppressions {
@@ -949,8 +955,10 @@ impl<'w> Service<'w> {
     }
 
     /// One snapshot and retained-history load between two live reads of the
-    /// key punctures and the key-tree identity. `None` is an unsettled load;
-    /// every scope it held is then added to `watched`.
+    /// key punctures and the key-tree identity. The read before the load
+    /// stamps every key file in the key tree, so a revealed scope that held
+    /// key material then is compared with its own earlier identity. `None` is
+    /// an unsettled load; every scope it held is then added to `watched`.
     fn load_view(
         &self,
         request: &crate::model::Request,
@@ -960,7 +968,8 @@ impl<'w> Service<'w> {
         budget: &mut WorkBudget,
     ) -> AttemptResult<Option<crate::engine::reuse::Loaded>> {
         let root = self.workspace.root();
-        let (before, keys) = crate::engine::custody::observe(root, watched, generation, budget)?;
+        let (before, keys) =
+            crate::engine::custody::observe_census(root, watched, generation, budget)?;
         let result = self
             .workspace
             .snapshot_at(request.revision, Some(generation));
@@ -973,7 +982,7 @@ impl<'w> Service<'w> {
             snapshot.revision,
         );
         let seal = self.barrier_map(sealed, generation)?;
-        let scopes = view_scopes(&snapshot, request_scopes(request));
+        let scopes = custody_scopes(&snapshot, request);
         let (custody, settled) =
             crate::engine::custody::observe(root, &scopes, generation, budget)?;
         let is_held = punctures_held(&before.punctures, &custody.punctures);

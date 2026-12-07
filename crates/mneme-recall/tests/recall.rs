@@ -4481,6 +4481,123 @@ fn sealed_log(root: &std::path::Path) -> std::path::PathBuf {
 }
 
 #[test]
+fn a_cold_recall_in_a_mixed_workspace_loads_its_view_once() {
+    let mut harness = Harness::new();
+    add_sealed_source(&mut harness);
+    let root = harness.root.clone();
+    let revision = harness.workspace.current_revision().expect("revision");
+    let plain = lexical_at(revision, "widen scope");
+    let mut operator = plain.clone();
+    operator.access = mneme_memory::Access::Operator;
+    for request in [plain, operator] {
+        let cold = cold_recall(&root, request.clone());
+        // A service already holding a sealed view watches the encrypted scope
+        // before its load begins, so its build reads the snapshot and the
+        // retained history exactly once; a cold build must charge the same.
+        let mut reader = open_reader(&root);
+        let mut service = mneme_recall::Service::new(&mut reader);
+        assert!(reveals_sealed_text(
+            &service.recall(sealed_request(revision))
+        ));
+        let watched = service.recall(request.clone()).expect("watched recall");
+        assert_eq!(service.pinned_view_stats().built, 2);
+        assert_eq!(recall_fingerprint(&watched), recall_fingerprint(&cold));
+        assert_eq!(
+            cold.budget.work_used, watched.budget.work_used,
+            "{:?}",
+            request.access
+        );
+    }
+}
+
+/// Commit a second source into the encrypted scope, binding another key slot.
+fn add_second_sealed_source(harness: &mut Harness) {
+    let (record, blob) = mneme_memory::build_source(
+        rid(0xa2),
+        rev(0xa3),
+        &sealed_scope(),
+        mneme_memory::SourceOptions {
+            bytes: b"The basalt vault keeps the wombat ledger.",
+            media_type: "text/plain",
+            entity: None,
+            path_hint: Some("docs/ledger.txt"),
+        },
+    )
+    .expect("second sealed source");
+    harness.commit(sealed_scope(), "sealed-source-2", vec![record], vec![blob]);
+}
+
+/// The bytes of the encrypted scope's key file and of its log.
+fn sealed_key_material(root: &std::path::Path) -> (Vec<u8>, Vec<u8>) {
+    let key_file = mneme_store::keytree::db_path(root, &sealed_scope());
+    let tree = std::fs::read(key_file).expect("key file bytes");
+    (tree, std::fs::read(sealed_log(root)).unwrap_or_default())
+}
+
+#[test]
+fn an_unauthorized_encrypted_commit_never_drops_a_warm_plaintext_view() {
+    let mut harness = Harness::new();
+    add_sealed_source(&mut harness);
+    let root = harness.root.clone();
+    let revision = harness.workspace.current_revision().expect("revision");
+    let mut plain = lexical_at(revision, "widen scope");
+    let mut operator = plain.clone();
+    operator.access = mneme_memory::Access::Operator;
+    let mut plain_reader = open_reader(&root);
+    let mut plain_service = mneme_recall::Service::new(&mut plain_reader);
+    let mut operator_reader = open_reader(&root);
+    let mut operator_service = mneme_recall::Service::new(&mut operator_reader);
+    assert!(cites_base_source(
+        &plain_service.recall(plain.clone()).expect("cold plaintext")
+    ));
+    operator_service
+        .recall(operator.clone())
+        .expect("cold operator");
+
+    let keys = sealed_key_material(&root);
+    add_second_sealed_source(&mut harness);
+    assert_ne!(
+        sealed_key_material(&root),
+        keys,
+        "the commit changed the encrypted scope's key material"
+    );
+    let head = harness.workspace.current_revision().expect("head");
+    plain.revision = head;
+    operator.revision = head;
+
+    // The scoped reader is never shown the encrypted scope, so its view is
+    // advanced across the commit rather than dropped.
+    let warm = plain_service
+        .recall(plain.clone())
+        .expect("advanced plaintext");
+    assert_eq!(
+        recall_fingerprint(&warm),
+        recall_fingerprint(&cold_recall(&root, plain))
+    );
+    assert_eq!(
+        plain_service.pinned_view_stats(),
+        mneme_recall::engine::PinnedViewStats {
+            built: 1,
+            reused: 0,
+            advanced: 1,
+            invalidated: 0,
+        }
+    );
+
+    // An operator's view holds the encrypted scope, so the same commit drops it.
+    let warm = operator_service
+        .recall(operator.clone())
+        .expect("rebuilt operator");
+    assert_eq!(
+        recall_fingerprint(&warm),
+        recall_fingerprint(&cold_recall(&root, operator))
+    );
+    let stats = operator_service.pinned_view_stats();
+    assert_eq!((stats.built, stats.advanced), (2, 0), "{stats:?}");
+    assert!(stats.invalidated > 0, "{stats:?}");
+}
+
+#[test]
 fn a_puncture_left_in_the_key_log_drops_the_warm_view() {
     let mut harness = Harness::new();
     let digest = add_sealed_source(&mut harness);

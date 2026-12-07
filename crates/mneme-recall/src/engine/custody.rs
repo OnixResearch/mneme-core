@@ -58,9 +58,54 @@ pub(crate) fn observe(
     crate::engine::reuse::CustodyMark,
     crate::engine::reuse::integrity::KeyTreeStamp,
 )> {
+    observe_with(
+        root,
+        scopes,
+        generation,
+        budget,
+        crate::engine::reuse::integrity::key_tree_stamp,
+    )
+}
+
+/// [`observe`], with the key-tree identity of `scopes` and of every other key
+/// file under `root`: the state a load is read under before it knows which
+/// scopes its snapshot reveals.
+pub(crate) fn observe_census(
+    root: &std::path::Path,
+    scopes: &std::collections::BTreeSet<mneme_core::ScopeId>,
+    generation: u64,
+    budget: &mut crate::engine::WorkBudget,
+) -> crate::engine::AttemptResult<(
+    crate::engine::reuse::CustodyMark,
+    crate::engine::reuse::integrity::KeyTreeStamp,
+)> {
+    observe_with(
+        root,
+        scopes,
+        generation,
+        budget,
+        crate::engine::reuse::integrity::key_tree_census,
+    )
+}
+
+/// The custody state of `scopes` and the key-tree identity `stamp` reads,
+/// together through a fresh handle under the shared workspace lock.
+fn observe_with(
+    root: &std::path::Path,
+    scopes: &std::collections::BTreeSet<mneme_core::ScopeId>,
+    generation: u64,
+    budget: &mut crate::engine::WorkBudget,
+    stamp: fn(
+        &std::path::Path,
+        &std::collections::BTreeSet<mneme_core::ScopeId>,
+    ) -> mneme_store::Result<crate::engine::reuse::integrity::KeyTreeStamp>,
+) -> crate::engine::AttemptResult<(
+    crate::engine::reuse::CustodyMark,
+    crate::engine::reuse::integrity::KeyTreeStamp,
+)> {
     crate::engine::publication::read_live(root, generation, budget, |live| {
         let mark = mark_of(live, scopes, generation)?;
-        let keys = crate::engine::reuse::integrity::key_tree_stamp(root, scopes)?;
+        let keys = stamp(root, scopes)?;
         Ok((mark, keys))
     })
 }
