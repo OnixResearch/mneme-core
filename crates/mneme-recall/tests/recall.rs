@@ -3624,3 +3624,369 @@ fn bm25f_camel_case_and_snake_case_code_symbols_rank_above_prose() {
         Some(camel_src)
     );
 }
+
+/// Queries that reach sources, claims, episodes and entities of the fixture.
+const PINNED_QUERIES: [&str; 4] = ["SQLite", "widen scope", "Cedar", "rollout deployment"];
+
+fn open_reader(root: &std::path::Path) -> mneme_store::Workspace {
+    mneme_store::Workspace::open(root, workspace_config()).expect("reader handle")
+}
+
+fn lexical_at(revision: mneme_core::WorkspaceRevisionId, query: &str) -> mneme_recall::Request {
+    mneme_recall::Request::lexical(
+        "recall-test",
+        scope(),
+        revision,
+        mneme_core::Timestamp::from_nanos(2_000),
+        query,
+    )
+}
+
+/// The fixture's queries as two readers: the scoped caller, and a caller also
+/// authorized for the other scope that adds the vector mode.
+fn pinned_requests(revision: mneme_core::WorkspaceRevisionId) -> Vec<mneme_recall::Request> {
+    let mut requests: Vec<mneme_recall::Request> = PINNED_QUERIES
+        .iter()
+        .map(|query| lexical_at(revision, query))
+        .collect();
+    let mut widened = lexical_at(revision, "SQLite secret");
+    widened.access = mneme_memory::Access::scopes([scope(), other_scope()]);
+    widened.modes =
+        std::collections::BTreeSet::from([mneme_recall::Mode::Lexical, mneme_recall::Mode::Vector]);
+    requests.push(widened);
+    requests
+}
+
+/// Every response field a pinned-view cache could change. Wall time is left
+/// out, and so is work: a reused lexical index is never charged again, so
+/// work is compared only where both sides built their index. Scores print with
+/// their exact bits.
+fn recall_fingerprint(response: &mneme_recall::Response) -> String {
+    let budget = &response.budget;
+    format!(
+        "{:?}",
+        (
+            &response.context,
+            response.status,
+            &response.modes,
+            &response.candidates,
+            [
+                response.exhaustive,
+                response.absence_established,
+                response.truncated
+            ],
+            &response.omissions,
+            &response.reason,
+            [
+                budget.items_used,
+                budget.text_bytes_used,
+                budget.excerpt_bytes_used
+            ],
+        )
+    )
+}
+
+/// Recall through a fresh handle and service, which loads every view from disk.
+fn cold_recall(root: &std::path::Path, request: mneme_recall::Request) -> mneme_recall::Response {
+    let mut fresh = open_reader(root);
+    let mut service = mneme_recall::Service::new(&mut fresh);
+    let response = service.recall(request).expect("cold recall");
+    assert_eq!(service.pinned_view_stats().reused, 0);
+    response
+}
+
+/// Run every fixture request on the long-lived service and require the exact
+/// answer a cold service gives at the same revision.
+fn assert_matches_cold(
+    service: &mut mneme_recall::Service<'_>,
+    root: &std::path::Path,
+    revision: mneme_core::WorkspaceRevisionId,
+) {
+    for request in pinned_requests(revision) {
+        let query = request.query.clone();
+        let advanced_before = service.pinned_view_stats().advanced;
+        let warm = service.recall(request.clone()).expect("warm recall");
+        let cold = cold_recall(root, request);
+        assert_eq!(
+            recall_fingerprint(&warm),
+            recall_fingerprint(&cold),
+            "query {query:?} at {revision:?}"
+        );
+        // An advanced view is pinned at a new revision, so its index is built
+        // like the cold one's and the whole charge, history included, matches.
+        if service.pinned_view_stats().advanced > advanced_before {
+            assert_eq!(
+                warm.budget.work_used, cold.budget.work_used,
+                "query {query:?}"
+            );
+        }
+    }
+}
+
+impl Harness {
+    /// Commit `count` filler entities in one revision.
+    fn add_filler_entities(&mut self, count: u16) {
+        let records = (0..count)
+            .map(|index| {
+                let mut record = [0xe0; 16];
+                record[14..].copy_from_slice(&index.to_be_bytes());
+                let mut revision = [0xe1; 16];
+                revision[14..].copy_from_slice(&index.to_be_bytes());
+                mneme_store::RecordDraft {
+                    schema_version: 1,
+                    kind: mneme_core::RecordKind::Entity,
+                    record_id: mneme_core::RecordId::from_bytes(record),
+                    revision_id: mneme_core::RevisionId::from_bytes(revision),
+                    predecessor: None,
+                    scope: scope(),
+                    payload: entity_payload(&format!("Filler entity {index}")),
+                }
+            })
+            .collect();
+        self.commit(scope(), "filler", records, Vec::new());
+    }
+
+    /// Replace the base entity's revision with a renamed one.
+    fn rename_base_entity(&mut self, label: &str) {
+        self.commit(
+            scope(),
+            "rename-entity",
+            vec![mneme_store::RecordDraft {
+                schema_version: 1,
+                kind: mneme_core::RecordKind::Entity,
+                record_id: rid(0x10),
+                revision_id: rev(0x12),
+                predecessor: Some(rev(0x11)),
+                scope: scope(),
+                payload: entity_payload(label),
+            }],
+            Vec::new(),
+        );
+    }
+
+    /// Retract one assertion under retention policy.
+    fn retract_assertion(&mut self, assertion: mneme_core::RecordId) {
+        let retract = mneme_retention::Request {
+            actor: "recall-test".to_owned(),
+            scope: scope(),
+            base_revision: self.workspace.current_revision().expect("base"),
+            idempotency_key: "retract-pinned-claim".to_owned(),
+            operation: mneme_retention::OperationKind::AssertionRetraction,
+            selector: mneme_retention::Selector::Assertion(assertion),
+            effective: None,
+            policy: retention_policy(),
+        };
+        mneme_retention::Engine::new(&mut self.workspace)
+            .execute(retract)
+            .expect("retract");
+    }
+
+    /// Forget the base source under retention policy.
+    fn forget_base_source(&mut self) {
+        let forget = mneme_retention::Request {
+            actor: "recall-test".to_owned(),
+            scope: scope(),
+            base_revision: self.workspace.current_revision().expect("base"),
+            idempotency_key: "forget-pinned-source".to_owned(),
+            operation: mneme_retention::OperationKind::Forget,
+            selector: mneme_retention::Selector::Source(rid(0x20)),
+            effective: None,
+            policy: retention_policy(),
+        };
+        mneme_retention::Engine::new(&mut self.workspace)
+            .execute(forget)
+            .expect("forget");
+    }
+}
+
+#[test]
+fn warm_recall_reuses_the_pinned_view_and_matches_cold_recall() {
+    let harness = Harness::new();
+    let mut reader = open_reader(&harness.root);
+    let revision = reader.current_revision().expect("revision");
+    let mut service = mneme_recall::Service::new(&mut reader);
+    for _ in 0..3 {
+        assert_matches_cold(&mut service, &harness.root, revision);
+    }
+    // Fifteen calls by two readers load two views; every other call reuses one.
+    assert_eq!(
+        service.pinned_view_stats(),
+        mneme_recall::engine::PinnedViewStats {
+            built: 2,
+            reused: 13,
+            advanced: 0,
+            invalidated: 0,
+        }
+    );
+}
+
+#[test]
+fn warm_view_preparation_does_not_grow_with_live_records() {
+    let mut harness = Harness::new();
+    harness.add_filler_entities(600);
+    let mut reader = open_reader(&harness.root);
+    let revision = reader.current_revision().expect("revision");
+    let mut service = mneme_recall::Service::new(&mut reader);
+    let first = service
+        .recall(lexical_at(revision, "SQLite"))
+        .expect("first recall");
+    let first_print = recall_fingerprint(&first);
+    let mut warm_work = std::collections::BTreeSet::new();
+    for _ in 0..20 {
+        let warm = service
+            .recall(lexical_at(revision, "SQLite"))
+            .expect("warm recall");
+        assert_eq!(recall_fingerprint(&warm), first_print);
+        warm_work.insert(warm.budget.work_used);
+    }
+    // Every warm call charges the same work, and that work still pays for the
+    // retained history of all 600 filler records exactly as a load would.
+    assert_eq!(warm_work.len(), 1);
+    assert!(warm_work.iter().all(|work| *work > 600));
+    // One snapshot and history load serves all 21 calls over 600+ live records.
+    assert_eq!(
+        service.pinned_view_stats(),
+        mneme_recall::engine::PinnedViewStats {
+            built: 1,
+            reused: 20,
+            advanced: 0,
+            invalidated: 0,
+        }
+    );
+}
+
+#[test]
+fn delta_advanced_views_match_cold_recall_across_commits() {
+    let mut harness = Harness::new();
+    let mut reader = open_reader(&harness.root);
+    let mut service = mneme_recall::Service::new(&mut reader);
+    let root = harness.root.clone();
+    assert_matches_cold(
+        &mut service,
+        &root,
+        harness.workspace.current_revision().expect("rev"),
+    );
+
+    // Insert: a copied claim, then its acceptance decision, as two commits.
+    harness.add_copied_claim();
+    assert_matches_cold(
+        &mut service,
+        &root,
+        harness.workspace.current_revision().expect("rev"),
+    );
+    // Replacement: a new revision of the base entity.
+    harness.rename_base_entity("Cedar Platform");
+    assert_matches_cold(
+        &mut service,
+        &root,
+        harness.workspace.current_revision().expect("rev"),
+    );
+    // Bulk insert in a single revision.
+    harness.add_filler_entities(40);
+    assert_matches_cold(
+        &mut service,
+        &root,
+        harness.workspace.current_revision().expect("rev"),
+    );
+    let advanced = service.pinned_view_stats();
+    // Each of the two readers advanced its view once per head move.
+    assert_eq!(
+        advanced,
+        mneme_recall::engine::PinnedViewStats {
+            built: 2,
+            reused: 12,
+            advanced: 6,
+            invalidated: 0,
+        }
+    );
+
+    // A retraction advances the eligibility generation: both cached views are
+    // purged and loaded again rather than advanced.
+    harness.retract_assertion(rid(0x42));
+    assert_matches_cold(
+        &mut service,
+        &root,
+        harness.workspace.current_revision().expect("rev"),
+    );
+    assert_eq!(
+        service.pinned_view_stats(),
+        mneme_recall::engine::PinnedViewStats {
+            built: 4,
+            reused: 15,
+            advanced: 6,
+            invalidated: 2,
+        }
+    );
+}
+
+/// Whether a response carries anything of the fixture's base source.
+fn cites_base_source(response: &mneme_recall::Response) -> bool {
+    response.candidates.iter().any(|candidate| {
+        candidate.source == Some(rid(0x20)) || candidate.text.contains("widen scope")
+    })
+}
+
+#[test]
+fn erasure_and_custody_changes_never_serve_a_cached_view() {
+    let mut harness = Harness::new();
+    let root = harness.root.clone();
+    let mut reader = open_reader(&root);
+    let mut service = mneme_recall::Service::new(&mut reader);
+    let revision = harness.workspace.current_revision().expect("revision");
+    let warm = service
+        .recall(lexical_at(revision, "widen scope"))
+        .expect("warm recall");
+    assert!(cites_base_source(&warm));
+
+    // A key puncture does not advance the eligibility generation, yet the
+    // cached view is dropped and loaded again.
+    harness
+        .workspace
+        .apply_key_puncture_barrier(&mneme_store::KeyPunctureBarrier {
+            scope: scope(),
+            key_slot: 7,
+            generation: 1,
+            digest: None,
+            signer_key_id: None,
+            signature_hex: None,
+        })
+        .expect("puncture");
+    let punctured = service
+        .recall(lexical_at(revision, "widen scope"))
+        .expect("post-puncture recall");
+    assert_eq!(
+        recall_fingerprint(&punctured),
+        recall_fingerprint(&cold_recall(&root, lexical_at(revision, "widen scope")))
+    );
+    assert_eq!(
+        service.pinned_view_stats(),
+        mneme_recall::engine::PinnedViewStats {
+            built: 2,
+            reused: 0,
+            advanced: 0,
+            invalidated: 1,
+        }
+    );
+
+    // A forget purges every cached view; neither the new head nor the old,
+    // stale-pinned revision is ever served the erased source.
+    harness.forget_base_source();
+    let head = harness.workspace.current_revision().expect("head");
+    let after = service
+        .recall(lexical_at(head, "widen scope"))
+        .expect("post-forget recall");
+    let mut stale_request = lexical_at(revision, "widen scope");
+    stale_request.allow_stale = true;
+    let stale = service.recall(stale_request);
+    assert!(!cites_base_source(&after));
+    assert!(stale.iter().all(|response| !cites_base_source(response)));
+    assert_eq!(
+        recall_fingerprint(&after),
+        recall_fingerprint(&cold_recall(&root, lexical_at(head, "widen scope")))
+    );
+    // The forget purged the one cached view; nothing was reused or advanced.
+    let stats = service.pinned_view_stats();
+    assert_eq!(stats.invalidated, 2);
+    assert_eq!(stats.reused, 0);
+    assert_eq!(stats.advanced, 0);
+}
