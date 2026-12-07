@@ -1391,3 +1391,119 @@ fn semi_naive_free_join_reduces_work_at_least_5x_on_deep_blast_radius_closure() 
         "expected >= 5x work reduction on deep blast_radius closure (naive={naive_work}, semi_naive={semi_naive_work})"
     );
 }
+
+/// A session graph rebuild that reaches its node bound keeps the canonical
+/// leaves its derived nodes resolve to, even when the canonical predicate
+/// sorts after every derived one.
+#[test]
+fn session_graph_rebuild_interns_canonical_leaves_before_derived_nodes() {
+    let scope =
+        mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "rebuild").expect("scope");
+    let revision = mneme_core::WorkspaceRevisionId::from_bytes([0x22; 16]);
+    let vaults = std::collections::BTreeSet::from([crate::PRIMARY_VAULT_ALIAS.to_owned()]);
+    let leaf_key = vec![mneme_core::Value::integer(1)];
+    let premise =
+        |canonical: Option<mneme_core::RecordId>, predicate: &str, terms: FactKey| crate::Premise {
+            predicate: predicate.to_owned(),
+            terms,
+            canonical,
+            canonical_roots: std::collections::BTreeSet::new(),
+            sources: std::collections::BTreeSet::new(),
+            source_availability: None,
+            vault: Some(crate::PRIMARY_VAULT_ALIAS.to_owned()),
+            vaults: vaults.clone(),
+            absent: false,
+            coverage: None,
+            epistemic: crate::EpistemicStatus::Accepted,
+        };
+    let row =
+        |rule_id: &str, premises: Vec<crate::Premise>, canonical: Option<mneme_core::RecordId>| {
+            crate::FactData {
+                supports: vec![crate::Derivation {
+                    rule_id: rule_id.to_owned(),
+                    rule_version: "1".to_owned(),
+                    premises,
+                    sources: std::collections::BTreeSet::new(),
+                    vaults: vaults.clone(),
+                    temporal_parameters: Vec::new(),
+                    revision,
+                    scope: scope.clone(),
+                    truncated: false,
+                    epistemic: crate::EpistemicStatus::Accepted,
+                }],
+                sources: std::collections::BTreeSet::new(),
+                truncated: false,
+                origin: crate::NodeOrigin::of_record(canonical),
+                canonical,
+                canonical_roots: canonical.into_iter().collect(),
+                vaults: vaults.clone(),
+                validity: crate::FactValidity::always(),
+                epistemic: crate::EpistemicStatus::Accepted,
+            }
+        };
+    // `a_reach` sorts before `zz_edge`, so predicate order interns every
+    // derived node first and leaves no room for the leaf under a bound of 2.
+    let mut leaves = FactStore::default();
+    leaves.rows.insert(
+        leaf_key.clone(),
+        row(
+            "canonical",
+            vec![premise(Some(rid(1)), "relation", Vec::new())],
+            Some(rid(1)),
+        ),
+    );
+    let mut derived = FactStore::default();
+    for n in 1..=3 {
+        derived.rows.insert(
+            vec![mneme_core::Value::integer(n)],
+            row(
+                "reach",
+                vec![premise(Some(rid(1)), "zz_edge", leaf_key.clone())],
+                None,
+            ),
+        );
+    }
+    let bundle = crate::RuleBundle::new(crate::RuleBundleOptions {
+        id: "session-rebuild".to_owned(),
+        version: "1".to_owned(),
+        schema_version: 1,
+        base_predicates: std::collections::BTreeMap::from([("zz_edge".to_owned(), 1)]),
+        complete_predicates: std::collections::BTreeSet::from(["zz_edge".to_owned()]),
+        rules: Vec::new(),
+    });
+    let context = test_context(&bundle);
+    let limits = crate::Limits::default();
+    let budget = new_budget(&limits, evaluation_start(), false);
+    let mut evaluation = Evaluation::empty(&bundle, &context, budget, None);
+    evaluation.facts = std::collections::BTreeMap::from([
+        ("a_reach".to_owned(), derived),
+        ("zz_edge".to_owned(), leaves),
+    ]);
+    let evaluation = with_stored_supports_interned(
+        evaluation,
+        crate::JustificationGraph::with_capacity_bound(2),
+    );
+    let graph = &evaluation.justifications;
+
+    assert!(graph.is_truncated());
+    assert_eq!(graph.node_count(), 2);
+    let leaf: crate::justification::FactRef = ("zz_edge".to_owned(), leaf_key);
+    assert_eq!(
+        graph.nodes_for(&leaf).len(),
+        1,
+        "the canonical leaf must survive the bound"
+    );
+    let kept: Vec<_> = (1..=3)
+        .map(|n| ("a_reach".to_owned(), vec![mneme_core::Value::integer(n)]))
+        .filter(|fact| !graph.nodes_for(fact).is_empty())
+        .collect();
+    assert_eq!(kept.len(), 1);
+    for fact in &kept {
+        let environments = graph.minimal_environments(fact, 8);
+        assert_eq!(
+            environments,
+            vec![std::collections::BTreeSet::from([rid(1)])],
+            "{fact:?}"
+        );
+    }
+}

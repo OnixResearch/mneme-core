@@ -989,4 +989,28 @@ fn provenance_reads_premises_an_instant_filtered_out() {
     };
     assert_eq!(explain(&at), explain(&eager));
     assert_eq!(explain(&at), expected);
+
+    // The served build's graph keeps the hidden premise's node, so it
+    // resolves the same root and sources the eager build does.
+    let fact = ("retested_within_24h".to_owned(), key.clone());
+    let graph_reads = |build: &mneme_datalog::Build| {
+        let graph = build.justifications();
+        let (projected, truncated) = graph.project_derivations(
+            &fact,
+            build.context().served_revision,
+            &build.context().scope,
+            8,
+        );
+        assert!(!truncated);
+        let projected = projected.iter().map(provenance).collect::<Vec<_>>();
+        (projected, graph.minimal_environments(&fact, 8))
+    };
+    let (projected, environments) = graph_reads(&at);
+    assert_eq!(
+        (projected.clone(), environments.clone()),
+        graph_reads(&eager)
+    );
+    assert_eq!(projected, expected);
+    assert_eq!(environments.len(), 1);
+    assert!(!environments[0].is_empty());
 }

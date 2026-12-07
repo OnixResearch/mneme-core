@@ -363,7 +363,7 @@ fn build_federated_with_config(
     };
     BuildFacts {
         hidden_facts,
-        ..finalize_incremental_build_facts(evaluation)
+        ..finalize_build_facts(evaluation)
     }
 }
 
@@ -605,30 +605,53 @@ pub(crate) fn build_incremental_evaluation<'a>(setup: IncrementalEvalSetup<'a>) 
     eval
 }
 
-pub(crate) fn finalize_incremental_build_facts(mut evaluation: Evaluation<'_>) -> BuildFacts {
+pub(crate) fn finalize_incremental_build_facts(evaluation: Evaluation<'_>) -> BuildFacts {
     // An incremental step starts from facts earlier steps derived but with an
     // empty graph, and a premise edge stores only the provenance it adds
     // itself, so the graph the step interned cannot resolve kept facts. The
     // stored supports already carry what canonicalization materialized for
     // re-keyed rows: interning every support of every active row, one unit of
-    // work each, yields the graph a scratch build ends with.
-    let mut justifications = crate::JustificationGraph::default();
-    let supports = evaluation.facts.iter().flat_map(|(predicate, store)| {
-        store
-            .rows
-            .iter()
-            .filter(|(_, data)| data.is_active())
-            .flat_map(move |(key, data)| {
-                data.supports.iter().map(move |s| (predicate, key, data, s))
-            })
-    });
-    for (predicate, key, data, support) in supports {
-        if evaluation.budget.limit_reached || !evaluation.budget.charge(1) {
-            break;
+    // work each, yields the graph a scratch build ends with. A scratch build
+    // keeps the graph it interned while evaluating, which also holds the
+    // premises an instant filtered out, so it finalizes without this step.
+    finalize_build_facts(with_stored_supports_interned(
+        evaluation,
+        crate::JustificationGraph::default(),
+    ))
+}
+
+/// `evaluation` with `graph`, after interning every support of every active
+/// row into it, one unit of work each, as its justifications. Canonical leaves
+/// go first, so a graph that reaches its node bound drops derived nodes rather
+/// than the leaves the derived nodes it keeps resolve to, whatever order the
+/// predicates sort in.
+fn with_stored_supports_interned(
+    mut evaluation: Evaluation<'_>,
+    mut graph: crate::JustificationGraph,
+) -> Evaluation<'_> {
+    let budget = &mut evaluation.budget;
+    for origin in [crate::NodeOrigin::Canonical, crate::NodeOrigin::Derived] {
+        let supports = evaluation.facts.iter().flat_map(|(predicate, store)| {
+            store
+                .rows
+                .iter()
+                .filter(move |(_, data)| data.is_active() && data.origin == origin)
+                .flat_map(move |(key, data)| {
+                    data.supports.iter().map(move |s| (predicate, key, data, s))
+                })
+        });
+        for (predicate, key, data, support) in supports {
+            if budget.limit_reached || !budget.charge(1) {
+                break;
+            }
+            let _ = graph.intern_fact_support((predicate.clone(), key.clone()), data, support);
         }
-        let _ = justifications.intern_fact_support((predicate.clone(), key.clone()), data, support);
     }
-    evaluation.justifications = justifications;
+    evaluation.justifications = graph;
+    evaluation
+}
+
+fn finalize_build_facts(evaluation: Evaluation<'_>) -> BuildFacts {
     let coverage = final_coverage(&evaluation);
     let status = overall_status(evaluation.budget.status, &coverage);
     BuildFacts {
