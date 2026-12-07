@@ -3174,3 +3174,46 @@ fn a_delta_key_puncture_waits_for_a_reader_custody_guard() {
         })
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_ledger_is_refused_on_read_only_open() {
+    let temp = tempfile::tempdir().expect("temp");
+    let vault = temp.path().join("vault");
+    let store = temp.path().join("store");
+    std::fs::create_dir(&vault).expect("vault");
+    std::fs::create_dir(&store).expect("store");
+    committed_root(&vault);
+    let ledger = vault.join(mneme_store::LEDGER_FILE);
+    std::fs::rename(&ledger, store.join("real.sqlite")).expect("move the ledger out");
+    std::os::unix::fs::symlink("../store/real.sqlite", &ledger).expect("link the ledger");
+
+    let opened = mneme_store::Workspace::open_read_only(&vault, config(1_300));
+
+    assert!(
+        matches!(opened, Err(mneme_store::Failure::UnsupportedLayout(_))),
+        "a symlinked ledger must be refused: {:?}",
+        opened.err()
+    );
+}
+
+#[test]
+fn replacing_ledger_with_a_directory_after_open_returns_error_not_panic() {
+    let temp = tempfile::tempdir().expect("temp");
+    committed_root(temp.path());
+    let read_only =
+        mneme_store::Workspace::open_read_only(temp.path(), config(1_300)).expect("read-only");
+    read_only
+        .eligibility_generation()
+        .expect("generation before the swap");
+    let ledger = temp.path().join(mneme_store::LEDGER_FILE);
+    std::fs::rename(&ledger, temp.path().join("moved.sqlite")).expect("move the ledger");
+    std::fs::create_dir(&ledger).expect("a directory in its place");
+
+    let generation = read_only.eligibility_generation();
+
+    assert!(
+        matches!(generation, Err(mneme_store::Failure::UnsupportedLayout(_))),
+        "a directory ledger must be refused: {generation:?}"
+    );
+}

@@ -108,12 +108,14 @@ impl super::Workspace {
     /// decision suppresses the pre-prune revision so its bytes are not served
     /// again.
     pub fn apply_restore_suppression_ledger(&mut self, bytes: &[u8]) -> crate::error::Result<()> {
+        // The sweep lock is taken before the generation is read, so no barrier
+        // committed in between can be overwritten with a lower generation.
+        let _sweep = self.exclusive_sweep_lock()?;
         let old_generation = self.eligibility_generation()?;
         let (ledger, next, operation_id) = self.require_applicable_ledger(bytes)?;
         let revision = self.current_revision()?;
         let sequence = self.current_sequence()?;
         let now_ns = self.clock.now().nanos();
-        let _sweep = self.exclusive_sweep_lock()?;
         // The requirement read runs under the ledger transaction, so the fact
         // access is built from the fields the transaction does not borrow.
         let facts = super::facts_from(&self.shared, &self.records);

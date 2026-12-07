@@ -401,11 +401,13 @@ impl super::Workspace {
         match self.current_record_in(&transaction, record_id, context, generation) {
             Ok(record) => {
                 transaction.commit()?;
+                drop(db);
                 self.require_unchanged_generation(generation)?;
                 Ok(record)
             }
             Err(error) => {
                 drop(transaction);
+                drop(db);
                 Err(self.explain_barrier(error, generation))
             }
         }

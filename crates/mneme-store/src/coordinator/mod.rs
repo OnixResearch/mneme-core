@@ -1848,12 +1848,11 @@ impl Workspace {
                 root.display()
             )));
         }
-        assert!(ledger.is_file());
         probe_read_only_lock(&root)?;
         // Taken before the connection opens: a change that lands in between
         // makes the next read reopen rather than go unnoticed.
         let files = reads::ledger_files(&root);
-        let connection = open_read_only_connection(&root)?;
+        let connection = reads::open_read_only_connection(&root)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version != LAYOUT_VERSION {
             return Err(crate::error::Failure::UnsupportedLayout(format!(
@@ -3025,6 +3024,7 @@ impl Workspace {
                 // read leaves nothing open behind it, and the barrier that may
                 // explain a purged payload is read from the ledger as it stands.
                 drop(transaction);
+                drop(db);
                 Err(self.explain_barrier(error, generation))
             }
         }
@@ -3133,6 +3133,7 @@ impl Workspace {
                 // read leaves nothing open behind it, and the barrier that may
                 // explain a purged payload is read from the ledger as it stands.
                 drop(transaction);
+                drop(db);
                 Err(self.explain_barrier(error, generation))
             }
         }
@@ -3257,6 +3258,7 @@ impl Workspace {
             Err(error) => {
                 // Dropping the transaction rolls it back, as in the full read.
                 drop(transaction);
+                drop(db);
                 Err(self.explain_barrier(error, generation))
             }
         }
@@ -3419,6 +3421,7 @@ impl Workspace {
             }
             Err(error) => {
                 drop(transaction);
+                drop(db);
                 Err(self.explain_barrier(error, generation))
             }
         }
@@ -3585,17 +3588,17 @@ impl Workspace {
         }
         let db = self.ledger()?;
         let transaction = db.unchecked_transaction()?;
-        let delta = self
-            .build_revision_delta_in(&transaction, &row_from, &row_to, generation)
-            .map_err(|error| self.explain_barrier(error, generation));
+        let delta = self.build_revision_delta_in(&transaction, &row_from, &row_to, generation);
         let delta = match delta {
             Ok(delta) => {
                 transaction.commit()?;
+                drop(db);
                 delta
             }
             Err(error) => {
                 drop(transaction);
-                return Err(error);
+                drop(db);
+                return Err(self.explain_barrier(error, generation));
             }
         };
         let after = self.eligibility_generation()?;
@@ -4139,31 +4142,6 @@ fn probe_read_only_lock(root: &std::path::Path) -> crate::error::Result<()> {
             Err(crate::error::Failure::io(&lock_path, error))
         }
     }
-}
-
-fn open_read_only_connection(root: &std::path::Path) -> crate::error::Result<rusqlite::Connection> {
-    let ledger = root.join(LEDGER_FILE);
-    let _probe =
-        std::fs::File::open(&ledger).map_err(|error| crate::error::Failure::io(&ledger, error))?;
-    assert!(ledger.is_file());
-    let wal = root.join(format!("{LEDGER_FILE}-wal"));
-    let shm = root.join(format!("{LEDGER_FILE}-shm"));
-    let has_live_wal = wal.metadata().is_ok_and(|meta| meta.len() > 0) || shm.exists();
-    let connection = if has_live_wal {
-        let flags =
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        rusqlite::Connection::open_with_flags(&ledger, flags)?
-    } else {
-        let uri = immutable_sqlite_uri(&ledger)?;
-        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-            | rusqlite::OpenFlags::SQLITE_OPEN_URI
-            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        rusqlite::Connection::open_with_flags(uri, flags)?
-    };
-    connection.pragma_update(None, "query_only", true)?;
-    connection.busy_timeout(std::time::Duration::from_millis(50))?;
-    assert!(connection.is_autocommit());
-    Ok(connection)
 }
 
 pub(crate) fn immutable_sqlite_uri(path: &std::path::Path) -> crate::error::Result<String> {

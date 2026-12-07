@@ -125,6 +125,72 @@ pub(super) fn ledger_files(root: &std::path::Path) -> LedgerFiles {
     }
 }
 
+/// Open the ledger at `root` for reading only.
+///
+/// Without live write-ahead files the ledger is opened immutable; with them it
+/// is opened read-only so SQLite reads the log. Either way a symbolic link is
+/// never followed.
+pub(super) fn open_read_only_connection(
+    root: &std::path::Path,
+) -> crate::error::Result<rusqlite::Connection> {
+    require_regular_ledger_files(root)?;
+    let ledger = root.join(super::LEDGER_FILE);
+    let wal = root.join(format!("{}-wal", super::LEDGER_FILE));
+    let shm = root.join(format!("{}-shm", super::LEDGER_FILE));
+    let has_live_wal = wal.metadata().is_ok_and(|meta| meta.len() > 0) || shm.exists();
+    let connection = if has_live_wal {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        rusqlite::Connection::open_with_flags(&ledger, flags)?
+    } else {
+        let uri = super::immutable_sqlite_uri(&ledger)?;
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI
+            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        rusqlite::Connection::open_with_flags(uri, flags)?
+    };
+    connection.pragma_update(None, "query_only", true)?;
+    connection.busy_timeout(std::time::Duration::from_millis(50))?;
+    assert!(connection.is_autocommit());
+    Ok(connection)
+}
+
+/// Refuse a ledger that is not a regular file, and write-ahead files that
+/// exist but are not regular files.
+///
+/// A read-only handle stamps the ledger files at their own paths, so a
+/// symbolic link would let SQLite read, and write its write-ahead files beside,
+/// a file the stamp never sees; a directory or other special file is no ledger
+/// at all.
+fn require_regular_ledger_files(root: &std::path::Path) -> crate::error::Result<()> {
+    let ledger = root.join(super::LEDGER_FILE);
+    let metadata = std::fs::symlink_metadata(&ledger)
+        .map_err(|error| crate::error::Failure::io(&ledger, error))?;
+    if !metadata.file_type().is_file() {
+        return Err(crate::error::Failure::UnsupportedLayout(format!(
+            "{} is not a regular file",
+            ledger.display()
+        )));
+    }
+    for suffix in ["-wal", "-shm"] {
+        let path = root.join(format!("{}{suffix}", super::LEDGER_FILE));
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                return Err(crate::error::Failure::UnsupportedLayout(format!(
+                    "{} is not a regular file",
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(crate::error::Failure::io(&path, error)),
+        }
+    }
+    Ok(())
+}
+
 /// Everything one verified fact was verified under.
 ///
 /// A cache whose stamp differs from the live one drops every fact before it
@@ -640,7 +706,7 @@ impl super::Workspace {
         let Ok(mut connection) = self.connection.try_borrow_mut() else {
             return Ok(());
         };
-        *connection = super::open_read_only_connection(&self.root)?;
+        *connection = open_read_only_connection(&self.root)?;
         self.ledger_files.set(Some(current));
         self.count(|trace| trace.ledger_reopens = trace.ledger_reopens.saturating_add(1));
         Ok(())
@@ -1032,10 +1098,12 @@ impl super::Workspace {
         let served = match served {
             Ok(served) => {
                 transaction.commit()?;
+                drop(db);
                 served
             }
             Err(error) => {
                 drop(transaction);
+                drop(db);
                 return Err(self.explain_barrier(error, generation));
             }
         };
