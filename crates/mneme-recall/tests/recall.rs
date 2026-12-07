@@ -3816,6 +3816,7 @@ fn warm_recall_reuses_the_pinned_view_and_matches_cold_recall() {
             reused: 13,
             advanced: 0,
             invalidated: 0,
+            snapshot_loads: 2,
         }
     );
 }
@@ -3851,6 +3852,7 @@ fn warm_view_preparation_does_not_grow_with_live_records() {
             reused: 20,
             advanced: 0,
             invalidated: 0,
+            snapshot_loads: 1,
         }
     );
 }
@@ -3897,6 +3899,7 @@ fn delta_advanced_views_match_cold_recall_across_commits() {
             reused: 12,
             advanced: 6,
             invalidated: 0,
+            snapshot_loads: 2,
         }
     );
 
@@ -3915,6 +3918,7 @@ fn delta_advanced_views_match_cold_recall_across_commits() {
             reused: 15,
             advanced: 6,
             invalidated: 2,
+            snapshot_loads: 4,
         }
     );
 }
@@ -3966,6 +3970,7 @@ fn erasure_and_custody_changes_never_serve_a_cached_view() {
             reused: 0,
             advanced: 0,
             invalidated: 1,
+            snapshot_loads: 2,
         }
     );
 
@@ -4515,6 +4520,22 @@ fn a_cold_recall_in_a_mixed_workspace_loads_its_view_once() {
     let mut harness = Harness::new();
     add_sealed_source(&mut harness);
     assert_cold_recalls_load_once(&harness.root);
+    // The encrypted scope neither request names has no recorded puncture, so
+    // revealing it costs no second snapshot: each cold build reads one.
+    let reader = open_reader(&harness.root);
+    let revision = reader.current_revision().expect("revision");
+    drop(reader);
+    let plain = lexical_at(revision, "widen scope");
+    let mut operator = plain.clone();
+    operator.access = mneme_memory::Access::Operator;
+    for request in [plain, operator] {
+        let mut reader = open_reader(&harness.root);
+        let mut service = mneme_recall::Service::new(&mut reader);
+        service.recall(request.clone()).expect("cold recall");
+        let stats = service.pinned_view_stats();
+        assert_eq!(stats.built, 1, "{:?}", request.access);
+        assert_eq!(stats.snapshot_loads, 1, "{:?}", request.access);
+    }
 }
 
 /// Text only the second encrypted fixture source holds.

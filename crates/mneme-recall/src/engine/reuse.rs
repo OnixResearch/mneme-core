@@ -231,6 +231,11 @@ impl ViewCache {
         self.stats.invalidated = self.stats.invalidated.saturating_add(1);
     }
 
+    /// Count one workspace snapshot a view load read.
+    pub(crate) fn note_snapshot_load(&mut self) {
+        self.stats.snapshot_loads = self.stats.snapshot_loads.saturating_add(1);
+    }
+
     /// Cache a freshly loaded view.
     pub(crate) fn insert_built(&mut self, key: ViewKey, cached: CachedView) {
         self.stats.built = self.stats.built.saturating_add(1);

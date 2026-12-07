@@ -25,8 +25,10 @@ const WORK_LIMIT: u64 = 20_000_000;
 const BUDGET_CHECK_INTERVAL: u64 = 256;
 /// Attempts made when an eligibility barrier advances under a recall.
 const RECALL_ATTEMPTS: u32 = 2;
-/// Snapshot loads one view build makes before an unsettled load refuses: the
-/// second load watches every scope the first one revealed.
+/// Raced or unsettled snapshot loads one view build makes before it refuses.
+/// A discovery pass, which only reveals a punctured scope nobody watched, is
+/// not one of them: a build makes at most one, and the loads after it watch
+/// every scope it revealed.
 const VIEW_LOADS: u32 = 2;
 /// Retained revision bound for the history one recall loads.
 const MAX_HISTORY_REVISIONS: usize = 1_000_000;
@@ -372,6 +374,8 @@ pub struct PinnedViewStats {
     pub advanced: u64,
     /// Cached views dropped because barrier, custody or revision state changed.
     pub invalidated: u64,
+    /// Workspace snapshots read by view loads, including discovery passes.
+    pub snapshot_loads: u64,
 }
 
 /// Everything one attempt resolved before any candidate mode ran.
@@ -482,8 +486,9 @@ fn punctures_held(
 enum Load {
     /// A settled load, ready to be pinned.
     Settled(Box<crate::engine::reuse::Loaded>),
-    /// A snapshot holding a scope nobody watched before it was read; that
-    /// scope is now watched, and no retained history was read or charged.
+    /// A snapshot holding a scope nobody watched before it was read and whose
+    /// key punctures are already recorded; that scope is now watched, and no
+    /// retained history was read or charged.
     Revealed,
     /// A load a custody or key change raced.
     Unsettled,
@@ -935,11 +940,11 @@ impl<'w> Service<'w> {
     ///
     /// A load is served only once it is settled: no key puncture landed for
     /// any scope it holds and the key tree kept its identity while it ran.
-    /// The first pass whose snapshot reveals a scope nobody watched before it
-    /// was read only discovers that scope: it loads and charges no history and
-    /// spends none of the [`VIEW_LOADS`] loads, which are kept for loads a
-    /// custody or key change raced. A load that stays unsettled refuses as a
-    /// barrier advance, so the recall retries from a fresh load.
+    /// The first pass whose snapshot reveals a punctured scope nobody watched
+    /// before it was read only discovers that scope: it loads and charges no
+    /// history and spends none of the [`VIEW_LOADS`] loads, which are kept for
+    /// loads a custody or key change raced. A load that stays unsettled
+    /// refuses as a barrier advance, so the recall retries from a fresh load.
     fn build_view(
         &mut self,
         key: crate::engine::reuse::ViewKey,
@@ -981,11 +986,15 @@ impl<'w> Service<'w> {
     /// key punctures and the key-tree identity of every scope in `watched`.
     ///
     /// A snapshot holding a scope outside `watched` adds every scope it holds
-    /// to `watched` and returns [`Load::Revealed`] before any history is read
-    /// or charged: the punctures of that scope were not read before the
-    /// snapshot, so the load could not prove they held while it ran.
+    /// to `watched`. When any newly revealed scope already has a recorded key
+    /// puncture, the load returns [`Load::Revealed`] before any history is
+    /// read or charged: those punctures were not read before the snapshot, so
+    /// the load could not prove they held while it ran. Otherwise the same
+    /// pass continues: the census read before the snapshot stamped every key
+    /// file, and the settle check requires each revealed scope's key file to
+    /// be unchanged and its puncture list to be still empty.
     fn load_view(
-        &self,
+        &mut self,
         request: &crate::model::Request,
         head: mneme_core::WorkspaceRevisionId,
         generation: u64,
@@ -998,11 +1007,20 @@ impl<'w> Service<'w> {
         let result = self
             .workspace
             .snapshot_at(request.revision, Some(generation));
+        self.views.note_snapshot_load();
         let snapshot = self.barrier_map(result, generation)?;
         let scopes = view_scopes(&snapshot, request);
-        if !scopes.is_subset(watched) {
-            watched.extend(scopes);
-            return Ok(Load::Revealed);
+        let revealed: std::collections::BTreeSet<mneme_core::ScopeId> =
+            scopes.difference(watched).cloned().collect();
+        if !revealed.is_empty() {
+            watched.extend(revealed.iter().cloned());
+            let punctures =
+                crate::engine::publication::read_live(root, generation, budget, |live| {
+                    crate::engine::custody::punctures_of(live, &revealed, generation)
+                })?;
+            if punctures.values().any(|barriers| !barriers.is_empty()) {
+                return Ok(Load::Revealed);
+            }
         }
         let (context, sources) = self.load_context(&snapshot, generation, budget)?;
         let required = crate::engine::reuse::integrity::required(&snapshot, &sources);
