@@ -61,7 +61,12 @@ pub(super) fn evaluate_well_founded(evaluation: &mut super::Evaluation<'_>) {
     if !is_converged && evaluation.budget.is_active() {
         evaluation.budget.stop(crate::ExecutionStatus::Partial);
     }
-    assemble_result(evaluation, under_facts, over_facts);
+    assemble_result(
+        evaluation,
+        under_facts,
+        over_facts,
+        crate::JustificationGraph::default(),
+    );
     update_derived_coverage(evaluation, is_converged);
 }
 
@@ -183,10 +188,15 @@ fn active_fact_signature(
         .collect()
 }
 
-fn assemble_result(
+/// Settle `evaluation` on the well-founded model: the facts of `under_facts`,
+/// plus the undefined facts active only in `over_facts` attenuated to
+/// `Proposed`, justified by `graph` after interning their stored supports
+/// leaves first and in premise-closed order, as a session rebuild does.
+pub(super) fn assemble_result(
     evaluation: &mut super::Evaluation<'_>,
     mut under_facts: std::collections::BTreeMap<String, super::FactStore>,
     over_facts: std::collections::BTreeMap<String, super::FactStore>,
+    graph: crate::JustificationGraph,
 ) {
     for (pred, over_store) in over_facts {
         let target_store = under_facts.entry(pred.clone()).or_default();
@@ -209,20 +219,7 @@ fn assemble_result(
             target_store.rows.insert(key, over_data);
         }
     }
-    evaluation.justifications = crate::JustificationGraph::default();
-    for (pred, store) in &under_facts {
-        for (key, data) in &store.rows {
-            if !data.is_active() {
-                continue;
-            }
-            for support in &data.supports {
-                let _ = evaluation.justifications.intern_fact_support(
-                    (pred.clone(), key.clone()),
-                    data,
-                    support,
-                );
-            }
-        }
-    }
     evaluation.facts = under_facts;
+    evaluation.justifications =
+        super::intern_stored_supports(&evaluation.facts, &mut evaluation.budget, graph);
 }

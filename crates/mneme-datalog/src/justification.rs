@@ -241,6 +241,17 @@ impl Hypergraph {
         self.truncated
     }
 
+    /// Number of new nodes the graph can still intern before its bound.
+    pub(crate) const fn remaining_capacity(&self) -> u64 {
+        self.max_nodes.saturating_sub(self.stored_nodes)
+    }
+
+    /// The graph, recorded as having left supports out to stay within its bound.
+    pub(crate) fn into_truncated(mut self) -> Self {
+        self.truncated = true;
+        self
+    }
+
     /// Look up one justification node by content-addressed id.
     pub fn get(&self, id: NodeId) -> Option<&Node> {
         self.nodes.get(&id)
