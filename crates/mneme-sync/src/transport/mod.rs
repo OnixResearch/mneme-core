@@ -116,7 +116,9 @@ impl IrohTransport {
     }
 
     /// Access the underlying `iroh_gossip::Gossip`.
-    pub const fn gossip(&self) -> &iroh_gossip::Gossip {
+    ///
+    /// Crate-private so no `iroh-gossip` accessor can ever hand callers the endpoint.
+    pub(crate) const fn gossip(&self) -> &iroh_gossip::Gossip {
         &self.gossip
     }
 

@@ -1985,6 +1985,19 @@ fn confine_address_lookup(
     Ok(())
 }
 
+/// System-only DNS resolver for `PrivateOnly` relay host names.
+///
+/// Iroh's default resolver keeps Cloudflare, Google, and Quad9 (UDP 53 and DoH 443) as a
+/// deferred fallback tier queried whenever the system configuration is unreadable, empty,
+/// or times out. Disabling that tier keeps relay-name lookups on the host's configured
+/// nameservers, so a failed system lookup fails the relay rather than leaking the name.
+fn private_dns_resolver() -> iroh::dns::DnsResolver {
+    iroh::dns::DnsResolver::builder()
+        .with_system_defaults()
+        .disable_fallback()
+        .build()
+}
+
 /// Apply the fail-closed private relay policy, refusing ambient discovery.
 fn apply_private_relay_policy(
     builder: iroh::endpoint::Builder,
@@ -2002,6 +2015,7 @@ fn apply_private_relay_policy(
     Ok(builder
         .net_report_config(net_report)
         .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+        .dns_resolver(private_dns_resolver())
         .hooks(PrivateRelayDialPolicy {
             allowlist: allowlist.clone(),
             confined: std::sync::Arc::clone(confined),
@@ -2161,5 +2175,103 @@ mod tests {
             "without confinement gossip registers its own address lookup"
         );
         node.shutdown().await.expect("shutdown custom-relay node");
+    }
+
+    /// Iroh's default public fallback nameservers (Cloudflare, Google, Quad9).
+    const PUBLIC_FALLBACK_IPS: [&str; 6] = [
+        "1.1.1.1",
+        "1.0.0.1",
+        "8.8.8.8",
+        "8.8.4.4",
+        "9.9.9.9",
+        "149.112.112.112",
+    ];
+
+    fn public_fallback_ips_in(resolver: &iroh::dns::DnsResolver) -> Vec<&'static str> {
+        let rendered = format!("{resolver:?}");
+        PUBLIC_FALLBACK_IPS
+            .into_iter()
+            .filter(|ip| rendered.contains(ip))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn private_only_endpoint_resolver_carries_no_public_fallback_nameservers() {
+        assert_eq!(
+            public_fallback_ips_in(&private_dns_resolver()),
+            Vec::<&str>::new()
+        );
+
+        let allowlist =
+            crate::protocol::PrivateRelayAllowlist::new([relay("http://127.0.0.1:9/private/")])
+                .expect("private relay allowlist");
+        let private = bind_node(63, crate::protocol::RelayPreference::PrivateOnly(allowlist)).await;
+        let custom = bind_node(
+            64,
+            crate::protocol::RelayPreference::Custom(relay("http://127.0.0.1:9/private/")),
+        )
+        .await;
+
+        let private_resolver = private
+            .transport
+            .endpoint()
+            .dns_resolver()
+            .expect("private-only endpoint resolver");
+        assert_eq!(
+            public_fallback_ips_in(private_resolver),
+            Vec::<&str>::new(),
+            "private-only relay names must never escalate to public resolvers"
+        );
+        let custom_resolver = custom
+            .transport
+            .endpoint()
+            .dns_resolver()
+            .expect("custom-relay endpoint resolver");
+        assert!(
+            !public_fallback_ips_in(custom_resolver).is_empty(),
+            "the default resolver keeps the public fallback tier this test must detect"
+        );
+        private
+            .shutdown()
+            .await
+            .expect("shutdown private-only node");
+        custom.shutdown().await.expect("shutdown custom-relay node");
+    }
+
+    #[tokio::test]
+    async fn private_relay_dial_policy_refuses_allowlisted_targets_until_confined() {
+        let allowed = relay("http://127.0.0.1:9/private/");
+        let policy = PrivateRelayDialPolicy {
+            allowlist: crate::protocol::PrivateRelayAllowlist::new([allowed.clone()])
+                .expect("private relay allowlist"),
+            confined: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let target = iroh::EndpointAddr::new(iroh::SecretKey::from_bytes(&[65; 32]).public())
+            .with_relay_url(allowed);
+
+        let before = iroh::endpoint::EndpointHooks::before_connect(
+            &policy,
+            &target,
+            crate::protocol::SYNC_CONTROL_ALPN,
+        )
+        .await;
+        assert!(
+            matches!(before, iroh::endpoint::BeforeConnectOutcome::Reject),
+            "an unconfined registry must refuse even allowlisted targets: {before:?}"
+        );
+
+        policy
+            .confined
+            .store(true, std::sync::atomic::Ordering::Release);
+        let after = iroh::endpoint::EndpointHooks::before_connect(
+            &policy,
+            &target,
+            crate::protocol::SYNC_CONTROL_ALPN,
+        )
+        .await;
+        assert!(
+            matches!(after, iroh::endpoint::BeforeConnectOutcome::Accept),
+            "a confined registry must accept an exactly allowlisted target: {after:?}"
+        );
     }
 }

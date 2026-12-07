@@ -60,15 +60,15 @@ pub enum RelayPreference {
     /// - keeps only HTTPS latency probes, which `GET <relay base>/ping` on the configured
     ///   scheme, port, and base path and are required to elect a home relay;
     /// - refuses mDNS and Mainline DHT discovery and installs no n0 DNS lookup;
+    /// - resolves relay host names only through the system DNS configuration, with Iroh's
+    ///   public fallback nameservers (Cloudflare, Google, Quad9) disabled, so an unreadable,
+    ///   empty, or unresponsive system configuration fails the lookup instead of escalating;
     /// - rewrites every registered peer relay URL to the exact configured URL it canonically
     ///   matches and strips the rest;
     /// - confines the endpoint's address-lookup registry to the node's filtered peer-address
     ///   lookup before the node is returned, and never exposes the endpoint, so no other
     ///   lookup can be registered;
     /// - rejects connects whose target carries a relay URL that is not exactly configured.
-    ///
-    /// Iroh 1.5 still resolves relay host names through the system DNS resolver; it exposes
-    /// no builder knob that pins relay addresses.
     PrivateOnly(PrivateRelayAllowlist),
 }
 
