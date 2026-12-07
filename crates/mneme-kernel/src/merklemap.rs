@@ -2,33 +2,45 @@
 //! and blob sets.
 //!
 //! The map is a Merkle search tree keyed by the canonical 256-bit digest of a
-//! record id. A key's level is the number of leading zero nibbles of its
-//! digest's high word ([`key_level`]), so where a key sits in the tree depends
-//! only on the key, never on the order in which keys were inserted.
+//! record id. Keys sort big-endian on `(hi, lo)`. A key's level is the number
+//! of trailing zero nibbles of its digest's low word ([`key_level`]): it
+//! depends only on the key, never on insertion order, and it is independent of
+//! the high-order prefix that dominates the sort, so for uniform digests each
+//! level holds about one key in sixteen of the level below, spread evenly
+//! through the key order. Deriving the level from the sort prefix instead would
+//! make every higher-level key sort before every lower-level one and collapse
+//! each level into a single node.
 //!
 //! A node at level `L` holds, in strictly ascending order, exactly the keys of
 //! level `L` that fall inside the open key range its parent assigned to it.
 //! Before each entry and after the last one sits an optional child subtree at
 //! level `L - 1` holding the lower-level keys of that gap; a child is present
 //! exactly when its gap holds a key. The root's level is the highest key level,
-//! and the empty map is one level-0 root with no entries and no children. Equal
-//! key sets therefore have one canonical shape and, under a collision-resistant
-//! node hash, one root digest.
+//! and the empty map is one level-0 root with no entries and no children.
 //!
-//! The imperative shell computes node digests (BLAKE3 over the canonical node
-//! encoding) and reads each node with the range and level its parent assigned.
-//! This kernel decides whether a node is canonical and binds the claimed digest
-//! ([`verify_node`]), where a point lookup goes next ([`locate_key`]), and
-//! whether a diff of two subtrees may skip them ([`decide_subtree_diff`]).
+//! The kernel decides one node at a time. [`verify_node`] checks that a node
+//! binds its claimed digest, that its keys are strictly ascending, all of the
+//! node's level, and inside the exclusive range `(low, high)` it was given,
+//! that it sits exactly one level below the `parent_level` it was given (or,
+//! as the root, carries no range bounds), that only interior nodes reference
+//! children, and that it is not a needless empty node. It does not see the
+//! rest of the tree. The tree-level property, that equal key sets have one
+//! canonical shape and so (under a collision-resistant node hash) one root
+//! digest, holds only when the imperative shell, which computes node digests
+//! (BLAKE3 over the canonical node encoding), verifies every node reachable
+//! from the root and passes each child exactly the gap range between its
+//! neighbouring parent keys and the parent's level. The kernel also decides
+//! where a point lookup goes next ([`locate_key`]) and whether a diff of two
+//! subtrees may skip them ([`decide_subtree_diff`]).
 
 /// Bits of the key digest that each tree level consumes: a fanout of sixteen.
 const LEVEL_BITS: u32 = 4;
 
-/// Highest level any key can reach: its digest's whole high word is zero.
+/// Highest level any key can reach: its digest's whole low word is zero.
 pub const MAX_LEVEL: u32 = 32;
 
-/// Largest high word whose leading nibble is zero: `2^124 - 1`.
-const LEVEL_ONE_LIMIT: u128 = 0x0fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff;
+/// The lowest nibble of a word.
+const NIBBLE_MASK: u128 = 0xf;
 
 /// One key of a node, the value bound to it, and the subtree just before it.
 #[derive(Clone, Copy)]
@@ -102,15 +114,15 @@ pub enum SubtreeDiff {
     Changed,
 }
 
-/// The tree level of a key: the number of leading zero nibbles of its digest's
-/// high word, at most [`MAX_LEVEL`].
+/// The tree level of a key: the number of trailing zero nibbles of its
+/// digest's low word, at most [`MAX_LEVEL`] (reached only when the low word is
+/// zero).
 pub fn key_level(key: &crate::hashing::Digest) -> u32 {
-    let hi = key.hi;
     let mut level = 0_u32;
-    let mut limit = LEVEL_ONE_LIMIT;
-    while level < MAX_LEVEL && hi <= limit {
+    let mut word = key.lo;
+    while level < MAX_LEVEL && word & NIBBLE_MASK == 0 {
         level = level.saturating_add(1);
-        limit >>= LEVEL_BITS;
+        word >>= LEVEL_BITS;
     }
     level
 }
@@ -177,11 +189,13 @@ fn scan_entries(
     (is_fit, last)
 }
 
-/// Whether a node sits exactly one level below the parent that references it.
-const fn is_level_step(level: u32, parent_level: Option<u32>) -> bool {
-    match parent_level {
-        Some(above) => above.saturating_sub(level) == 1,
-        None => true,
+/// Whether a node is placed canonically: a child sits exactly one level below
+/// the parent that references it, and the root carries no key range bounds.
+const fn is_placed(node: &NodeFacts) -> bool {
+    match (node.parent_level, node.low, node.high) {
+        (Some(above), _, _) => above.saturating_sub(node.level) == 1,
+        (None, None, None) => true,
+        (None, _, _) => false,
     }
 }
 
@@ -200,7 +214,7 @@ fn is_canonical_node(node: &NodeFacts, entries: &[NodeEntry]) -> bool {
     let (is_fit, last) = scan_entries(node.level, node.low, entries);
     let is_bounded = is_below(last, node.high);
     let is_right_allowed = is_child_allowed(node.level, node.right);
-    let is_stepped = is_level_step(node.level, node.parent_level);
+    let is_stepped = is_placed(node);
     let has_entries = !entries.is_empty();
     let is_filled = is_occupied(node, has_entries);
     is_fit && is_bounded && is_right_allowed && is_stepped && is_filled
@@ -264,6 +278,11 @@ pub fn locate_key(
 }
 
 /// Decide how a diff treats the subtrees at the same position in two maps.
+///
+/// Precondition: `older` and `newer` are the subtrees at the same position of
+/// two maps, so both cover the same key range at the same level. Only then do
+/// equal root digests mean equal key sets; the kernel cannot check this,
+/// so the shell must pair subtrees by position while descending both trees.
 pub fn decide_subtree_diff(
     older: &Option<crate::hashing::Digest>,
     newer: &Option<crate::hashing::Digest>,

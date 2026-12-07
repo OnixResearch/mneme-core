@@ -35,24 +35,22 @@ private theorem digest_eq_ok (a b : hashing.Digest) :
 
 /-! ## Key levels -/
 
-/-- `l` is the number of leading zero nibbles of the 128-bit word `hi`, at most 32. -/
-def LevelOf (hi l : Nat) : Prop :=
-  l ≤ 32 ∧ hi < 2 ^ (128 - 4 * l) ∧ (l < 32 → 2 ^ (124 - 4 * l) ≤ hi)
+/-- `l` is the number of trailing zero nibbles of the 128-bit low word `lo`, at most 32:
+    `16 ^ l` divides `lo`, and unless `l` is the cap `16 ^ (l + 1)` does not. -/
+def LevelOf (lo l : Nat) : Prop :=
+  l ≤ 32 ∧ 16 ^ l ∣ lo ∧ (l < 32 → ¬ 16 ^ (l + 1) ∣ lo)
 
-private theorem level_of_lt (hi a b : Nat) (ha : LevelOf hi a) (hb : LevelOf hi b)
-    (hab : a < b) : False := by
-  have h1 : 2 ^ (124 - 4 * a) ≤ hi := ha.2.2 (by have := hb.1; omega)
-  have h2 : hi < 2 ^ (128 - 4 * b) := hb.2.1
-  have h3 : 2 ^ (128 - 4 * b) ≤ 2 ^ (124 - 4 * a) :=
-    Nat.pow_le_pow_right (by norm_num) (by omega)
-  omega
+private theorem level_of_lt (lo a b : Nat) (ha : LevelOf lo a) (hb : LevelOf lo b)
+    (hab : a < b) : False :=
+  ha.2.2 (by have := hb.1; omega)
+    (Nat.dvd_trans (Nat.pow_dvd_pow 16 (by omega)) hb.2.1)
 
-private theorem level_of_unique (hi a b : Nat) (ha : LevelOf hi a) (hb : LevelOf hi b) :
+private theorem level_of_unique (lo a b : Nat) (ha : LevelOf lo a) (hb : LevelOf lo b) :
     a = b := by
   rcases Nat.lt_trichotomy a b with hlt | heq | hgt
-  · exact (level_of_lt hi a b ha hb hlt).elim
+  · exact (level_of_lt lo a b ha hb hlt).elim
   · exact heq
-  · exact (level_of_lt hi b a hb ha hgt).elim
+  · exact (level_of_lt lo b a hb ha hgt).elim
 
 private theorem u32_saturating_add_one_val (x : U32) (h : x.val < 32) :
     (core.num.U32.saturating_add x 1#u32).val = x.val + 1 := by
@@ -74,73 +72,73 @@ private theorem u128_shr_level_bits (x : U128) :
   refine ⟨y, hy, ?_⟩
   rw [hval.1, hb, Nat.shiftRight_eq_div_pow]
 
-private theorem pow_level_step (l : Nat) (h : l ≤ 30) :
-    2 ^ (124 - 4 * l) = 16 * 2 ^ (124 - 4 * (l + 1)) := by
-  have hsplit : 124 - 4 * l = (124 - 4 * (l + 1)) + 4 := by omega
-  rw [hsplit, pow_add]
-  ring
+private theorem u128_low_nibble (x : U128) : (x &&& NIBBLE_MASK).val = x.val % 16 := by
+  have hm : (NIBBLE_MASK : U128).val = 2 ^ 4 - 1 := by unfold NIBBLE_MASK; scalar_tac
+  rw [UScalar.val_and, hm, Nat.and_two_pow_sub_one_eq_mod]
 
-private theorem key_level_loop_spec (key : hashing.Digest) (level : U32) (limit : U128)
-    (hl : level.val ≤ 32) (hlim : limit.val = 2 ^ (124 - 4 * level.val) - 1)
-    (hhi : key.hi.val < 2 ^ (128 - 4 * level.val)) :
-    key_level_loop key level limit ⦃ r => LevelOf key.hi.val r.val ⦄ := by
+/-- Once the scan has stopped, the level reached is `LevelOf` the low word. -/
+private theorem level_of_stop (lo w l : Nat) (hl : l ≤ 32) (hw : lo = w * 16 ^ l)
+    (hstop : l < 32 → w % 16 ≠ 0) : LevelOf lo l := by
+  refine ⟨hl, ⟨w, by rw [hw, Nat.mul_comm]⟩, fun hlt hdvd => hstop hlt ?_⟩
+  have hpos : 0 < 16 ^ l := pow_pos (by norm_num) l
+  rw [hw, pow_succ, Nat.mul_comm (16 ^ l) 16] at hdvd
+  exact Nat.mod_eq_zero_of_dvd (Nat.dvd_of_mul_dvd_mul_right hpos hdvd)
+
+private theorem key_level_loop_spec (lo : Nat) (level : U32) (word : U128)
+    (hl : level.val ≤ 32) (hw : lo = word.val * 16 ^ level.val) :
+    key_level_loop level word ⦃ r => LevelOf lo r.val ⦄ := by
   unfold key_level_loop
   apply loop.spec_decr_nat
     (fun (x : U32 × U128) => 32 - x.1.val)
-    (fun (x : U32 × U128) => x.1.val ≤ 32 ∧ x.2.val = 2 ^ (124 - 4 * x.1.val) - 1 ∧
-      key.hi.val < 2 ^ (128 - 4 * x.1.val))
-  · rintro ⟨l, lim⟩ ⟨hl, hlim, hhi⟩
-    simp only at hl hlim hhi ⊢
+    (fun (x : U32 × U128) => x.1.val ≤ 32 ∧ lo = x.2.val * 16 ^ x.1.val)
+  · rintro ⟨l, w⟩ ⟨hl, hw⟩
+    simp only at hl hw ⊢
     unfold key_level_loop.body
     have hmax : (MAX_LEVEL : U32).val = 32 := by unfold MAX_LEVEL; scalar_tac
     by_cases hlt : l < MAX_LEVEL
     · have hlt' : l.val < 32 := by rw [← hmax]; scalar_tac
-      by_cases hle : key.hi ≤ lim
-      · have hle' : key.hi.val ≤ lim.val := by scalar_tac
+      by_cases hz : (w &&& NIBBLE_MASK) = 0#u128
+      · have hmod : w.val % 16 = 0 := by
+          rw [← u128_low_nibble, hz]; scalar_tac
         have hsat := u32_saturating_add_one_val l hlt'
-        obtain ⟨lim', hlim', hlimv⟩ := u128_shr_level_bits lim
-        simp only [hlt, ↓reduceIte, hle, lift, bind_ok, hlim', WP.spec_ok]
-        refine ⟨⟨by omega, ?_, ?_⟩, by omega⟩
-        · rw [hlimv, hlim, hsat]
-          by_cases h30 : l.val ≤ 30
-          · rw [pow_level_step l.val h30]
-            have hpos : 0 < 2 ^ (124 - 4 * (l.val + 1)) := Nat.two_pow_pos _
-            omega
-          · have h31 : l.val = 31 := by omega
-            rw [h31]
-            norm_num
-        · rw [hsat]
-          have hexp : 128 - 4 * (l.val + 1) = 124 - 4 * l.val := by omega
-          rw [hexp]
-          have hpos : 0 < 2 ^ (124 - 4 * l.val) := Nat.two_pow_pos _
-          omega
-      · have hgt : lim.val < key.hi.val := by scalar_tac
-        simp only [hlt, ↓reduceIte, hle, WP.spec_ok]
-        refine ⟨hl, hhi, fun _ => ?_⟩
-        have hpos : 0 < 2 ^ (124 - 4 * l.val) := Nat.two_pow_pos _
-        omega
+        obtain ⟨w', hw', hwv⟩ := u128_shr_level_bits w
+        simp only [hlt, ↓reduceIte, hz, lift, bind_ok, hw', WP.spec_ok]
+        refine ⟨⟨by omega, ?_⟩, by omega⟩
+        rw [hsat, hwv, hw, pow_succ]
+        have hsplit : w.val = w.val / 16 * 16 :=
+          (Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero hmod)).symm
+        calc w.val * 16 ^ l.val = (w.val / 16 * 16) * 16 ^ l.val := by rw [← hsplit]
+          _ = w.val / 16 * (16 ^ l.val * 16) := by ring
+      · have hmod : w.val % 16 ≠ 0 := by
+          intro hm
+          apply hz
+          apply UScalar.eq_of_val_eq
+          rw [u128_low_nibble, hm]
+          scalar_tac
+        simp only [hlt, ↓reduceIte, hz, lift, bind_ok, WP.spec_ok]
+        exact level_of_stop lo w.val l.val hl hw (fun _ => hmod)
     · have h32 : l.val = 32 := by
         have : ¬ l.val < 32 := by rw [← hmax]; scalar_tac
         omega
       simp only [hlt, ↓reduceIte, WP.spec_ok]
-      exact ⟨hl, hhi, fun h => absurd h (by omega)⟩
-  · exact ⟨hl, hlim, hhi⟩
+      exact level_of_stop lo w.val l.val hl hw (fun h => absurd h (by omega))
+  · exact ⟨hl, hw⟩
 
-/-- `key_level` always returns, and returns the number of leading zero nibbles of the
-    key digest's high word, at most `MAX_LEVEL = 32`. -/
+/-- `key_level` always returns, and returns the number of trailing zero nibbles of the
+    key digest's low word, at most `MAX_LEVEL = 32`. The level ignores the high word,
+    which dominates the key order, so levels are spread through the key order rather
+    than sorted by it. -/
 theorem key_level_spec (key : hashing.Digest) :
-    ∃ l : U32, key_level key = ok l ∧ LevelOf key.hi.val l.val := by
+    ∃ l : U32, key_level key = ok l ∧ LevelOf key.lo.val l.val := by
   unfold key_level
-  have hlim : (LEVEL_ONE_LIMIT : U128).val = 2 ^ (124 - 4 * (0#u32).val) - 1 := by
-    unfold LEVEL_ONE_LIMIT; scalar_tac
-  have hhi : key.hi.val < 2 ^ (128 - 4 * (0#u32).val) := by scalar_tac
-  exact spec_imp_exists
-    (key_level_loop_spec key 0#u32 LEVEL_ONE_LIMIT (by scalar_tac) hlim hhi)
+  have h0 : (0#u32).val = 0 := by scalar_tac
+  have hw : key.lo.val = key.lo.val * 16 ^ (0#u32).val := by rw [h0]; simp
+  exact spec_imp_exists (key_level_loop_spec key.lo.val 0#u32 key.lo (by rw [h0]; omega) hw)
 
 /-- `key_level` returns exactly the level `LevelOf` characterizes: the content-defined
     boundary level is a function of the key alone. -/
 theorem key_level_eq_iff (key : hashing.Digest) (l : U32) :
-    key_level key = ok l ↔ LevelOf key.hi.val l.val := by
+    key_level key = ok l ↔ LevelOf key.lo.val l.val := by
   obtain ⟨l0, h0, hl0⟩ := key_level_spec key
   rw [h0]
   constructor
@@ -151,15 +149,20 @@ theorem key_level_eq_iff (key : hashing.Digest) (l : U32) :
   · intro h
     rw [UScalar.eq_of_val_eq (level_of_unique _ _ _ hl0 h)]
 
-/-- History independence of node boundaries: keys whose digests agree on the high word
-    (in particular, equal key digests) have the same level, whatever the insertion order. -/
-theorem key_level_deterministic (a b : hashing.Digest) (h : a.hi = b.hi) :
+/-- History independence of node boundaries: keys whose digests agree on the low word
+    have the same level, whatever the insertion order. -/
+theorem key_level_deterministic (a b : hashing.Digest) (h : a.lo = b.lo) :
     key_level a = key_level b := by
   obtain ⟨la, ha, hla⟩ := key_level_spec a
   obtain ⟨lb, hb, hlb⟩ := key_level_spec b
   rw [ha, hb]
   rw [h] at hla
   rw [UScalar.eq_of_val_eq (level_of_unique _ _ _ hla hlb)]
+
+/-- In particular, equal key digests have the same level. -/
+theorem key_level_deterministic_of_eq (a b : hashing.Digest) (h : a = b) :
+    key_level a = key_level b :=
+  key_level_deterministic a b (by rw [h])
 
 /-! ## Key order -/
 
@@ -228,10 +231,12 @@ def lastKey : Option hashing.Digest → List NodeEntry → Option hashing.Digest
   | prev, [] => prev
   | _, e :: rest => lastKey (some e.key) rest
 
-/-- A non-root node sits exactly one level below its parent. -/
-def LevelStep (level : U32) : Option U32 → Prop
-  | none => True
-  | some p => p.val = level.val + 1
+/-- A node is placed canonically: a child sits exactly one level below the parent that
+    references it, and the root carries no key range bounds. -/
+def Placed (node : NodeFacts) : Prop :=
+  match node.parent_level with
+  | some p => p.val = node.level.val + 1
+  | none => node.low = none ∧ node.high = none
 
 /-- A node has entries, or is the empty map's level-0 root, or is an interior node whose
     only gap holds a subtree. -/
@@ -242,7 +247,7 @@ def Occupied (node : NodeFacts) (entries : List NodeEntry) : Prop :=
 /-- The canonical shape of a node for the range and level its parent assigned. -/
 def NodeCanonical (node : NodeFacts) (entries : List NodeEntry) : Prop :=
   EntriesFit node.level node.low entries ∧ Below (lastKey node.low entries) node.high ∧
-    ChildAllowed node.level node.right ∧ LevelStep node.level node.parent_level ∧
+    ChildAllowed node.level node.right ∧ Placed node ∧
     Occupied node entries
 
 private theorem is_above_spec (bound : Option hashing.Digest) (k : hashing.Digest) :
@@ -370,21 +375,22 @@ private theorem scan_entries_loop_spec (level : U32) (s : Slice NodeEntry)
           simp at h
   · exact ⟨hidx, fun _ => ⟨Iff.rfl, rfl⟩, fun h => absurd h (by simp)⟩
 
-private theorem is_level_step_spec (level : U32) (parent : Option U32) :
-    ∃ b, is_level_step level parent = ok b ∧ (b = true ↔ LevelStep level parent) := by
-  cases parent with
-  | none => exact ⟨true, rfl, by simp [LevelStep]⟩
+private theorem is_placed_spec (node : NodeFacts) :
+    ∃ b, is_placed node = ok b ∧ (b = true ↔ Placed node) := by
+  unfold is_placed Placed
+  cases hp : node.parent_level with
+  | none =>
+    cases hlo : node.low <;> cases hhi : node.high <;> simp
   | some p =>
-    have hsub : (core.num.U32.saturating_sub p level).val = p.val - level.val := by
+    have hsub : (core.num.U32.saturating_sub p node.level).val = p.val - node.level.val := by
       simp only [core.num.U32.saturating_sub, UScalar.saturating_sub]
       simp only [UScalar.val, BitVec.toNat_ofNat, UScalarTy.numBits]
       have hp : p.bv.toNat = p.val := rfl
-      have hl : level.bv.toNat = level.val := rfl
+      have hl : node.level.bv.toNat = node.level.val := rfl
       have hpb : p.val < 2 ^ 32 := by scalar_tac
       omega
-    refine ⟨decide (core.num.U32.saturating_sub p level = 1#u32),
-      by simp [is_level_step, lift], ?_⟩
-    simp only [LevelStep, decide_eq_true_eq]
+    refine ⟨decide (core.num.U32.saturating_sub p node.level = 1#u32), by simp [lift], ?_⟩
+    simp only [decide_eq_true_eq]
     constructor
     · intro h
       have := congrArg UScalar.val h
@@ -428,7 +434,7 @@ private theorem is_canonical_node_spec (node : NodeFacts) (s : Slice NodeEntry) 
   simp only [show (0#usize).val = 0 by scalar_tac, List.drop_zero] at hfit hlast
   obtain ⟨bb, hbb, hbbiff⟩ := is_below_spec lst node.high
   obtain ⟨br, hbr, hbriff⟩ := is_child_allowed_spec node.level node.right
-  obtain ⟨bs, hbs, hbsiff⟩ := is_level_step_spec node.level node.parent_level
+  obtain ⟨bs, hbs, hbsiff⟩ := is_placed_spec node
   have hempty : core.slice.Slice.is_empty s = ok (decide (s.val.length = 0)) := rfl
   obtain ⟨bo, hbo, hboiff⟩ :=
     is_occupied_spec node (decide ¬ (decide (s.val.length = 0) = true))
@@ -598,18 +604,22 @@ private theorem entries_fit_members (level : U32) (prev : Option hashing.Digest)
 
 /-- Strict key ordering and key-range partitioning: a valid node's keys are pairwise
     strictly ascending (hence distinct) and all lie strictly inside the open range its
-    parent assigned. -/
+    parent assigned, and a valid root is assigned no range at all. -/
 theorem verify_node_valid_ordered (node : NodeFacts) (entries : Slice NodeEntry)
     (h : verify_node node entries = ok NodeVerdict.Valid) :
     entries.val.Pairwise (fun a b => KeyBefore a.key b.key) ∧
       entries.val.Pairwise (fun a b => a.key ≠ b.key) ∧
-      ∀ e ∈ entries.val, Above node.low e.key ∧ Below (some e.key) node.high := by
-  obtain ⟨_, hfit, hbelow, _⟩ := valid_canonical node entries h
+      (∀ e ∈ entries.val, Above node.low e.key ∧ Below (some e.key) node.high) ∧
+      (node.parent_level = none → node.low = none ∧ node.high = none) := by
+  obtain ⟨_, hfit, hbelow, _, hplaced, _⟩ := valid_canonical node entries h
   have hpw := entries_fit_pairwise node.level node.low entries.val hfit
-  refine ⟨hpw, hpw.imp (fun hab => key_before_ne _ _ hab), ?_⟩
-  intro e he
-  exact ⟨entries_fit_above node.level node.low entries.val hfit e he,
-    entries_fit_below node.level node.low node.high entries.val hfit hbelow e he⟩
+  refine ⟨hpw, hpw.imp (fun hab => key_before_ne _ _ hab), ?_, ?_⟩
+  · intro e he
+    exact ⟨entries_fit_above node.level node.low entries.val hfit e he,
+      entries_fit_below node.level node.low node.high entries.val hfit hbelow e he⟩
+  · intro hroot
+    simp only [Placed, hroot] at hplaced
+    exact hplaced
 
 /-- Level monotonicity: every key of a valid node has exactly the node's level, a non-root
     node sits exactly one level below its parent, and a level-0 node has no children. -/
@@ -622,7 +632,7 @@ theorem verify_node_valid_levels (node : NodeFacts) (entries : Slice NodeEntry)
   have hmem := entries_fit_members node.level node.low entries.val hfit
   refine ⟨fun e he => (hmem e he).1, ?_, ?_⟩
   · intro p hp
-    rw [hp] at hstep
+    simp only [Placed, hp] at hstep
     exact hstep
   · intro h0
     refine ⟨?_, ?_⟩

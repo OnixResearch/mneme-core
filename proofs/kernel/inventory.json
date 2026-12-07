@@ -3419,7 +3419,7 @@
       "subjects": [
         "merklemap::key_level"
       ],
-      "statement": "(key : hashing.Digest) : ∃ l : U32, key_level key = ok l ∧ LevelOf key.hi.val l.val"
+      "statement": "(key : hashing.Digest) : ∃ l : U32, key_level key = ok l ∧ LevelOf key.lo.val l.val"
     },
     {
       "name": "mneme_kernel.merkle_map.key_level_eq_iff",
@@ -3427,7 +3427,7 @@
       "subjects": [
         "merklemap::key_level"
       ],
-      "statement": "(key : hashing.Digest) (l : U32) : key_level key = ok l ↔ LevelOf key.hi.val l.val"
+      "statement": "(key : hashing.Digest) (l : U32) : key_level key = ok l ↔ LevelOf key.lo.val l.val"
     },
     {
       "name": "mneme_kernel.merkle_map.key_level_deterministic",
@@ -3435,7 +3435,15 @@
       "subjects": [
         "merklemap::key_level"
       ],
-      "statement": "(a b : hashing.Digest) (h : a.hi = b.hi) : key_level a = key_level b"
+      "statement": "(a b : hashing.Digest) (h : a.lo = b.lo) : key_level a = key_level b"
+    },
+    {
+      "name": "mneme_kernel.merkle_map.key_level_deterministic_of_eq",
+      "file": "MnemeKernelProofs/MerkleMap.lean",
+      "subjects": [
+        "merklemap::key_level"
+      ],
+      "statement": "(a b : hashing.Digest) (h : a = b) : key_level a = key_level b"
     },
     {
       "name": "mneme_kernel.merkle_map.verify_node_digest_iff",
@@ -3461,7 +3469,7 @@
       "subjects": [
         "merklemap::verify_node"
       ],
-      "statement": "(node : NodeFacts) (entries : Slice NodeEntry) (h : verify_node node entries = ok NodeVerdict.Valid) : entries.val.Pairwise (fun a b => KeyBefore a.key b.key) ∧ entries.val.Pairwise (fun a b => a.key ≠ b.key) ∧ ∀ e ∈ entries.val, Above node.low e.key ∧ Below (some e.key) node.high"
+      "statement": "(node : NodeFacts) (entries : Slice NodeEntry) (h : verify_node node entries = ok NodeVerdict.Valid) : entries.val.Pairwise (fun a b => KeyBefore a.key b.key) ∧ entries.val.Pairwise (fun a b => a.key ≠ b.key) ∧ (∀ e ∈ entries.val, Above node.low e.key ∧ Below (some e.key) node.high) ∧ (node.parent_level = none → node.low = none ∧ node.high = none)"
     },
     {
       "name": "mneme_kernel.merkle_map.verify_node_valid_levels",
