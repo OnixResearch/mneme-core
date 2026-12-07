@@ -610,45 +610,208 @@ pub(crate) fn finalize_incremental_build_facts(evaluation: Evaluation<'_>) -> Bu
     // empty graph, and a premise edge stores only the provenance it adds
     // itself, so the graph the step interned cannot resolve kept facts. The
     // stored supports already carry what canonicalization materialized for
-    // re-keyed rows: interning every support of every active row, one unit of
-    // work each, yields the graph a scratch build ends with. A scratch build
-    // keeps the graph it interned while evaluating, which also holds the
-    // premises an instant filtered out, so it finalizes without this step.
+    // re-keyed rows: interning every support of every active row bottom-up,
+    // canonical leaves first and each derived support once all of its stored
+    // premises are interned, one unit of work each, rebuilds the graph below
+    // the node bound and keeps it premise-closed when the bound truncates it.
+    // A scratch build keeps the graph it interned while evaluating, which
+    // also holds the premises an instant filtered out, so it finalizes
+    // without this step.
     finalize_build_facts(with_stored_supports_interned(
         evaluation,
         crate::JustificationGraph::default(),
     ))
 }
 
+/// An active stored row: its predicate, key, and data.
+type ActiveRow<'f> = (&'f String, &'f FactKey, &'f crate::FactData);
+
+/// One stored support of an active row, borrowed from the fact map.
+type StoredSupport<'f> = (
+    &'f String,
+    &'f FactKey,
+    &'f crate::FactData,
+    &'f crate::Derivation,
+);
+
+/// A fact named by predicate and key, borrowed from the fact map.
+type FactName<'f> = (&'f String, &'f FactKey);
+
+/// The state a session graph rebuild threads through its interning passes:
+/// the budget it charges, the graph it fills, and the facts that gained a node.
+struct StoredInterning<'f, 'a> {
+    budget: Budget<'a>,
+    graph: crate::JustificationGraph,
+    interned: std::collections::BTreeSet<FactName<'f>>,
+}
+
 /// `evaluation` with `graph`, after interning every support of every active
-/// row into it, one unit of work each, as its justifications. Canonical leaves
-/// go first, so a graph that reaches its node bound drops derived nodes rather
-/// than the leaves the derived nodes it keeps resolve to, whatever order the
-/// predicates sort in.
+/// row into it bottom-up, one unit of work each, as its justifications.
+///
+/// Canonical leaves go first. A derived support follows only once every
+/// premise naming an active stored row is interned, so the order is the
+/// premise-closed derivation order rather than the order predicates sort in:
+/// a graph that reaches its node bound keeps only derived nodes whose stored
+/// premises it also keeps. Below the bound, supports no premise-closed order
+/// reaches, such as rows grounded only through cycles, are interned last.
 fn with_stored_supports_interned(
     mut evaluation: Evaluation<'_>,
-    mut graph: crate::JustificationGraph,
+    graph: crate::JustificationGraph,
 ) -> Evaluation<'_> {
-    let budget = &mut evaluation.budget;
-    for origin in [crate::NodeOrigin::Canonical, crate::NodeOrigin::Derived] {
-        let supports = evaluation.facts.iter().flat_map(|(predicate, store)| {
+    let state = StoredInterning {
+        budget: evaluation.budget,
+        graph,
+        interned: std::collections::BTreeSet::new(),
+    };
+    let facts = &evaluation.facts;
+    let rows = active_rows(facts);
+    let state = intern_canonical_leaves(&rows, state);
+    let derived: Vec<StoredSupport<'_>> = rows
+        .iter()
+        .filter(|(_, _, data)| data.origin == crate::NodeOrigin::Derived)
+        .flat_map(|&(predicate, key, data)| {
+            data.supports
+                .iter()
+                .map(move |support| (predicate, key, data, support))
+        })
+        .collect();
+    let (mut state, interned_in_order) = intern_derived_bottom_up(facts, &derived, state);
+    if !state.graph.is_truncated() && !state.budget.limit_reached {
+        let remaining = derived
+            .iter()
+            .zip(interned_in_order)
+            .filter_map(|(support, done)| (!done).then_some(support));
+        for &(predicate, key, data, support) in remaining {
+            if state.graph.is_truncated() || state.budget.limit_reached || !state.budget.charge(1) {
+                break;
+            }
+            let _ =
+                state
+                    .graph
+                    .intern_fact_support((predicate.clone(), key.clone()), data, support);
+        }
+    }
+    let StoredInterning { budget, graph, .. } = state;
+    evaluation.budget = budget;
+    evaluation.justifications = graph;
+    evaluation
+}
+
+/// Every active row of `facts`, in predicate and key order.
+fn active_rows(facts: &std::collections::BTreeMap<String, FactStore>) -> Vec<ActiveRow<'_>> {
+    facts
+        .iter()
+        .flat_map(|(predicate, store)| {
             store
                 .rows
                 .iter()
-                .filter(move |(_, data)| data.is_active() && data.origin == origin)
-                .flat_map(move |(key, data)| {
-                    data.supports.iter().map(move |s| (predicate, key, data, s))
-                })
+                .filter(|(_, data)| data.is_active())
+                .map(move |(key, data)| (predicate, key, data))
+        })
+        .collect()
+}
+
+/// `state` after interning every support of every canonical row of `rows`,
+/// one unit of work each, until the budget or the node bound stops it.
+fn intern_canonical_leaves<'f, 'a>(
+    rows: &[ActiveRow<'f>],
+    mut state: StoredInterning<'f, 'a>,
+) -> StoredInterning<'f, 'a> {
+    let leaves = rows
+        .iter()
+        .filter(|(_, _, data)| data.origin == crate::NodeOrigin::Canonical)
+        .flat_map(|&(predicate, key, data)| {
+            data.supports
+                .iter()
+                .map(move |support| (predicate, key, data, support))
         });
-        for (predicate, key, data, support) in supports {
-            if budget.limit_reached || !budget.charge(1) {
-                break;
-            }
-            let _ = graph.intern_fact_support((predicate.clone(), key.clone()), data, support);
+    for (predicate, key, data, support) in leaves {
+        if state.graph.is_truncated() || state.budget.limit_reached || !state.budget.charge(1) {
+            break;
+        }
+        if state
+            .graph
+            .intern_fact_support((predicate.clone(), key.clone()), data, support)
+            .is_some()
+        {
+            let _ = state.interned.insert((predicate, key));
         }
     }
-    evaluation.justifications = graph;
-    evaluation
+    state
+}
+
+/// `state` after interning each support of `derived` once every premise
+/// naming an active row of `facts` has a node, breadth-first from the facts
+/// already interned, one unit of work each, and whether each support of
+/// `derived` was interned. Stops at the budget or the node bound, so no
+/// support is interned ahead of a stored premise.
+fn intern_derived_bottom_up<'f, 'a>(
+    facts: &'f std::collections::BTreeMap<String, FactStore>,
+    derived: &[StoredSupport<'f>],
+    mut state: StoredInterning<'f, 'a>,
+) -> (StoredInterning<'f, 'a>, Vec<bool>) {
+    let is_stored = |(predicate, key): &FactName<'_>| {
+        facts
+            .get(*predicate)
+            .and_then(|store| store.rows.get(*key))
+            .is_some_and(crate::FactData::is_active)
+    };
+    let mut missing = Vec::with_capacity(derived.len());
+    // Reverse edges as (premise, waiting support) pairs, so a support naming
+    // one premise twice waits on it once.
+    let mut waiting: std::collections::BTreeSet<(FactName<'f>, usize)> =
+        std::collections::BTreeSet::new();
+    let mut ready = std::collections::VecDeque::with_capacity(derived.len());
+    for (index, &(_, _, _, support)) in derived.iter().enumerate() {
+        let premises = support
+            .premises
+            .iter()
+            .filter(|premise| !premise.absent)
+            .map(|premise| (&premise.predicate, &premise.terms))
+            .filter(|premise| !state.interned.contains(premise) && is_stored(premise));
+        let mut count = 0_usize;
+        for premise in premises {
+            if waiting.insert((premise, index)) {
+                count = count.saturating_add(1);
+            }
+        }
+        missing.push(count);
+        if count == 0 {
+            ready.push_back(index);
+        }
+    }
+    let mut done = vec![false; derived.len()];
+    while let Some(index) = ready.pop_front() {
+        let Some(&(predicate, key, data, support)) = derived.get(index) else {
+            continue;
+        };
+        if state.graph.is_truncated() || state.budget.limit_reached || !state.budget.charge(1) {
+            break;
+        }
+        if state
+            .graph
+            .intern_fact_support((predicate.clone(), key.clone()), data, support)
+            .is_none()
+        {
+            break;
+        }
+        if let Some(slot) = done.get_mut(index) {
+            *slot = true;
+        }
+        if !state.interned.insert((predicate, key)) {
+            continue;
+        }
+        let fact = (predicate, key);
+        for &(_, dependent) in waiting.range((fact, 0)..=(fact, usize::MAX)) {
+            if let Some(count) = missing.get_mut(dependent) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    ready.push_back(dependent);
+                }
+            }
+        }
+    }
+    (state, done)
 }
 
 fn finalize_build_facts(evaluation: Evaluation<'_>) -> BuildFacts {
