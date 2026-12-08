@@ -24,7 +24,7 @@ pub mod timekeeper;
 #[cfg(feature = "trace-spec")]
 pub mod trace;
 
-pub use catalog::{Manifest, ManifestRecord};
+pub use catalog::{Manifest, ManifestMapRoots, ManifestProfile, ManifestRecord, ManifestV2};
 pub use coordinator::verify::{
     IssueKind, OrphanBlob, OrphanReason, ScrubControl, ScrubOutcome, ScrubProgress, ScrubReport,
     VerifyIssue, VerifyMode, VerifyReport, verify_workspace,

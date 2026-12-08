@@ -138,16 +138,23 @@ pub(super) fn validate_record_scopes(
     Ok(())
 }
 
+/// Refuse a batch whose source bindings conflict with the prior bindings of
+/// the same paths or with each other, or that reassigns a source record's
+/// entity implicitly.
+///
+/// `prior_bindings` holds every prior binding of a path the batch binds (the
+/// full path passes all of them); `prior` holds the prior revisions of the
+/// batch's own records.
 pub(super) fn validate_bindings(
+    prior_bindings: &[(String, mneme_core::RecordId)],
     prior: &[mneme_core::RecordEnvelope],
     proposed: &[mneme_core::RecordEnvelope],
 ) -> crate::error::Result<()> {
     let mut bindings: std::collections::BTreeMap<String, mneme_core::RecordId> =
         std::collections::BTreeMap::new();
-    for record in prior {
-        if let Some((path, entity)) = source_binding(record)?
-            && let Some(existing) = bindings.insert(path.clone(), entity)
-            && existing != entity
+    for (path, entity) in prior_bindings {
+        if let Some(existing) = bindings.insert(path.clone(), *entity)
+            && existing != *entity
         {
             return Err(crate::error::Failure::BindingConflict(format!(
                 "source path {path:?} is bound to both {existing} and {entity}"
@@ -217,8 +224,7 @@ pub(super) fn validate_snapshot_bindings(
 pub(super) fn validate_sources(
     supplied: &[crate::requests::SourceBlobDraft],
     candidates: &[crate::requests::ImportCandidateDraft],
-    prior: &[mneme_core::RecordEnvelope],
-    command_scope: &mneme_core::ScopeId,
+    bound_in_scope: &std::collections::BTreeSet<mneme_core::ContentDigest>,
     proposed: &[mneme_core::RecordEnvelope],
 ) -> crate::error::Result<()> {
     let mut supplied_by_digest: std::collections::BTreeMap<mneme_core::ContentDigest, usize> =
@@ -261,9 +267,7 @@ pub(super) fn validate_sources(
             mneme_core::ContentDigest::of_source_bytes_with(&candidate.bytes, digest.algorithm())
                 == digest
         });
-        let is_bound_in_scope = prior.iter().any(|earlier| {
-            earlier.scope == *command_scope && retained_source_digest(earlier) == Some(digest)
-        });
+        let is_bound_in_scope = bound_in_scope.contains(&digest);
         let facts = mneme_kernel::isolation::BlobClaimFacts {
             bytes_supplied: is_bytes_supplied,
             bound_in_scope: is_bound_in_scope,
@@ -313,13 +317,10 @@ fn register_supplied_digest(
 }
 
 pub(super) fn validate_snapshot_sources(
-    records: &std::collections::BTreeMap<
-        (mneme_core::RecordId, mneme_core::RevisionId),
-        mneme_core::RecordEnvelope,
-    >,
+    records: &[mneme_core::RecordEnvelope],
     blobs: &super::BlobIndex,
 ) -> crate::error::Result<()> {
-    for record in records.values() {
+    for record in records {
         let Some((digest, declared_length, _)) = retained_source(record)? else {
             continue;
         };
@@ -368,7 +369,7 @@ pub(super) fn candidate_matches(
             .unwrap_or(false)
 }
 
-fn source_binding(
+pub(super) fn source_binding(
     record: &mneme_core::RecordEnvelope,
 ) -> crate::error::Result<Option<(String, mneme_core::RecordId)>> {
     if record.kind != mneme_core::RecordKind::SourceRevision {

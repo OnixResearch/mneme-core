@@ -846,7 +846,7 @@ fn a_revision_delta_reads_closed_intervals_through_the_last_sequence_index() {
     let workspace = committed_workspace(temp.path());
     let explain = format!(
         "EXPLAIN QUERY PLAN {}",
-        super::SQL_MEMBERSHIP_CLOSED_BETWEEN
+        super::deltas::SQL_MEMBERSHIP_CLOSED_BETWEEN
     );
     let db = workspace.ledger().expect("ledger");
     let mut statement = db.prepare(&explain).expect("plan");

@@ -2,6 +2,8 @@
 #![allow(unknown_lints, no_unwrap)] // test/fixture code fails by panic, not a production path
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test/fixture code fails by panic, not a production path
 
+mod legacy;
+
 fn test_scope() -> mneme_core::ScopeId {
     mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "cedar").expect("scope")
 }
@@ -377,6 +379,8 @@ fn convert_workspace_to_legacy_sha256(
         record_len: encoded_record.len() as i64,
     };
     replace_rev1_with_sha256(&connection, gen_rev, &blobs);
+    // A pre-BLAKE3 ledger also predates v2 manifests.
+    legacy::strip_manifest_maps(&connection);
 
     let blake3_dir = root.join("blobs").join("blake3");
     if blake3_dir.exists() {

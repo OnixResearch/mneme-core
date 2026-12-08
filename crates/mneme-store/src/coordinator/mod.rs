@@ -60,13 +60,17 @@ use crate::injectors::FaultInjector;
 mod commit;
 pub use commit::BoundBase;
 pub(crate) mod custody;
+mod deltas;
 mod history;
 mod index;
 mod jobs;
+mod manifestv2;
 pub(crate) mod merkle;
+mod planning;
 mod publishing;
 mod reads;
 mod recovery;
+mod searchtree;
 mod sweep;
 #[cfg(test)]
 mod tests;
@@ -889,22 +893,8 @@ struct PreparedCommit {
     /// The ledger facts of every blob the new revision requires, read once
     /// before staging and reused inside the commit transaction.
     blob_lengths: BlobIndex,
-    snapshot_records: std::collections::BTreeMap<
-        (mneme_core::RecordId, mneme_core::RevisionId),
-        mneme_core::RecordEnvelope,
-    >,
     revision_id: mneme_core::WorkspaceRevisionId,
-    manifest: crate::catalog::Manifest,
-    manifest_digest: mneme_core::ContentDigest,
-}
-
-struct CommitManifest {
-    snapshot_records: std::collections::BTreeMap<
-        (mneme_core::RecordId, mneme_core::RevisionId),
-        mneme_core::RecordEnvelope,
-    >,
-    revision_id: mneme_core::WorkspaceRevisionId,
-    manifest: crate::catalog::Manifest,
+    plan: planning::CommitPlan,
     manifest_digest: mneme_core::ContentDigest,
 }
 
@@ -932,7 +922,10 @@ CREATE TABLE IF NOT EXISTS revisions (
     manifest_digest BLOB NOT NULL,
     manifest_algorithm TEXT,
     hlc_physical_ns INTEGER,
-    hlc_logical INTEGER
+    hlc_logical INTEGER,
+    manifest_profile TEXT,
+    record_map_root BLOB,
+    blob_map_root BLOB
 );
 CREATE TABLE IF NOT EXISTS records (
     record_id BLOB NOT NULL,
@@ -1619,6 +1612,8 @@ impl Workspace {
         transaction.execute_batch(RETENTION_DDL)?;
         transaction.execute_batch(index::METADATA_PROJECTION_DDL)?;
         transaction.execute_batch(merkle::HISTORY_TREE_DDL)?;
+        transaction.execute_batch(searchtree::MANIFEST_MAP_DDL)?;
+        transaction.execute_batch(planning::BASE_PUBLICATIONS_DDL)?;
         let revision = mneme_core::WorkspaceRevisionId::from_bytes(crate::payload::random_bytes()?);
         let manifest = crate::catalog::Manifest::genesis(revision);
         let manifest_digest = manifest.digest();
@@ -1723,6 +1718,8 @@ impl Workspace {
         connection.execute_batch(MEMBERSHIP_INDEX_DDL)?;
         index::migrate_metadata_projection(&root, &mut connection)?;
         merkle::ensure_history_tree(&mut connection)?;
+        connection.execute_batch(searchtree::MANIFEST_MAP_DDL)?;
+        connection.execute_batch(planning::BASE_PUBLICATIONS_DDL)?;
         custody::ensure_encrypted_scopes(&connection, &root)?;
         // A restore that was interrupted before its ledger was applied leaves
         // the restore marker behind; every read checks it live in the ledger, so
@@ -3622,13 +3619,7 @@ impl Workspace {
     ) -> crate::error::Result<RevisionDelta> {
         self.align_facts_in(connection, generation)?;
         let forgotten = sweep::forgotten_suppressions_in(connection)?;
-        let (removed_entries, added_entries) = differential_membership_entries(
-            connection,
-            SequenceWindow {
-                earlier: row_from.sequence,
-                later: row_to.sequence,
-            },
-        )?;
+        let (removed_entries, added_entries) = self.changed_rows(connection, row_from, row_to)?;
         let mut removed = Vec::with_capacity(removed_entries.len());
         for entry in &removed_entries {
             let (record_id, revision_id, kind) = membership_record(entry, row_from.revision)?;
@@ -3735,86 +3726,6 @@ fn require_revision_row(
         revision,
         reason: "revision is not present in the ledger".to_owned(),
     })
-}
-
-struct SequenceWindow {
-    earlier: u64,
-    later: u64,
-}
-
-const SQL_MEMBERSHIP_CLOSED_BETWEEN: &str =
-    "SELECT r.record_id, r.revision_id, r.kind, r.envelope_digest, r.payload_digest,
-        r.full_digest
- FROM record_membership m
- JOIN records r ON r.record_id = m.record_id AND r.revision_id = m.revision_id
- WHERE m.first_sequence <= ?1
-   AND m.last_sequence IS NOT NULL
-   AND m.last_sequence >= ?1
-   AND m.last_sequence < ?2
- ORDER BY r.record_id";
-
-const SQL_MEMBERSHIP_OPENED_BETWEEN: &str =
-    "SELECT r.record_id, r.revision_id, r.kind, r.envelope_digest, r.payload_digest,
-        r.full_digest
- FROM record_membership m
- JOIN records r ON r.record_id = m.record_id AND r.revision_id = m.revision_id
- WHERE m.first_sequence > ?1
-   AND m.first_sequence <= ?2
-   AND (m.last_sequence IS NULL OR m.last_sequence >= ?2)
- ORDER BY r.record_id";
-
-fn differential_membership_entries(
-    connection: &rusqlite::Connection,
-    window: SequenceWindow,
-) -> crate::error::Result<(Vec<MembershipEntry>, Vec<MembershipEntry>)> {
-    if window.earlier == window.later {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    if window.earlier < window.later {
-        let removed = query_membership_entries(connection, SQL_MEMBERSHIP_CLOSED_BETWEEN, &window)?;
-        let added = query_membership_entries(connection, SQL_MEMBERSHIP_OPENED_BETWEEN, &window)?;
-        debug_assert!(window.earlier < window.later);
-        debug_assert!(removed.len().saturating_add(added.len()) < usize::MAX);
-        return Ok((removed, added));
-    }
-    let reverse = SequenceWindow {
-        earlier: window.later,
-        later: window.earlier,
-    };
-    let removed = query_membership_entries(connection, SQL_MEMBERSHIP_OPENED_BETWEEN, &reverse)?;
-    let added = query_membership_entries(connection, SQL_MEMBERSHIP_CLOSED_BETWEEN, &reverse)?;
-    debug_assert!(reverse.earlier < reverse.later);
-    debug_assert!(removed.len().saturating_add(added.len()) < usize::MAX);
-    Ok((removed, added))
-}
-
-fn query_membership_entries(
-    connection: &rusqlite::Connection,
-    sql: &str,
-    window: &SequenceWindow,
-) -> crate::error::Result<Vec<MembershipEntry>> {
-    assert!(window.earlier < window.later);
-    let mut statement = connection.prepare(sql)?;
-    let rows = statement
-        .query_map(
-            rusqlite::params![
-                db_i64(window.earlier, "sequence")?,
-                db_i64(window.later, "sequence")?,
-            ],
-            |row| {
-                Ok((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Vec<u8>>(3)?,
-                    row.get::<_, Vec<u8>>(4)?,
-                    row.get::<_, Vec<u8>>(5)?,
-                ))
-            },
-        )?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    debug_assert!(rows.len() < usize::MAX);
-    Ok(rows)
 }
 
 /// Named revisions one lookup statement answers.
@@ -4082,6 +3993,9 @@ struct RevisionRow {
     parent: Option<mneme_core::WorkspaceRevisionId>,
     manifest_digest: mneme_core::ContentDigest,
     eligibility_generation: u64,
+    profile: crate::catalog::ManifestProfile,
+    /// The v2 map roots the row records; `None` for a v1 row.
+    roots: Option<crate::catalog::ManifestMapRoots>,
 }
 
 #[derive(Clone, Debug)]
@@ -4116,6 +4030,7 @@ fn open_connection(root: &std::path::Path) -> crate::error::Result<rusqlite::Con
     add_command_fingerprint_column(&connection)?;
     add_revision_manifest_algorithm_column(&connection)?;
     add_revision_hlc_columns(&connection)?;
+    manifestv2::add_revision_map_columns(&connection)?;
     add_publication_intent_algorithm_columns(&connection)?;
     Ok(connection)
 }
@@ -4690,12 +4605,15 @@ fn revision_row_by_id(
         "payload",
         revision,
     )?;
+    let (profile, roots) = manifestv2::row_maps(connection, revision)?;
     Ok(Some(RevisionRow {
         revision,
         sequence: db_u64(sequence, "sequence")?,
         parent,
         manifest_digest: digest,
         eligibility_generation: db_u64(generation, "generation")?,
+        profile,
+        roots,
     }))
 }
 
@@ -4868,16 +4786,24 @@ fn apply_blob_change(
 
 /// Rebuild one revision's manifest and require it to match the identity the
 /// ledger committed.
+///
+/// A v1 revision rebuilds its flat manifest; a v2 revision requires its two
+/// maps, every node of which is verified, to name exactly the reconstructed
+/// record and blob sets.
 fn reconstructed_manifest(
     connection: &rusqlite::Connection,
     row: &RevisionRow,
     records: std::collections::BTreeSet<crate::catalog::ManifestRecord>,
-) -> crate::error::Result<crate::catalog::Manifest> {
+) -> crate::error::Result<()> {
+    let blobs = manifest_blob_set(connection, row.sequence, row.revision)?;
+    if let Some(roots) = manifestv2::verified_roots(row)? {
+        return manifestv2::verify_revision_maps(connection, row.revision, roots, &records, &blobs);
+    }
     let manifest = crate::catalog::Manifest {
         revision: row.revision,
         parents: row.parent.into_iter().collect(),
         records,
-        blobs: manifest_blob_set(connection, row.sequence, row.revision)?,
+        blobs,
     };
     if manifest.digest_with(row.manifest_digest.algorithm()) != row.manifest_digest {
         return Err(crate::error::Failure::Integrity {
@@ -4886,7 +4812,7 @@ fn reconstructed_manifest(
                 .to_owned(),
         });
     }
-    Ok(manifest)
+    Ok(())
 }
 
 /// Whether the ledger holds a table of this exact name.

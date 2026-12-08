@@ -136,7 +136,7 @@ impl super::Workspace {
         let transaction = db.unchecked_transaction()?;
         let checked = super::require_revision_row(&transaction, revision).and_then(|row| {
             let records = super::manifest_record_set(&transaction, row.sequence, revision)?;
-            super::reconstructed_manifest(&transaction, &row, records).map(drop)
+            super::reconstructed_manifest(&transaction, &row, records)
         });
         match checked {
             Ok(()) => {

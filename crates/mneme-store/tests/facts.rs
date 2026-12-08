@@ -5,6 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+mod legacy;
 
 // `common` holds the single definition of every shared fixture. These adapters
 // let the tests below keep calling a fixture by name: the lint gate rejects
@@ -132,23 +133,6 @@ fn record_revision(bytes: &[u8]) -> mneme_core::RevisionId {
     mneme_core::RevisionId::from_bytes(identity)
 }
 
-fn content_digest(
-    bytes: &[u8],
-    algorithm: &str,
-    profile: &str,
-    boundary: &str,
-) -> mneme_core::ContentDigest {
-    let mut digest = [0_u8; 32];
-    digest.copy_from_slice(bytes);
-    mneme_core::ContentDigest::from_parts(
-        mneme_core::HashAlgorithm::parse(algorithm).expect("algorithm"),
-        mneme_core::EncodingProfile::parse(profile).expect("profile"),
-        mneme_core::ValueBoundary::parse(boundary).expect("boundary"),
-        digest,
-    )
-    .expect("digest")
-}
-
 fn entity_record(
     record_id: mneme_core::RecordId,
     revision_id: mneme_core::RevisionId,
@@ -258,6 +242,11 @@ fn build_copied_membership_history(root: &std::path::Path) -> MembershipHistory 
     let ids = CopiedHistoryIds::fixed();
     let mut workspace = mneme_store::Workspace::create(root, config(1_000)).expect("create");
     let revisions = run_copied_history(&mut workspace, &ids);
+    // A copied-membership ledger predates v2 manifests, so every revision of
+    // the history carries its flat v1 identity.
+    drop(workspace);
+    legacy::downgrade_to_flat_v1(root);
+    let workspace = open(root, 1_000);
     MembershipHistory {
         workspace,
         revisions,
@@ -459,88 +448,6 @@ fn ledger_revisions(connection: &rusqlite::Connection) -> Vec<LedgerRevisionRow>
         .expect("rows")
 }
 
-/// The record revisions one sequence's copied membership row names.
-fn revision_manifest_records(
-    connection: &rusqlite::Connection,
-    sequence: i64,
-) -> std::collections::BTreeSet<mneme_store::ManifestRecord> {
-    let mut statement = connection
-        .prepare(
-            "SELECT r.record_id, r.revision_id, r.kind
-             FROM record_membership m
-             JOIN records r ON r.record_id = m.record_id
-                 AND r.revision_id = m.revision_id
-             WHERE m.first_sequence <= ?1
-               AND (m.last_sequence IS NULL OR m.last_sequence >= ?1)",
-        )
-        .expect("membership");
-    let records = statement
-        .query_map(rusqlite::params![sequence], |row| {
-            Ok((
-                row.get::<_, Vec<u8>>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })
-        .expect("query")
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .expect("rows");
-    let mut manifest_records = std::collections::BTreeSet::new();
-    for (record, revision, kind) in records {
-        manifest_records.insert(mneme_store::ManifestRecord {
-            record_id: record_identity(&record),
-            revision_id: record_revision(&revision),
-            kind: mneme_core::RecordKind::parse(&kind).expect("kind"),
-        });
-    }
-    manifest_records
-}
-
-/// The digests the recorded blob-set changes require at one sequence.
-fn revision_blob_requirements(
-    connection: &rusqlite::Connection,
-    sequence: i64,
-) -> std::collections::BTreeSet<mneme_core::ContentDigest> {
-    let mut statement = connection
-        .prepare(
-            "SELECT c.digest, b.algorithm, b.profile, b.boundary, c.change
-             FROM revision_blob_changes c
-             JOIN blobs b ON b.digest = c.digest
-             WHERE c.revision_sequence <= ?1
-             ORDER BY c.revision_sequence, c.digest",
-        )
-        .expect("journal");
-    let changes = statement
-        .query_map(rusqlite::params![sequence], |row| {
-            Ok((
-                row.get::<_, Vec<u8>>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-            ))
-        })
-        .expect("query")
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .expect("rows");
-    let mut required = std::collections::BTreeSet::new();
-    for (blob, algorithm, profile, boundary, change) in changes {
-        let blob = content_digest(&blob, &algorithm, &profile, &boundary);
-        match change.as_str() {
-            "add" => {
-                required.insert(blob);
-            }
-            _ => {
-                assert!(
-                    required.remove(&blob),
-                    "a recorded removal must name a required digest"
-                );
-            }
-        }
-    }
-    required
-}
-
 /// Rewrite one revision into the copied shape: the full manifest bytes and one
 /// blob row per required digest.
 fn rewrite_revision_copied(
@@ -553,8 +460,8 @@ fn rewrite_revision_copied(
     let manifest = mneme_store::Manifest {
         revision: workspace_identity(revision),
         parents: parent.map(workspace_identity).into_iter().collect(),
-        records: revision_manifest_records(connection, sequence),
-        blobs: revision_blob_requirements(connection, sequence),
+        records: legacy::membership_manifest_records(connection, sequence),
+        blobs: legacy::journal_blob_requirements(connection, sequence),
     };
     assert_eq!(
         manifest.digest().as_bytes().as_slice(),

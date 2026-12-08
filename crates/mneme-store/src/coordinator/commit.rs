@@ -10,6 +10,16 @@ enum ValidationMode<'a> {
     VerifiedBase(&'a super::Snapshot),
 }
 
+/// The base one commit derives its new revision from.
+///
+/// When the head's v2 maps are current the commit validates against a partial
+/// base and copies only the changed map paths; otherwise it loads the head's
+/// snapshot once (the bound one, for a verified base) and builds the maps.
+struct PlanBase<'a> {
+    head: Option<super::planning::HeadMaps>,
+    prior: Option<std::borrow::Cow<'a, super::Snapshot>>,
+}
+
 /// An ordinary commit's verified base, borrowed from the originating handle.
 /// Only the store can issue one. The shared snapshot cannot be mutated while
 /// this handle can use it for validation.
@@ -349,15 +359,18 @@ impl super::Workspace {
         let recorded = mneme_core::RecordedTime::new(self.clock.now(), next_sequence);
         let hlc = self.tick_hlc()?;
         self.ensure_not_suppressed(command)?;
-        let prior = self.commit_base_snapshot(mode, generation)?;
-        let new_records = self.validate_commit_records(command, recorded, &prior, mode)?;
+        let plan_base = self.plan_base(base, mode, generation)?;
+        let validation = self.validation_base(command, &plan_base, generation)?;
+        let new_records = self.validate_commit_records(command, recorded, &validation, mode)?;
+        drop(validation);
         let (staged, record_files) = self.stage_commit_blobs(command, &new_records)?;
         crate::injectors::check(
             self.faults.as_ref(),
             crate::injectors::FaultPoint::AfterBlobStaging,
         )?;
-        let manifest = self.create_commit_manifest(command, base, &prior, &new_records)?;
-        let blob_lengths = self.verify_commit_blobs(&manifest, &staged)?;
+        let (plan, revision_id, manifest_digest) =
+            self.plan_commit(command, base, &plan_base, &new_records)?;
+        let blob_lengths = self.verify_commit_blobs(&plan, &staged)?;
         crate::injectors::check(
             self.faults.as_ref(),
             crate::injectors::FaultPoint::BeforeCommitTransaction,
@@ -375,30 +388,87 @@ impl super::Workspace {
             staged,
             record_files,
             blob_lengths,
-            snapshot_records: manifest.snapshot_records,
-            revision_id: manifest.revision_id,
-            manifest: manifest.manifest,
-            manifest_digest: manifest.manifest_digest,
+            revision_id,
+            plan,
+            manifest_digest,
         })
     }
 
-    fn commit_base_snapshot<'a>(
+    /// The base a commit derives from: the head's current maps when it has
+    /// them, otherwise its snapshot (the bound one, for a verified base).
+    fn plan_base<'a>(
         &self,
+        base: mneme_core::WorkspaceRevisionId,
         mode: ValidationMode<'a>,
         generation: u64,
-    ) -> crate::error::Result<std::borrow::Cow<'a, super::Snapshot>> {
-        let ValidationMode::VerifiedBase(snapshot) = mode else {
-            return self
-                .prior_snapshot_for_commit()
-                .map(std::borrow::Cow::Owned);
-        };
-        if snapshot.eligibility_generation != generation {
+    ) -> crate::error::Result<PlanBase<'a>> {
+        if let ValidationMode::VerifiedBase(snapshot) = mode
+            && snapshot.eligibility_generation != generation
+        {
             return Err(crate::error::Failure::BarrierAdvanced {
                 pinned: snapshot.eligibility_generation,
                 current: generation,
             });
         }
-        Ok(std::borrow::Cow::Borrowed(snapshot))
+        if let Some(head) = self.incremental_head(base)? {
+            return Ok(PlanBase {
+                head: Some(head),
+                prior: None,
+            });
+        }
+        let prior = if let ValidationMode::VerifiedBase(snapshot) = mode {
+            std::borrow::Cow::Borrowed(snapshot)
+        } else {
+            std::borrow::Cow::Owned(self.prior_snapshot_for_commit()?)
+        };
+        Ok(PlanBase {
+            head: None,
+            prior: Some(prior),
+        })
+    }
+
+    /// What the batch validates against: the partial base of an incremental
+    /// commit, or the full base snapshot.
+    fn validation_base<'p>(
+        &self,
+        command: &crate::requests::CommitCommand,
+        plan_base: &'p PlanBase<'_>,
+        generation: u64,
+    ) -> crate::error::Result<super::planning::ValidationBase<'p>> {
+        if let Some(head) = &plan_base.head {
+            return self.incremental_base(command, head, generation);
+        }
+        super::planning::ValidationBase::of_snapshot(full_prior(plan_base)?, &command.scope)
+    }
+
+    /// The new revision's identity and everything its commit writes beyond
+    /// its own record and blob rows.
+    fn plan_commit(
+        &self,
+        command: &crate::requests::CommitCommand,
+        base: mneme_core::WorkspaceRevisionId,
+        plan_base: &PlanBase<'_>,
+        new_records: &[mneme_core::RecordEnvelope],
+    ) -> crate::error::Result<(
+        super::planning::CommitPlan,
+        mneme_core::WorkspaceRevisionId,
+        mneme_core::ContentDigest,
+    )> {
+        let plan = if let Some(head) = &plan_base.head {
+            self.plan_incremental(command, head, new_records)?
+        } else {
+            let state = self.full_state(full_prior(plan_base)?, new_records)?;
+            self.plan_full(command, state)?
+        };
+        let revision_id =
+            mneme_core::WorkspaceRevisionId::from_bytes(crate::payload::random_bytes()?);
+        let manifest_digest = crate::catalog::ManifestV2 {
+            revision: revision_id,
+            parents: std::collections::BTreeSet::from([base]),
+            roots: plan.roots,
+        }
+        .digest();
+        Ok((plan, revision_id, manifest_digest))
     }
 
     /// The current snapshot as a commit needs it.
@@ -433,7 +503,7 @@ impl super::Workspace {
         &self,
         command: &crate::requests::CommitCommand,
         recorded: mneme_core::RecordedTime,
-        prior: &super::Snapshot,
+        prior: &super::planning::ValidationBase<'_>,
         mode: ValidationMode<'_>,
     ) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
         let envelopes: Vec<mneme_core::RecordEnvelope> = command
@@ -459,12 +529,11 @@ impl super::Workspace {
         };
         self.ensure_revisions_unused(&new_records)?;
         super::validation::validate_record_scopes(&command.scope, &prior.records, &new_records)?;
-        super::validation::validate_bindings(&prior.records, &new_records)?;
+        super::validation::validate_bindings(&prior.bindings, &prior.records, &new_records)?;
         super::validation::validate_sources(
             &command.source_blobs,
             &command.import_candidates,
-            &prior.records,
-            &command.scope,
+            &prior.bound_in_scope,
             &new_records,
         )?;
         super::validation::validate_publication_paths(
@@ -766,13 +835,13 @@ impl super::Workspace {
         Ok(())
     }
 
-    fn create_commit_manifest(
+    /// The new record set the full path derives from the base snapshot, and
+    /// the full-record digest the manifest names for each of its revisions.
+    fn full_state<'p>(
         &self,
-        command: &crate::requests::CommitCommand,
-        base: mneme_core::WorkspaceRevisionId,
-        prior: &super::Snapshot,
+        prior: &'p super::Snapshot,
         new_records: &[mneme_core::RecordEnvelope],
-    ) -> crate::error::Result<super::CommitManifest> {
+    ) -> crate::error::Result<super::planning::FullState<'p>> {
         let mut snapshot_records: std::collections::BTreeMap<
             (mneme_core::RecordId, mneme_core::RevisionId),
             mneme_core::RecordEnvelope,
@@ -796,51 +865,28 @@ impl super::Workspace {
             snapshot_records.remove(cited);
         }
         super::validation::validate_snapshot_bindings(&snapshot_records)?;
-        let manifest_records = snapshot_records
-            .values()
-            .map(|record| crate::catalog::ManifestRecord {
-                record_id: record.record_id,
-                revision_id: record.revision_id,
-                kind: record.kind,
-            })
-            .collect();
         let prior_blobs =
             super::manifest_blob_set(&*self.ledger()?, prior.sequence, prior.revision)?;
-        let mut required_blobs = std::collections::BTreeSet::new();
         let mut digest_scratch = mneme_core::hashing::FullRecordDigestScratch::new();
-        for record in snapshot_records.values() {
-            let value = record.to_value();
-            let b3 = digest_scratch.digest(&value);
-            let full_digest = if !new_keys.contains(&(record.record_id, record.revision_id))
-                && !prior_blobs.contains(&b3)
-            {
-                let sha = digest_scratch.digest_with(&value, mneme_core::HashAlgorithm::Sha256);
-                if prior_blobs.contains(&sha) { sha } else { b3 }
-            } else {
-                b3
-            };
-            required_blobs.insert(full_digest);
-            if let Some(digest) = super::validation::retained_source_digest(record) {
-                required_blobs.insert(digest);
-            }
-        }
-        for publication in &command.publications {
-            required_blobs.insert(publication.desired_digest());
-        }
-        let revision_id =
-            mneme_core::WorkspaceRevisionId::from_bytes(crate::payload::random_bytes()?);
-        let manifest = crate::catalog::Manifest {
-            revision: revision_id,
-            parents: std::collections::BTreeSet::from([base]),
-            records: manifest_records,
-            blobs: required_blobs,
-        };
-        let manifest_digest = manifest.digest();
-        Ok(super::CommitManifest {
+        let full_digests = snapshot_records
+            .iter()
+            .map(|(key, record)| {
+                let value = record.to_value();
+                let b3 = digest_scratch.digest(&value);
+                let full_digest = if !new_keys.contains(key) && !prior_blobs.contains(&b3) {
+                    let sha = digest_scratch.digest_with(&value, mneme_core::HashAlgorithm::Sha256);
+                    if prior_blobs.contains(&sha) { sha } else { b3 }
+                } else {
+                    b3
+                };
+                (*key, full_digest)
+            })
+            .collect();
+        Ok(super::planning::FullState {
+            prior,
             snapshot_records,
-            revision_id,
-            manifest,
-            manifest_digest,
+            full_digests,
+            prior_blobs,
         })
     }
 
@@ -854,12 +900,11 @@ impl super::Workspace {
     /// the recorded length is re-established once, inside the transaction.
     fn verify_commit_blobs(
         &self,
-        manifest: &super::CommitManifest,
+        plan: &super::planning::CommitPlan,
         staged: &super::BlobIndex,
     ) -> crate::error::Result<super::BlobIndex> {
-        let keys = manifest
-            .manifest
-            .blobs
+        let keys = plan
+            .required
             .iter()
             .map(|digest| *digest.as_bytes())
             .collect::<std::collections::BTreeSet<_>>();
@@ -876,11 +921,11 @@ impl super::Workspace {
                 blob_lengths.insert(*key, (*digest, *length, *profile, *boundary));
             }
         }
-        super::validation::validate_snapshot_sources(&manifest.snapshot_records, &blob_lengths)?;
+        super::validation::validate_snapshot_sources(&plan.source_records, &blob_lengths)?;
         // Every manifest blob is either staged by this commit or already recorded
         // in the ledger; only a ledger that names bytes no revision committed
         // reaches this failure.
-        for digest in &manifest.manifest.blobs {
+        for digest in &plan.required {
             if !blob_lengths.contains_key(digest.as_bytes()) {
                 return Err(crate::error::Failure::MissingBlob {
                     digest: digest.to_hex(),
@@ -970,7 +1015,7 @@ impl super::Workspace {
     ) -> crate::error::Result<()> {
         debug_assert!(!root.as_os_str().is_empty());
         super::publishing::restore_staged_blobs(root, connection, command, prepared, policy)?;
-        for digest in &prepared.manifest.blobs {
+        for digest in &prepared.plan.required {
             if prepared.staged.contains_key(digest.as_bytes()) {
                 continue;
             }
@@ -988,7 +1033,6 @@ impl super::Workspace {
                 });
             }
         }
-        debug_assert!(prepared.staged.len() <= prepared.manifest.blobs.len());
         Ok(())
     }
 
@@ -1001,8 +1045,10 @@ impl super::Workspace {
         Self::insert_revision_row(transaction, command, prepared)?;
         Self::insert_blob_rows(transaction, &prepared.staged)?;
         Self::insert_record_rows(transaction, &prepared.new_records)?;
-        let dropped = Self::insert_membership(transaction, prepared)?;
+        super::searchtree::write_nodes(transaction, &prepared.plan.nodes)?;
+        Self::insert_membership(transaction, prepared)?;
         Self::insert_blob_set_changes(transaction, prepared)?;
+        Self::update_source_index(transaction, &prepared.plan)?;
         let intent_ids = Self::insert_publication_intents(transaction, command, prepared)?;
         Self::insert_command_row(transaction, command, prepared)?;
         if command.retention.is_some() {
@@ -1011,7 +1057,7 @@ impl super::Workspace {
         super::index::apply_commit(
             transaction,
             &prepared.new_records,
-            &dropped,
+            &prepared.plan.membership.dropped,
             command.retention.as_ref(),
         )?;
         super::set_meta(
@@ -1022,6 +1068,13 @@ impl super::Workspace {
         super::set_meta_u64(
             transaction,
             super::META_CURRENT_SEQUENCE,
+            prepared.next_sequence,
+        )?;
+        // The maps and source facts this transaction wrote are current for the
+        // new head; the next commit may edit them incrementally.
+        super::set_meta_u64(
+            transaction,
+            super::manifestv2::META_MAP_HEAD,
             prepared.next_sequence,
         )?;
         if command.retention.is_some() {
@@ -1042,8 +1095,9 @@ impl super::Workspace {
         transaction.execute(
             "INSERT INTO revisions (sequence, revision_id, parent_revision_id, committed_at_ns,
                  actor, scope, command_id, request_digest, eligibility_generation, manifest,
-                 manifest_digest, manifest_algorithm, hlc_physical_ns, hlc_logical)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 manifest_digest, manifest_algorithm, hlc_physical_ns, hlc_logical,
+                 manifest_profile, record_map_root, blob_map_root)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             rusqlite::params![
                 super::db_i64(prepared.next_sequence, "sequence")?,
                 prepared.revision_id.as_bytes().as_slice(),
@@ -1059,6 +1113,9 @@ impl super::Workspace {
                 prepared.manifest_digest.algorithm().symbol(),
                 prepared.hlc.physical_ns,
                 i64::from(prepared.hlc.logical),
+                crate::catalog::ManifestProfile::MerkleMapV2.symbol(),
+                prepared.plan.roots.record_map_root.as_slice(),
+                prepared.plan.roots.blob_map_root.as_slice(),
             ],
         )?;
         let leaf_digest = super::merkle::hash_history_leaf(
@@ -1147,47 +1204,16 @@ impl super::Workspace {
     /// open intervals for the records it adds.
     ///
     /// The written rows are proportional to the records this commit changes,
-    /// never to the size of the snapshot.
+    /// never to the size of the snapshot. Every closed interval must be open:
+    /// a plan that names a revision membership does not hold fails the commit.
     fn insert_membership(
         transaction: &rusqlite::Transaction<'_>,
         prepared: &super::PreparedCommit,
-    ) -> crate::error::Result<Vec<mneme_core::RecordId>> {
-        let mut statement = transaction.prepare(
-            "SELECT record_id, revision_id FROM record_membership WHERE last_sequence IS NULL",
-        )?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        drop(statement);
-        let open = rows
-            .into_iter()
-            .map(|(record_id, revision_id)| {
-                Ok((
-                    super::record_id_from_blob(&record_id, prepared.revision_id)?,
-                    super::revision_id_from_blob(&revision_id, prepared.revision_id)?,
-                ))
-            })
-            .collect::<crate::error::Result<std::collections::BTreeSet<_>>>()?;
-        let active_record_ids: std::collections::BTreeSet<mneme_core::RecordId> = prepared
-            .snapshot_records
-            .keys()
-            .map(|(record_id, _)| *record_id)
-            .collect();
+    ) -> crate::error::Result<()> {
         let closing = super::db_i64(prepared.next_sequence.saturating_sub(1), "sequence")?;
-        let mut dropped_ids = std::collections::BTreeSet::new();
-        for (record_id, revision_id) in &open {
-            if prepared
-                .snapshot_records
-                .contains_key(&(*record_id, *revision_id))
-            {
-                continue;
-            }
-            if !active_record_ids.contains(record_id) {
-                dropped_ids.insert(*record_id);
-            }
-            transaction.execute(
+        let membership = &prepared.plan.membership;
+        for (record_id, revision_id) in &membership.closed {
+            let closed = transaction.execute(
                 "UPDATE record_membership SET last_sequence = ?1
                  WHERE record_id = ?2 AND revision_id = ?3 AND last_sequence IS NULL",
                 rusqlite::params![
@@ -1196,11 +1222,15 @@ impl super::Workspace {
                     revision_id.as_bytes().as_slice(),
                 ],
             )?;
-        }
-        for (record_id, revision_id) in prepared.snapshot_records.keys() {
-            if open.contains(&(*record_id, *revision_id)) {
-                continue;
+            if closed != 1 {
+                return Err(crate::error::Failure::Integrity {
+                    revision: prepared.base,
+                    reason: "the manifest maps name a current revision membership does not hold"
+                        .to_owned(),
+                });
             }
+        }
+        for (record_id, revision_id) in &membership.opened {
             transaction.execute(
                 "INSERT INTO record_membership
                      (record_id, revision_id, first_sequence, last_sequence)
@@ -1212,7 +1242,7 @@ impl super::Workspace {
                 ],
             )?;
         }
-        Ok(dropped_ids.into_iter().collect())
+        Ok(())
     }
 
     /// Record how this revision's required-digest set differs from its parent's.
@@ -1220,22 +1250,62 @@ impl super::Workspace {
         transaction: &rusqlite::Transaction<'_>,
         prepared: &super::PreparedCommit,
     ) -> crate::error::Result<()> {
-        let base_sequence = prepared.next_sequence.saturating_sub(1);
-        let previous = super::manifest_blob_set(transaction, base_sequence, prepared.base)?;
         let sequence = super::db_i64(prepared.next_sequence, "sequence")?;
-        for digest in prepared.manifest.blobs.difference(&previous) {
+        for digest in &prepared.plan.blobs_added {
             transaction.execute(
                 "INSERT INTO revision_blob_changes (revision_sequence, digest, change)
                  VALUES (?1, ?2, 'add')",
                 rusqlite::params![sequence, digest.as_bytes().as_slice()],
             )?;
         }
-        for digest in previous.difference(&prepared.manifest.blobs) {
+        for digest in &prepared.plan.blobs_removed {
             transaction.execute(
                 "INSERT INTO revision_blob_changes (revision_sequence, digest, change)
                  VALUES (?1, ?2, 'remove')",
                 rusqlite::params![sequence, digest.as_bytes().as_slice()],
             )?;
+        }
+        Ok(())
+    }
+
+    /// Bring the source facts in line with the new head's current revisions.
+    fn update_source_index(
+        transaction: &rusqlite::Transaction<'_>,
+        plan: &super::planning::CommitPlan,
+    ) -> crate::error::Result<()> {
+        if plan.is_source_rebuild {
+            transaction.execute("DELETE FROM merkle_source_index", [])?;
+        }
+        let mut remove = transaction.prepare_cached(
+            "DELETE FROM merkle_source_index WHERE record_id = ?1 AND revision_id = ?2",
+        )?;
+        for (record_id, revision_id) in &plan.sources_removed {
+            remove.execute(rusqlite::params![
+                record_id.as_bytes().as_slice(),
+                revision_id.as_bytes().as_slice()
+            ])?;
+        }
+        let mut insert = transaction.prepare_cached(
+            "INSERT INTO merkle_source_index
+                 (record_id, revision_id, scope, path, entity, digest, algorithm)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        for row in &plan.sources_added {
+            insert.execute(rusqlite::params![
+                row.record_id.as_bytes().as_slice(),
+                row.revision_id.as_bytes().as_slice(),
+                row.scope,
+                row.binding.as_ref().map(|(path, _)| path.as_str()),
+                row.binding
+                    .as_ref()
+                    .map(|(_, entity)| entity.as_bytes().as_slice()),
+                row.digest
+                    .as_ref()
+                    .map(|digest| digest.as_bytes().as_slice()),
+                row.digest
+                    .as_ref()
+                    .map(|digest| digest.algorithm().symbol()),
+            ])?;
         }
         Ok(())
     }
@@ -1610,6 +1680,13 @@ fn insert_staged_source(staged: &mut super::BlobIndex, staged_blob: crate::paylo
             mneme_core::ValueBoundary::SourceBytes,
         ),
     );
+}
+
+/// The snapshot a full-path commit derives from.
+fn full_prior<'p>(plan_base: &'p PlanBase<'_>) -> crate::error::Result<&'p super::Snapshot> {
+    plan_base.prior.as_deref().ok_or_else(|| {
+        crate::error::Failure::InvalidCommand("a full commit has no base snapshot".to_owned())
+    })
 }
 
 fn matching_inline_source_digests(

@@ -1709,6 +1709,24 @@ impl Scrub<'_> {
         .map_err(|error| error.to_string())?;
         let records = super::manifest_record_set(self.connection, row.sequence, row.revision)
             .map_err(|error| error.to_string())?;
+        // A v2 revision binds its maps, not the flat sets: every node of both
+        // maps is verified and the maps must name exactly the reconstructed
+        // membership and journal-folded blob set.
+        let stored = super::revision_row_by_id(self.connection, row.revision)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "revision row disappeared during the audit".to_owned())?;
+        if let Some(roots) =
+            super::manifestv2::verified_roots(&stored).map_err(|error| error.to_string())?
+        {
+            return super::manifestv2::verify_revision_maps(
+                self.connection,
+                row.revision,
+                roots,
+                &records,
+                row.blobs,
+            )
+            .map_err(|error| error.to_string());
+        }
         let rebuilt = crate::catalog::Manifest {
             revision: row.revision,
             parents: row.parent.into_iter().collect(),

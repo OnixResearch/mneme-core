@@ -74,6 +74,9 @@ pub struct ReadTrace {
     /// Read-only ledger connections reopened because the ledger or one of its
     /// write-ahead files changed after the connection was opened.
     pub ledger_reopens: u64,
+    /// Manifest map nodes read from the ledger and verified by a commit or a
+    /// revision diff.
+    pub map_nodes_loaded: u64,
 }
 
 /// The custody facts a verified read is bound to.
@@ -483,15 +486,21 @@ fn membership_digest_in(
     let mut hasher = sha2::Sha256::new();
     let sequence = super::db_i64(row.sequence, "sequence")?;
     hasher.update(b"revision\0");
-    hash_rows(
-        connection,
-        &mut hasher,
+    // A ledger with v2 columns binds the map roots and profile too, so a root
+    // rewritten behind a warm handle misses the cache and is refused.
+    let revision_sql = if super::has_column(connection, "revisions", "record_map_root")? {
+        "SELECT quote(sequence), quote(revision_id), quote(parent_revision_id),
+                quote(manifest_digest), quote(manifest_algorithm),
+                quote(eligibility_generation), quote(manifest_profile),
+                quote(record_map_root), quote(blob_map_root)
+         FROM revisions WHERE sequence = ?1"
+    } else {
         "SELECT quote(sequence), quote(revision_id), quote(parent_revision_id),
                 quote(manifest_digest), quote(manifest_algorithm),
                 quote(eligibility_generation)
-         FROM revisions WHERE sequence = ?1",
-        [sequence],
-    )?;
+         FROM revisions WHERE sequence = ?1"
+    };
+    hash_rows(connection, &mut hasher, revision_sql, [sequence])?;
     hasher.update(b"membership\0");
     hash_rows(
         connection,

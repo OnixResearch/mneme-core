@@ -15,6 +15,8 @@
 )] // integration test harness exercises multi-step storage scenarios and asserts via expect
 #![allow(clippy::expect_used, clippy::unwrap_used)] // integration tests assert via expect
 
+mod legacy;
+
 fn test_scope() -> mneme_core::ScopeId {
     mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "cedar").expect("scope")
 }
@@ -1071,6 +1073,8 @@ fn rewrite_single_source_workspace_to_sha256(
             rusqlite::params![manifest1_sha.as_bytes().as_slice()],
         )
         .expect("update rev1");
+    // A pre-BLAKE3 ledger also predates v2 manifests.
+    legacy::strip_manifest_maps(&connection);
 
     (sha_full, sha_source)
 }

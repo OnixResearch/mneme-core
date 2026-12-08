@@ -6,8 +6,99 @@
 //! digest, not a copy of the bytes: the same value is rebuilt from the stored
 //! snapshot membership and required-digest journal whenever a read verifies a
 //! revision.
+//!
+//! Two manifest profiles exist. A [`ManifestProfile::FlatV1`] manifest
+//! serializes every record and blob, so its identity costs `O(N)` to compute.
+//! A [`ManifestProfile::MerkleMapV2`] manifest instead names the roots of two
+//! history-independent Merkle search tree maps (records and required blobs),
+//! so its identity is computed from a constant-size value and a commit only
+//! rewrites the map paths it changes. Revisions committed as v1 keep their v1
+//! identity forever; every new commit writes a v2 manifest.
 #![allow(unknown_lints, module_file_count)] // documented boundary allowance
 // Octet structural exception: domain-qualified names and macro-only imports are intentional
+
+/// The manifest identity a committed revision row records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ManifestProfile {
+    /// `<workspace-manifest revision parent records blobs>` over the flat sets.
+    FlatV1,
+    /// `<workspace-manifest-v2 revision parent record-map-root blob-map-root>`.
+    MerkleMapV2,
+}
+
+impl ManifestProfile {
+    /// The symbol stored in the ledger's `manifest_profile` column.
+    pub fn symbol(self) -> &'static str {
+        if self == ManifestProfile::MerkleMapV2 {
+            "workspace-manifest-v2"
+        } else {
+            "workspace-manifest-v1"
+        }
+    }
+
+    /// Parse a stored profile symbol.
+    pub fn parse(symbol: &str) -> Option<Self> {
+        [ManifestProfile::FlatV1, ManifestProfile::MerkleMapV2]
+            .into_iter()
+            .find(|profile| profile.symbol() == symbol)
+    }
+}
+
+/// The roots of the two Merkle search tree maps a v2 manifest commits to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ManifestMapRoots {
+    /// Root digest of the record map: record id digest to current revisions.
+    pub record_map_root: [u8; 32],
+    /// Root digest of the blob map: content digest to its reference count.
+    pub blob_map_root: [u8; 32],
+}
+
+/// A v2 manifest: the revision, its parents, and the two map roots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestV2 {
+    pub revision: mneme_core::WorkspaceRevisionId,
+    pub parents: std::collections::BTreeSet<mneme_core::WorkspaceRevisionId>,
+    pub roots: ManifestMapRoots,
+}
+
+impl ManifestV2 {
+    /// Encode as `<workspace-manifest-v2 revision parent record-root blob-root>`.
+    ///
+    /// The parent field has the same encoding as in a v1 manifest.
+    pub fn to_value(&self) -> mneme_core::Value {
+        mneme_core::Value::record_named(
+            "workspace-manifest-v2",
+            vec![
+                self.revision.to_value(),
+                parents_value(&self.parents),
+                mneme_core::Value::bytes(self.roots.record_map_root.to_vec()),
+                mneme_core::Value::bytes(self.roots.blob_map_root.to_vec()),
+            ],
+        )
+    }
+
+    /// Content digest over the manifest value using an explicit hash algorithm.
+    pub fn digest_with(&self, algorithm: mneme_core::HashAlgorithm) -> mneme_core::ContentDigest {
+        mneme_core::ContentDigest::of_payload_with(&self.to_value(), algorithm)
+    }
+
+    /// Content digest over the manifest value with the default hash algorithm.
+    pub fn digest(&self) -> mneme_core::ContentDigest {
+        mneme_core::ContentDigest::of_payload(&self.to_value())
+    }
+}
+
+/// Zero or one parent encodes as v1 always did (`none` or the revision); a
+/// merge encodes its parents as a canonical sorted set.
+fn parents_value(
+    parents: &std::collections::BTreeSet<mneme_core::WorkspaceRevisionId>,
+) -> mneme_core::Value {
+    match (parents.first(), parents.len()) {
+        (None, _) => mneme_core::Value::symbol("none"),
+        (Some(revision), 1) => revision.to_value(),
+        (Some(_), _) => mneme_core::Value::set(parents.iter().map(|revision| revision.to_value())),
+    }
+}
 
 /// One record revision included in a manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -48,21 +139,11 @@ impl Manifest {
     /// `<workspace-revision-id>`); multi-parent merge manifests encode field 1
     /// as a canonical sorted Preserves set.
     pub fn to_value(&self) -> mneme_core::Value {
-        let parents = if self.parents.is_empty() {
-            mneme_core::Value::symbol("none")
-        } else if self.parents.len() == 1 {
-            match self.parents.iter().next() {
-                Some(revision) => revision.to_value(),
-                None => mneme_core::Value::symbol("none"),
-            }
-        } else {
-            mneme_core::Value::set(self.parents.iter().map(|revision| revision.to_value()))
-        };
         mneme_core::Value::record_named(
             "workspace-manifest",
             vec![
                 self.revision.to_value(),
-                parents,
+                parents_value(&self.parents),
                 mneme_core::Value::set(self.records.iter().map(record_value)),
                 mneme_core::Value::set(self.blobs.iter().map(|digest| digest.to_value())),
             ],
