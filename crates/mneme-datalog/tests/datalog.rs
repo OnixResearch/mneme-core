@@ -703,15 +703,15 @@ fn affirmation(
 ) -> AssertionSpec {
     let offset = slot.saturating_mul(4);
     AssertionSpec {
-        record: 0x40 + offset,
-        revision: 0x41 + offset,
-        accepted_revision: 0x42 + offset,
-        decision: 0x50 + offset,
-        decision_revision: 0x51 + offset,
-        evidence: 0x70 + offset,
-        evidence_revision: 0x71 + offset,
-        source: 0x80 + offset,
-        source_revision: 0x81 + offset,
+        record: offset.saturating_add(0x40),
+        revision: offset.saturating_add(0x41),
+        accepted_revision: offset.saturating_add(0x42),
+        decision: offset.saturating_add(0x50),
+        decision_revision: offset.saturating_add(0x51),
+        evidence: offset.saturating_add(0x70),
+        evidence_revision: offset.saturating_add(0x71),
+        source: offset.saturating_add(0x80),
+        source_revision: offset.saturating_add(0x81),
         subject,
         predicate,
         value,
@@ -1262,6 +1262,80 @@ fn explicit_forget_invalidates_builds_and_prevents_replay_rows() {
             mneme_store::Failure::BarrierAdvanced { .. }
         ))
     ));
+}
+
+#[test]
+fn standing_view_rebuilds_after_forget_and_never_serves_the_forgotten_record() {
+    let mut harness = Harness::new();
+    add_assertion_support(&mut harness, false);
+    let mut views = mneme_datalog::StandingViews::new(mneme_datalog::StandingViewLimits::default());
+    let request = mneme_datalog::StandingViewRequest {
+        actor: "datalog-test".to_owned(),
+        scope: scope(),
+        revision: None,
+        bundle: claims_bundle(),
+        limits: limits(),
+        incomplete_extents: std::collections::BTreeSet::new(),
+        access: mneme_memory::Access::Operator,
+        at: None,
+    };
+    let claim = mneme_datalog::Query {
+        constants: vec![
+            Some(rid(0x10).to_value()),
+            Some(mneme_core::Value::string("retained")),
+        ],
+        ..mneme_datalog::Query::all("claim", 0)
+    };
+    let before = views
+        .query(&mut harness.workspace, &request, claim.clone())
+        .expect("before forget");
+    assert_eq!(before.result.rows.len(), 1);
+    assert!(
+        before.result.rows[0].supports[0].premises[0]
+            .sources
+            .iter()
+            .any(|(source, _)| *source == rid(0x20))
+    );
+
+    let base = harness.workspace.current_revision().expect("base");
+    let forget = retention_request(
+        "forget-standing",
+        mneme_retention::OperationKind::Forget,
+        mneme_retention::Selector::Source(rid(0x20)),
+        base,
+    );
+    mneme_retention::Engine::new(&mut harness.workspace)
+        .execute(forget)
+        .expect("forget");
+
+    let after = views
+        .query(&mut harness.workspace, &request, claim)
+        .expect("after forget");
+    assert_eq!(
+        after.outcome.refresh,
+        mneme_datalog::StandingViewRefresh::Rebuilt
+    );
+    assert!(after.result.rows.is_empty());
+    assert!(after.result.absence_established);
+    let every_claim = views
+        .query(
+            &mut harness.workspace,
+            &request,
+            mneme_datalog::Query::all("claim", 0),
+        )
+        .expect("every claim");
+    assert!(every_claim.result.rows.iter().all(|row| {
+        row.supports
+            .iter()
+            .flat_map(|support| &support.premises)
+            .all(|premise| {
+                premise
+                    .sources
+                    .iter()
+                    .all(|(source, _)| *source != rid(0x20))
+            })
+    }));
+    assert_eq!(views.view_count(), 1);
 }
 
 #[test]

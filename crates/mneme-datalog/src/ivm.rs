@@ -573,7 +573,7 @@ impl ViewState {
                         zset.insert_status(key.clone(), data.epistemic, 1)?;
                         let fact_ref = (predicate.clone(), key.clone());
                         for support in &data.supports {
-                            justifications.intern_derivation(fact_ref.clone(), support);
+                            justifications.intern_fact_support(fact_ref.clone(), data, support);
                         }
                     }
                 }
@@ -1325,7 +1325,7 @@ fn invalidate_and_reintern_seeds(
             && data.is_active()
         {
             for support in &data.supports {
-                justifications.intern_derivation(seed.clone(), support);
+                justifications.intern_fact_support(seed.clone(), data, support);
             }
         }
     }
@@ -1712,7 +1712,7 @@ fn rebuild_component_keys_once(
                     data.epistemic = exact_epistemic;
                     let fact_ref = (pred.clone(), key.clone());
                     for support in &data.supports {
-                        justifications.intern_derivation(fact_ref.clone(), support);
+                        justifications.intern_fact_support(fact_ref.clone(), data, support);
                     }
                 }
             }

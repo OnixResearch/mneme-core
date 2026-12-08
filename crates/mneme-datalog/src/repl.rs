@@ -89,7 +89,11 @@ struct IncrementalStepContext {
 
 enum RuleChangeKind {
     Added(String),
-    Retracted { is_egraph_rule: bool },
+    Retracted {
+        is_egraph_rule: bool,
+    },
+    /// A whole program evaluated over a session that holds only base facts.
+    Installed,
 }
 
 struct CommitEGraphRuleArgs {
@@ -134,6 +138,48 @@ impl ReplSession {
             requested_was_head,
         );
         let base = load_session_base(workspace, &request, &program, &context, start)?;
+        Self::from_base(base, program, context, request)
+    }
+
+    /// Open a session at one revision that already evaluates every rule of
+    /// `program` from scratch, so later revisions can advance it by deltas.
+    pub(crate) fn open_program(
+        workspace: &mut mneme_store::Workspace,
+        request: ReplSessionRequest,
+        program: crate::RuleProgram,
+    ) -> Result<Self, crate::Error> {
+        let start = crate::engine::evaluation_start();
+        let head_revision = workspace.current_revision()?;
+        let revision = request.revision.unwrap_or(head_revision);
+        let generation = workspace.eligibility_generation()?;
+        let context = build_session_context(
+            revision,
+            &request,
+            generation,
+            &program.bundle,
+            revision == head_revision,
+        );
+        let base = load_session_base(workspace, &request, &program, &context, start)?;
+        let base_program = base_only_bundle(&program.bundle)
+            .validate()
+            .map_err(crate::Error::InvalidBundle)?;
+        let mut session = Self::from_base(base, base_program, context, request)?;
+        let heads = program
+            .bundle
+            .rules
+            .iter()
+            .map(|rule| rule.head.predicate.clone())
+            .collect();
+        let _ = session.apply_incremental(program, heads, RuleChangeKind::Installed)?;
+        Ok(session)
+    }
+
+    fn from_base(
+        base: crate::engine::BaseSnapshot,
+        program: crate::RuleProgram,
+        context: crate::BuildContext,
+        request: ReplSessionRequest,
+    ) -> Result<Self, crate::Error> {
         let initial_rows = count_store_rows(&base.facts)?;
         if initial_rows > request.limits.max_total_rows {
             return Err(crate::Error::LimitExceeded(
@@ -152,6 +198,7 @@ impl ReplSession {
             limit_reached: base.limit_reached,
             declaration_valid: true,
             facts: unwrap_fact_stores(&base.facts),
+            hidden_facts: crate::lineage::FactMap::new(),
             justifications: ivm.justifications.clone(),
             negation_semantics,
             eclasses: ivm.eclasses.clone(),
@@ -181,6 +228,13 @@ impl ReplSession {
                 rule: None,
                 code: "empty-rule-id",
                 message: "rule id must not be empty".to_owned(),
+            }]));
+        }
+        if crate::rules::is_reserved_rule_id(&rule.id) {
+            return Err(crate::Error::InvalidBundle(vec![crate::RuleDiagnostic {
+                rule: Some(rule.id),
+                code: "reserved-rule-id",
+                message: crate::rules::RESERVED_RULE_ID_MESSAGE.to_owned(),
             }]));
         }
         if self
@@ -290,13 +344,7 @@ impl ReplSession {
         let rows = crate::matching_query_rows(&self.build, &query);
         debug_assert!(!coverage.is_empty());
         debug_assert!(query.allow_stale);
-        Ok(crate::query_result(
-            &self.build,
-            &query,
-            coverage,
-            rows,
-            requested_revision,
-        ))
+        crate::query_result(&self.build, &query, coverage, rows, requested_revision)
     }
 
     /// Epistemic negation semantics configured for this session.
@@ -361,6 +409,20 @@ impl ReplSession {
     /// Pinned evaluation context for this session.
     pub fn context(&self) -> &crate::BuildContext {
         &self.build.context
+    }
+
+    /// The build this session currently serves.
+    pub(crate) fn build(&self) -> &crate::Build {
+        &self.build
+    }
+
+    /// Scopes of the canonical records this session's base extents rest on.
+    pub(crate) fn record_scopes(&self) -> std::collections::BTreeSet<mneme_core::ScopeId> {
+        self.base
+            .records
+            .values()
+            .map(|record| record.scope.clone())
+            .collect()
     }
 
     /// Reject cached state from before a retention barrier. Ordinary head
@@ -754,6 +816,7 @@ impl ReplSession {
             limit_reached: evaluated.limit_reached,
             declaration_valid: evaluated.declaration_valid,
             facts: next_facts,
+            hidden_facts: crate::lineage::FactMap::new(),
             justifications: evaluated.justifications,
             negation_semantics: evaluated.negation_semantics,
             eclasses: evaluated.eclasses,
@@ -805,6 +868,7 @@ impl ReplSession {
             limit_reached: false,
             declaration_valid: true,
             facts: ivm_result.next_facts,
+            hidden_facts: crate::lineage::FactMap::new(),
             justifications,
             negation_semantics,
             eclasses,
@@ -960,6 +1024,7 @@ impl ReplSession {
             limit_reached: evaluated.limit_reached,
             declaration_valid: evaluated.declaration_valid,
             facts: next_facts,
+            hidden_facts: crate::lineage::FactMap::new(),
             justifications: evaluated.justifications,
             negation_semantics: evaluated.negation_semantics,
             eclasses: evaluated.eclasses,
@@ -1218,7 +1283,11 @@ impl ReplSession {
                 self.repl_limits.max_total_rows
             )));
         }
-        let next_facts = unwrap_fact_stores(&evaluated.facts);
+        let next_facts = stamped_derived_facts(
+            unwrap_fact_stores(&evaluated.facts),
+            &next_base,
+            next_context.served_revision,
+        );
         self.base = next_base;
         self.ivm.eclasses = evaluated.eclasses.clone();
         self.ivm.justifications = evaluated.justifications.clone();
@@ -1232,6 +1301,7 @@ impl ReplSession {
             limit_reached: false,
             declaration_valid: evaluated.declaration_valid,
             facts: next_facts,
+            hidden_facts: crate::lineage::FactMap::new(),
             justifications: evaluated.justifications,
             negation_semantics: evaluated.negation_semantics,
             eclasses: evaluated.eclasses,
@@ -1273,7 +1343,9 @@ impl ReplSession {
             Some(rev) => rev,
             None => workspace.current_revision()?,
         };
-        let was_head_requested = revision.is_none();
+        // As for a build, a request names head when its target is head now.
+        let was_head_requested =
+            revision.is_none() || target_revision == workspace.current_revision()?;
         let generation = workspace.eligibility_generation()?;
         let mut step_limits = self.repl_limits.per_step.clone();
         step_limits.max_work = step_limits.max_work.min(remaining_work);
@@ -1381,6 +1453,7 @@ impl ReplSession {
             limit_reached: false,
             declaration_valid: true,
             facts: ivm_result.next_facts,
+            hidden_facts: crate::lineage::FactMap::new(),
             justifications,
             negation_semantics,
             eclasses,
@@ -1530,6 +1603,16 @@ fn initial_bundle(complete_predicates: &std::collections::BTreeSet<String>) -> c
     })
 }
 
+/// `bundle` with its base declarations and none of its rules.
+fn base_only_bundle(bundle: &crate::RuleBundle) -> crate::RuleBundle {
+    let mut base_only = bundle.clone();
+    base_only.rules.clear();
+    base_only
+        .complete_predicates
+        .retain(|predicate| bundle.base_predicates.contains_key(predicate));
+    base_only
+}
+
 /// Compute all derived predicates that depend (directly or transitively) on `seed`.
 fn affected_predicates(
     bundle: &crate::RuleBundle,
@@ -1610,6 +1693,29 @@ fn unwrap_fact_stores(
         .iter()
         .map(|(predicate, store)| (predicate.clone(), store.rows.clone()))
         .collect()
+}
+
+/// `facts` with every derived support stamped with `revision`, the revision
+/// an advance now serves, as the IVM advance path stamps it.
+fn stamped_derived_facts(
+    mut facts: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<Vec<mneme_core::Value>, crate::FactData>,
+    >,
+    next_base: &crate::engine::BaseSnapshot,
+    revision: mneme_core::WorkspaceRevisionId,
+) -> std::collections::BTreeMap<
+    String,
+    std::collections::BTreeMap<Vec<mneme_core::Value>, crate::FactData>,
+> {
+    let derived = facts
+        .iter_mut()
+        .filter(|(predicate, _)| !next_base.facts.contains_key(*predicate))
+        .flat_map(|(_, rows)| rows.values_mut());
+    for support in derived.flat_map(|data| data.supports.iter_mut()) {
+        support.revision = revision;
+    }
+    facts
 }
 
 fn wrap_session_facts(

@@ -435,6 +435,18 @@ fn check_present(
     } else {
         projected
     };
+    let mut meter = crate::lineage::ReadMeter::new(&build.limits, || {
+        context
+            .cancellation
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    });
+    let facts = build.lineage_facts();
+    let (present_supports, is_unresolved) = match crate::lineage::FactResolver::over(&facts)
+        .resolved_supports((predicate, terms), present_supports.clone(), &mut meter)
+    {
+        Ok(resolved) => (resolved, false),
+        Err(_) => (present_supports, true),
+    };
     Some(MissingExplanation {
         predicate: predicate.to_owned(),
         terms: terms.to_vec(),
@@ -445,8 +457,8 @@ fn check_present(
         present_epistemic: Some(data.epistemic),
         present_supports,
         reasons: Vec::new(),
-        truncated: false,
-        exhaustive: is_deps_complete && !build.limit_reached,
+        truncated: is_unresolved,
+        exhaustive: is_deps_complete && !build.limit_reached && !is_unresolved,
         stale: context.stale,
         requested_revision: context.requested_revision,
         served_revision: build.context.served_revision,
@@ -1032,7 +1044,7 @@ enum GroundCheck {
 }
 
 fn check_ground_literal(
-    state: &ExplainState<'_>,
+    state: &mut ExplainState<'_>,
     rule: &crate::Rule,
     literal: &crate::Literal,
     binding: &Binding,
@@ -1100,7 +1112,7 @@ fn missing_base_fact_reason(
 }
 
 fn check_ground_negative(
-    state: &ExplainState<'_>,
+    state: &mut ExplainState<'_>,
     rule: &crate::Rule,
     atom: &crate::Atom,
     binding: &Binding,
@@ -1134,6 +1146,26 @@ fn check_ground_negative(
         data.supports.clone()
     } else {
         projected
+    };
+    let facts = state.build.lineage_facts();
+    let mut meter = crate::lineage::ReadMeter::new(&state.build.limits, || {
+        state
+            .cancellation
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    });
+    let resolved = crate::lineage::FactResolver::over(&facts).resolved_supports(
+        (&atom.predicate, &terms),
+        blocker_supports.clone(),
+        &mut meter,
+    );
+    // Unresolved blocker supports lack transitive provenance: like
+    // `check_present`, the explanation is then marked truncated.
+    let blocker_supports = match resolved {
+        Ok(resolved) => resolved,
+        Err(_) => {
+            state.truncated = true;
+            blocker_supports
+        }
     };
     GroundCheck::Failed(blocking_negation_reason(
         rule,

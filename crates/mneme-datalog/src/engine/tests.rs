@@ -612,6 +612,7 @@ fn greedy_planner_orders_most_bound_and_smallest_extent_with_written_tie_break()
                 supports: Vec::new(),
                 sources: std::collections::BTreeSet::new(),
                 truncated: false,
+                origin: crate::NodeOrigin::Derived,
                 canonical: None,
                 canonical_roots: std::collections::BTreeSet::new(),
                 vaults: std::collections::BTreeSet::new(),
@@ -631,6 +632,7 @@ fn greedy_planner_orders_most_bound_and_smallest_extent_with_written_tie_break()
                 supports: Vec::new(),
                 sources: std::collections::BTreeSet::new(),
                 truncated: false,
+                origin: crate::NodeOrigin::Derived,
                 canonical: None,
                 canonical_roots: std::collections::BTreeSet::new(),
                 vaults: std::collections::BTreeSet::new(),
@@ -1198,6 +1200,7 @@ fn build_fact_data_with_budget_exhaustion_never_promotes_to_accepted() {
         }],
         sources: std::collections::BTreeSet::new(),
         truncated: false,
+        origin: crate::NodeOrigin::Canonical,
         canonical: Some(rid(id)),
         canonical_roots: std::collections::BTreeSet::from([rid(id)]),
         vaults: std::collections::BTreeSet::from([crate::PRIMARY_VAULT_ALIAS.to_owned()]),
@@ -1387,4 +1390,455 @@ fn semi_naive_free_join_reduces_work_at_least_5x_on_deep_blast_radius_closure() 
         naive_work >= semi_naive_work.saturating_mul(5),
         "expected >= 5x work reduction on deep blast_radius closure (naive={naive_work}, semi_naive={semi_naive_work})"
     );
+}
+
+fn rebuild_vaults() -> std::collections::BTreeSet<String> {
+    std::collections::BTreeSet::from([crate::PRIMARY_VAULT_ALIAS.to_owned()])
+}
+
+fn int_key(n: i64) -> FactKey {
+    vec![mneme_core::Value::integer(n)]
+}
+
+/// A present premise naming `predicate(terms)`, from `canonical`'s record if any.
+fn stored_premise(
+    canonical: Option<mneme_core::RecordId>,
+    predicate: &str,
+    terms: FactKey,
+) -> crate::Premise {
+    crate::Premise {
+        predicate: predicate.to_owned(),
+        terms,
+        canonical,
+        canonical_roots: std::collections::BTreeSet::new(),
+        sources: std::collections::BTreeSet::new(),
+        source_availability: None,
+        vault: Some(crate::PRIMARY_VAULT_ALIAS.to_owned()),
+        vaults: rebuild_vaults(),
+        absent: false,
+        coverage: None,
+        epistemic: crate::EpistemicStatus::Accepted,
+    }
+}
+
+/// An active stored row with one support per premise list of `supports`.
+fn stored_row(
+    rule_id: &str,
+    supports: Vec<Vec<crate::Premise>>,
+    canonical: Option<mneme_core::RecordId>,
+) -> crate::FactData {
+    let scope =
+        mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "rebuild").expect("scope");
+    let revision = mneme_core::WorkspaceRevisionId::from_bytes([0x22; 16]);
+    crate::FactData {
+        supports: supports
+            .into_iter()
+            .map(|premises| crate::Derivation {
+                rule_id: rule_id.to_owned(),
+                rule_version: "1".to_owned(),
+                premises,
+                sources: std::collections::BTreeSet::new(),
+                vaults: rebuild_vaults(),
+                temporal_parameters: Vec::new(),
+                revision,
+                scope: scope.clone(),
+                truncated: false,
+                epistemic: crate::EpistemicStatus::Accepted,
+            })
+            .collect(),
+        sources: std::collections::BTreeSet::new(),
+        truncated: false,
+        origin: crate::NodeOrigin::of_record(canonical),
+        canonical,
+        canonical_roots: canonical.into_iter().collect(),
+        vaults: rebuild_vaults(),
+        validity: crate::FactValidity::always(),
+        epistemic: crate::EpistemicStatus::Accepted,
+    }
+}
+
+/// The canonical `zz_edge(1)` leaf store, supported by record `rid(1)`.
+fn zz_edge_leaf_store() -> FactStore {
+    let mut leaves = FactStore::default();
+    leaves.rows.insert(
+        int_key(1),
+        stored_row(
+            "canonical",
+            vec![vec![stored_premise(Some(rid(1)), "relation", Vec::new())]],
+            Some(rid(1)),
+        ),
+    );
+    leaves
+}
+
+/// A rule-free bundle whose only base predicate is `zz_edge`.
+fn rebuild_bundle() -> crate::RuleBundle {
+    crate::RuleBundle::new(crate::RuleBundleOptions {
+        id: "session-rebuild".to_owned(),
+        version: "1".to_owned(),
+        schema_version: 1,
+        base_predicates: std::collections::BTreeMap::from([("zz_edge".to_owned(), 1)]),
+        complete_predicates: std::collections::BTreeSet::from(["zz_edge".to_owned()]),
+        rules: Vec::new(),
+    })
+}
+
+/// The graph a session rebuild of `facts` interns under a bound of `max_nodes`.
+fn rebuilt_graph(
+    facts: std::collections::BTreeMap<String, FactStore>,
+    max_nodes: u64,
+) -> crate::JustificationGraph {
+    let bundle = rebuild_bundle();
+    let context = test_context(&bundle);
+    let limits = crate::Limits::default();
+    let budget = new_budget(&limits, evaluation_start(), false);
+    let mut evaluation = Evaluation::empty(&bundle, &context, budget, None);
+    evaluation.facts = facts;
+    with_stored_supports_interned(
+        evaluation,
+        crate::JustificationGraph::with_capacity_bound(max_nodes),
+    )
+    .justifications
+}
+
+/// A session graph rebuild that reaches its node bound keeps the canonical
+/// leaves its derived nodes resolve to, even when the canonical predicate
+/// sorts after every derived one.
+#[test]
+fn session_graph_rebuild_interns_canonical_leaves_before_derived_nodes() {
+    // `a_reach` sorts before `zz_edge`, so predicate order interns every
+    // derived node first and leaves no room for the leaf under a bound of 2.
+    let mut derived = FactStore::default();
+    for n in 1..=3 {
+        derived.rows.insert(
+            int_key(n),
+            stored_row(
+                "reach",
+                vec![vec![stored_premise(Some(rid(1)), "zz_edge", int_key(1))]],
+                None,
+            ),
+        );
+    }
+    let graph = rebuilt_graph(
+        std::collections::BTreeMap::from([
+            ("a_reach".to_owned(), derived),
+            ("zz_edge".to_owned(), zz_edge_leaf_store()),
+        ]),
+        2,
+    );
+
+    assert!(graph.is_truncated());
+    assert_eq!(graph.node_count(), 2);
+    let leaf: crate::justification::FactRef = ("zz_edge".to_owned(), int_key(1));
+    assert_eq!(
+        graph.nodes_for(&leaf).len(),
+        1,
+        "the canonical leaf must survive the bound"
+    );
+    let kept: Vec<_> = (1..=3)
+        .map(|n| ("a_reach".to_owned(), vec![mneme_core::Value::integer(n)]))
+        .filter(|fact| !graph.nodes_for(fact).is_empty())
+        .collect();
+    assert_eq!(kept.len(), 1);
+    for fact in &kept {
+        let environments = graph.minimal_environments(fact, 8);
+        assert_eq!(
+            environments,
+            vec![std::collections::BTreeSet::from([rid(1)])],
+            "{fact:?}"
+        );
+    }
+}
+
+/// Every node `graph` keeps for `facts` resolves to exactly the `{rid(1)}`
+/// environment, and the kept facts are returned.
+fn assert_kept_facts_resolve_to_leaf(
+    graph: &crate::JustificationGraph,
+    facts: &[crate::justification::FactRef],
+) -> Vec<crate::justification::FactRef> {
+    let kept: Vec<_> = facts
+        .iter()
+        .filter(|fact| !graph.nodes_for(fact).is_empty())
+        .cloned()
+        .collect();
+    for fact in &kept {
+        assert_eq!(
+            graph.minimal_environments(fact, 8),
+            vec![std::collections::BTreeSet::from([rid(1)])],
+            "{fact:?} kept with an empty or partial environment"
+        );
+    }
+    kept
+}
+
+/// A session graph rebuild interns a derived fact only after the derived
+/// facts it depends on, even when its predicate sorts before theirs, so the
+/// node bound never keeps it without its premises.
+#[test]
+fn session_graph_rebuild_interns_derived_premises_before_dependents() {
+    let facts = premise_chain_facts();
+    let leaf: crate::justification::FactRef = ("zz_edge".to_owned(), int_key(1));
+    let b_mid: crate::justification::FactRef = ("b_mid".to_owned(), int_key(1));
+    let a_affected: crate::justification::FactRef = ("a_affected".to_owned(), int_key(1));
+    let derived = [b_mid.clone(), a_affected.clone()];
+
+    let graph = rebuilt_graph(facts.clone(), 2);
+    assert!(graph.is_truncated());
+    assert_eq!(graph.node_count(), 2);
+    assert_eq!(graph.nodes_for(&leaf).len(), 1);
+    assert_eq!(
+        assert_kept_facts_resolve_to_leaf(&graph, &derived),
+        vec![b_mid.clone()]
+    );
+
+    let graph = rebuilt_graph(facts, 3);
+    assert!(!graph.is_truncated());
+    assert_eq!(graph.node_count(), 3);
+    assert_eq!(graph.nodes_for(&leaf).len(), 1);
+    assert_eq!(
+        assert_kept_facts_resolve_to_leaf(&graph, &derived),
+        vec![b_mid, a_affected]
+    );
+}
+
+/// A session graph rebuild of a recursive chain whose earlier-sorting rows
+/// depend on later-sorting ones, with a cyclic extra support, keeps no fact
+/// with an empty or partial environment under a tight node bound.
+#[test]
+fn session_graph_rebuild_keeps_recursive_chain_premise_closed() {
+    const CHAIN: i64 = 5;
+    let mut reach = FactStore::default();
+    for n in 1..CHAIN {
+        reach.rows.insert(
+            int_key(n),
+            stored_row(
+                "reach",
+                vec![vec![stored_premise(None, "a_reach", int_key(n + 1))]],
+                None,
+            ),
+        );
+    }
+    reach.rows.insert(
+        int_key(CHAIN),
+        stored_row(
+            "reach",
+            vec![
+                vec![stored_premise(Some(rid(1)), "zz_edge", int_key(1))],
+                vec![stored_premise(None, "a_reach", int_key(1))],
+            ],
+            None,
+        ),
+    );
+    let facts = std::collections::BTreeMap::from([
+        ("a_reach".to_owned(), reach),
+        ("zz_edge".to_owned(), zz_edge_leaf_store()),
+    ]);
+    let chain: Vec<crate::justification::FactRef> = (1..=CHAIN)
+        .map(|n| ("a_reach".to_owned(), int_key(n)))
+        .collect();
+
+    let graph = rebuilt_graph(facts.clone(), 3);
+    assert!(graph.is_truncated());
+    assert_eq!(graph.node_count(), 3);
+    let kept = assert_kept_facts_resolve_to_leaf(&graph, &chain);
+    assert_eq!(
+        kept,
+        vec![
+            ("a_reach".to_owned(), int_key(4)),
+            ("a_reach".to_owned(), int_key(5)),
+        ]
+    );
+
+    let graph = rebuilt_graph(facts, 64);
+    assert!(!graph.is_truncated());
+    // The leaf, one node per chain row, and the cyclic extra support.
+    assert_eq!(graph.node_count(), 1 + 5 + 1);
+    assert_eq!(
+        assert_kept_facts_resolve_to_leaf(&graph, &chain).len(),
+        chain.len()
+    );
+}
+
+/// `zz_edge(1)` canonical, `b_mid(1)` derived from it, and `a_affected(1)`
+/// derived from `b_mid(1)`: the derived predicates sort before the leaf, and
+/// the dependent sorts before its premise.
+fn premise_chain_facts() -> std::collections::BTreeMap<String, FactStore> {
+    let mut mid = FactStore::default();
+    mid.rows.insert(
+        int_key(1),
+        stored_row(
+            "mid",
+            vec![vec![stored_premise(Some(rid(1)), "zz_edge", int_key(1))]],
+            None,
+        ),
+    );
+    let mut affected = FactStore::default();
+    affected.rows.insert(
+        int_key(1),
+        stored_row(
+            "affected",
+            vec![vec![stored_premise(None, "b_mid", int_key(1))]],
+            None,
+        ),
+    );
+    std::collections::BTreeMap::from([
+        ("a_affected".to_owned(), affected),
+        ("b_mid".to_owned(), mid),
+        ("zz_edge".to_owned(), zz_edge_leaf_store()),
+    ])
+}
+
+/// The facts and graph well-founded assembly settles on for the premise
+/// chain, with an undefined `a_undefined(1)` derived from `b_mid(1)` active
+/// only in the over-approximation, under a bound of `max_nodes`, after the
+/// evaluation stopped `Partial` when `is_partial`.
+fn wfs_assembled(
+    max_nodes: u64,
+    is_partial: bool,
+) -> (
+    std::collections::BTreeMap<String, FactStore>,
+    crate::JustificationGraph,
+) {
+    let bundle = rebuild_bundle();
+    let context = test_context(&bundle);
+    let limits = crate::Limits::default();
+    let budget = new_budget(&limits, evaluation_start(), false);
+    let mut evaluation = Evaluation::empty(&bundle, &context, budget, None);
+    if is_partial {
+        evaluation.budget.stop(crate::ExecutionStatus::Partial);
+    }
+    let under = premise_chain_facts();
+    let mut over = under.clone();
+    let mut undefined = FactStore::default();
+    undefined.rows.insert(
+        int_key(1),
+        stored_row(
+            "undefined",
+            vec![vec![stored_premise(None, "b_mid", int_key(1))]],
+            None,
+        ),
+    );
+    over.insert("a_undefined".to_owned(), undefined);
+    wfs::assemble_result(
+        &mut evaluation,
+        under,
+        over,
+        crate::JustificationGraph::with_capacity_bound(max_nodes),
+    );
+    (evaluation.facts, evaluation.justifications)
+}
+
+/// Well-founded assembly that reaches its node bound keeps the canonical leaf
+/// and the derived premises its kept nodes resolve to, so no kept derived
+/// fact has an empty or partial environment, and still attenuates undefined
+/// facts to `Proposed`.
+#[test]
+fn wfs_assembly_interns_leaves_and_premises_before_dependents() {
+    let leaf: crate::justification::FactRef = ("zz_edge".to_owned(), int_key(1));
+    let b_mid: crate::justification::FactRef = ("b_mid".to_owned(), int_key(1));
+    let derived = [
+        ("a_affected".to_owned(), int_key(1)),
+        ("a_undefined".to_owned(), int_key(1)),
+        b_mid.clone(),
+    ];
+
+    let (facts, graph) = wfs_assembled(2, false);
+    assert!(graph.is_truncated());
+    assert_eq!(graph.node_count(), 2);
+    assert_eq!(graph.nodes_for(&leaf).len(), 1);
+    assert_eq!(
+        assert_kept_facts_resolve_to_leaf(&graph, &derived),
+        vec![b_mid]
+    );
+    let undefined = facts
+        .get("a_undefined")
+        .and_then(|store| store.rows.get(&int_key(1)))
+        .map(|data| data.epistemic);
+    assert_eq!(undefined, Some(crate::EpistemicStatus::Proposed));
+
+    // A partial stop, such as non-convergence, still justifies every kept row.
+    let (_, graph) = wfs_assembled(64, true);
+    assert!(!graph.is_truncated());
+    assert_eq!(graph.node_count(), 4);
+    assert_eq!(
+        assert_kept_facts_resolve_to_leaf(&graph, &derived).len(),
+        derived.len()
+    );
+}
+
+/// A cancelled budget or a graph already at its bound returns before the
+/// ordering pass scans the store, charging no work and interning nothing.
+#[test]
+fn stored_support_rebuild_returns_before_scanning_when_stopped() {
+    let bundle = rebuild_bundle();
+    let context = test_context(&bundle);
+    let limits = crate::Limits::default();
+    let mut cancelled = new_budget(&limits, evaluation_start(), false);
+    cancelled.cancellation = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+        true,
+    )));
+    let mut evaluation = Evaluation::empty(&bundle, &context, cancelled, None);
+    evaluation.facts = premise_chain_facts();
+    let evaluation =
+        with_stored_supports_interned(evaluation, crate::JustificationGraph::default());
+    assert_eq!(evaluation.budget.work, 0);
+    assert_eq!(evaluation.budget.status, crate::ExecutionStatus::Cancelled);
+    assert!(evaluation.justifications.is_empty());
+
+    let budget = new_budget(&limits, evaluation_start(), false);
+    let mut evaluation = Evaluation::empty(&bundle, &context, budget, None);
+    evaluation.facts = premise_chain_facts();
+    let full = crate::JustificationGraph::default().into_truncated();
+    let evaluation = with_stored_supports_interned(evaluation, full);
+    assert_eq!(evaluation.budget.work, 0);
+    assert!(evaluation.justifications.is_empty());
+
+    // The ordering pass charges each stored row it scans, so a work budget
+    // smaller than the store stops it before any support is interned.
+    let tight = crate::Limits {
+        max_work: 2,
+        ..crate::Limits::default()
+    };
+    let budget = new_budget(&tight, evaluation_start(), false);
+    let mut evaluation = Evaluation::empty(&bundle, &context, budget, None);
+    evaluation.facts = premise_chain_facts();
+    let evaluation =
+        with_stored_supports_interned(evaluation, crate::JustificationGraph::default());
+    assert_eq!(evaluation.budget.status, crate::ExecutionStatus::Timeout);
+    assert!(evaluation.justifications.is_empty());
+}
+
+/// Supports grounded only through a cycle are interned only when all of them
+/// fit below the node bound; otherwise the graph is marked truncated without
+/// any fragment of the cycle.
+#[test]
+fn stored_support_rebuild_interns_unreached_cycle_whole_or_not_at_all() {
+    let mut cycle = FactStore::default();
+    for (n, premise) in [(1, 2), (2, 1)] {
+        cycle.rows.insert(
+            int_key(n),
+            stored_row(
+                "cycle",
+                vec![vec![stored_premise(None, "c_cycle", int_key(premise))]],
+                None,
+            ),
+        );
+    }
+    let facts = std::collections::BTreeMap::from([
+        ("c_cycle".to_owned(), cycle),
+        ("zz_edge".to_owned(), zz_edge_leaf_store()),
+    ]);
+    let members: Vec<crate::justification::FactRef> = (1..=2)
+        .map(|n| ("c_cycle".to_owned(), int_key(n)))
+        .collect();
+
+    let graph = rebuilt_graph(facts.clone(), 2);
+    assert!(graph.is_truncated());
+    assert_eq!(graph.node_count(), 1);
+    assert!(members.iter().all(|fact| graph.nodes_for(fact).is_empty()));
+
+    let graph = rebuilt_graph(facts, 3);
+    assert!(!graph.is_truncated());
+    assert_eq!(graph.node_count(), 3);
+    assert!(members.iter().all(|fact| graph.nodes_for(fact).len() == 1));
 }

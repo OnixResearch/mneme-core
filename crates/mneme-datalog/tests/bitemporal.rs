@@ -878,3 +878,139 @@ fn metric_temporal_100_trace_discrete_oracle_parity() {
             .is_none()
     );
 }
+
+/// Each premise's predicate, roots and sources, and the support's sources.
+type Provenance = (
+    Vec<(
+        String,
+        std::collections::BTreeSet<mneme_core::RecordId>,
+        std::collections::BTreeSet<mneme_datalog::SourceKey>,
+    )>,
+    std::collections::BTreeSet<mneme_datalog::SourceKey>,
+);
+
+fn provenance(support: &mneme_datalog::Derivation) -> Provenance {
+    let premises = support
+        .premises
+        .iter()
+        .map(|premise| {
+            (
+                premise.predicate.clone(),
+                premise.canonical_roots.clone(),
+                premise.sources.clone(),
+            )
+        })
+        .collect();
+    (premises, support.sources.clone())
+}
+
+#[test]
+fn provenance_reads_premises_an_instant_filtered_out() {
+    let mut ws = TestWorkspace::new();
+    let t0 = mneme_core::Timestamp::from_nanos(10 * DAY_NS);
+    ws.add_accepted_assertions(&[("tested", "ok", mneme_core::ValidTime::instant(t0))]);
+    let bundle = base_assertions_bundle(vec![
+        mneme_datalog::Rule::new(
+            "tested-base",
+            mneme_datalog::Atom::new("tested", vec![mneme_datalog::Term::var("x")]),
+            vec![mneme_datalog::Literal::Positive(mneme_datalog::Atom::new(
+                "assertion",
+                vec![
+                    mneme_datalog::Term::var("x"),
+                    mneme_datalog::Term::constant(mneme_core::Value::symbol("tested")),
+                    mneme_datalog::Term::var("v"),
+                    mneme_datalog::Term::var("id"),
+                ],
+            ))],
+        ),
+        mneme_datalog::Rule::new(
+            "retested-24h",
+            mneme_datalog::Atom::new("retested_within_24h", vec![mneme_datalog::Term::var("x")]),
+            vec![mneme_datalog::Literal::DiamondMinus {
+                atom: mneme_datalog::Atom::new("tested", vec![mneme_datalog::Term::var("x")]),
+                lower_ns: 0,
+                upper_ns: i128::from(24 * HOUR_NS),
+            }],
+        ),
+    ]);
+    let key = vec![rid(2).to_value()];
+    let eager = ws.build_bundle(
+        bundle.clone(),
+        None,
+        mneme_datalog::Limits::default(),
+        mneme_datalog::TemporalConfig::default(),
+    );
+    let at = ws.build_bundle(
+        bundle,
+        Some(mneme_core::Timestamp::from_nanos(t0.nanos() + 12 * HOUR_NS)),
+        mneme_datalog::Limits::default(),
+        mneme_datalog::TemporalConfig::default(),
+    );
+    // The premise held only at t0, so the instant hides it from the answer.
+    assert!(at.fact_validity("tested", &key).is_none());
+    assert!(at.fact_validity("retested_within_24h", &key).is_some());
+
+    let mut service = mneme_datalog::Service::new(&mut ws.workspace);
+    let mut row_provenance = |build: &mneme_datalog::Build| {
+        let result = service
+            .query_build(build, mneme_datalog::Query::all("retested_within_24h", 0))
+            .expect("query");
+        assert_eq!(result.rows.len(), 1);
+        result.rows[0]
+            .supports
+            .iter()
+            .map(provenance)
+            .collect::<Vec<_>>()
+    };
+    let expected = row_provenance(&eager);
+    let served = row_provenance(&at);
+    assert_eq!(served, expected);
+    let (premises, sources) = &served[0];
+    assert!(!sources.is_empty());
+    assert_eq!(premises.len(), 1);
+    assert!(!premises[0].1.is_empty());
+    assert!(!premises[0].2.is_empty());
+
+    let explain = |build: &mneme_datalog::Build| {
+        let explained = build
+            .explain_missing(
+                "retested_within_24h",
+                key.clone(),
+                mneme_datalog::ExplainLimits::default(),
+            )
+            .expect("explain");
+        assert_eq!(explained.status, mneme_datalog::MissingStatus::Present);
+        assert!(!explained.truncated);
+        explained
+            .present_supports
+            .iter()
+            .map(provenance)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(explain(&at), explain(&eager));
+    assert_eq!(explain(&at), expected);
+
+    // The served build's graph keeps the hidden premise's node, so it
+    // resolves the same root and sources the eager build does.
+    let fact = ("retested_within_24h".to_owned(), key.clone());
+    let graph_reads = |build: &mneme_datalog::Build| {
+        let graph = build.justifications();
+        let (projected, truncated) = graph.project_derivations(
+            &fact,
+            build.context().served_revision,
+            &build.context().scope,
+            8,
+        );
+        assert!(!truncated);
+        let projected = projected.iter().map(provenance).collect::<Vec<_>>();
+        (projected, graph.minimal_environments(&fact, 8))
+    };
+    let (projected, environments) = graph_reads(&at);
+    assert_eq!(
+        (projected.clone(), environments.clone()),
+        graph_reads(&eager)
+    );
+    assert_eq!(projected, expected);
+    assert_eq!(environments.len(), 1);
+    assert!(!environments[0].is_empty());
+}
