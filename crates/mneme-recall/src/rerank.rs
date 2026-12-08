@@ -13,6 +13,11 @@ pub const RERANKER_CONTRACT_VERSION: &str = "mneme-reranker-seam-v1";
 /// Omission reason recorded when a candidate scores below `RerankerConfig::min_score`.
 pub const BELOW_RERANKER_MIN_SCORE: &str = "below-reranker-min-score";
 
+/// Omission reason recorded for unscored tail candidates beyond `max_candidates`
+/// when `RerankerConfig::min_score` is configured (unscored items must never
+/// bypass the `min_score` gate).
+pub const RERANKER_UNSCORED_TAIL_OMISSION: &str = "reranker-candidate-cap-unscored";
+
 /// Default maximum candidates submitted to a reranker.
 pub const DEFAULT_MAX_CANDIDATES: u32 = 32;
 
@@ -576,7 +581,16 @@ where
             .then_with(|| left.id.cmp(&right.id))
     });
     let reranked_count = clamp_usize_to_u32(reranked_head.len(), submitted_count);
-    reranked_head.extend(tail);
+    if binding.config.min_score.is_some() {
+        for candidate in tail {
+            omissions.push(crate::model::Omission {
+                candidate: candidate.id,
+                reason: RERANKER_UNSCORED_TAIL_OMISSION.to_owned(),
+            });
+        }
+    } else {
+        reranked_head.extend(tail);
+    }
 
     Ok(RerankOutcome {
         candidates: reranked_head,

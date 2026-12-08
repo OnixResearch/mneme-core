@@ -1993,6 +1993,36 @@ fn add_participant_file_locations(
                     participant.inventory_locator.clone(),
                 ));
             }
+            "vector-shard-projection" => {
+                let base = participant.inventory_locator.trim_end_matches('/');
+                if let Some(scope_hash) = parse_vector_shard_participant_hash(&participant.name) {
+                    let shard_locator = format!("{base}/scope-{scope_hash}.mvec");
+                    if mneme_kernel::text::is_canonical_relative_path(shard_locator.as_bytes()) {
+                        push_location(
+                            plan,
+                            format!("participant-file:{}:shard", participant.name),
+                            "participant-file",
+                            shard_locator,
+                        );
+                    }
+                    for (temp_locator, file_name) in
+                        collect_vector_shard_temp_artifacts(workspace.root(), base, scope_hash)
+                    {
+                        if mneme_kernel::text::is_canonical_relative_path(temp_locator.as_bytes()) {
+                            push_location(
+                                plan,
+                                format!("participant-file:{}:tmp:{file_name}", participant.name),
+                                "participant-file",
+                                temp_locator,
+                            );
+                        }
+                    }
+                }
+                participant_audits.push((
+                    format!("participant:{}", participant.name),
+                    participant.inventory_locator.clone(),
+                ));
+            }
             _ => participant_audits.push((
                 format!("participant:{}", participant.name),
                 participant.inventory_locator.clone(),
@@ -2000,6 +2030,59 @@ fn add_participant_file_locations(
         }
     }
     Ok(participant_audits)
+}
+
+const VECTOR_SHARD_HASH_HEX_LEN: usize = 64;
+
+fn parse_vector_shard_participant_hash(name: &str) -> Option<&str> {
+    let hash = name.strip_prefix("vector-shard:")?;
+    let is_lower_hex = hash.len() == VECTOR_SHARD_HASH_HEX_LEN
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    is_lower_hex.then_some(hash)
+}
+
+fn collect_vector_shard_temp_artifacts(
+    workspace_root: &std::path::Path,
+    base: &str,
+    scope_hash: &str,
+) -> Vec<(String, String)> {
+    let root = workspace_root.join(base);
+    let Ok(metadata) = std::fs::symlink_metadata(&root) else {
+        return Vec::new();
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let expected_prefix = format!(".scope-{scope_hash}.mvec.tmp.");
+    let mut artifacts = Vec::new();
+    let mut visited = 0_usize;
+    for entry in entries {
+        visited = visited.saturating_add(1);
+        if visited > MAX_SESSION_INVENTORY_ENTRIES {
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if !file_name.starts_with(&expected_prefix) {
+            continue;
+        }
+        let Ok(entry_meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if entry_meta.file_type().is_symlink() || !entry_meta.is_file() {
+            continue;
+        }
+        artifacts.push((format!("{base}/{file_name}"), file_name));
+    }
+    artifacts.sort();
+    artifacts
 }
 
 /// Enumerate known session leaves for planning without following links.

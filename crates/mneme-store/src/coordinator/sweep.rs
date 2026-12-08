@@ -761,12 +761,26 @@ impl super::Workspace {
                 Some("participant-registration-missing"),
             );
         };
-        if participant.inventory_locator != locator
-            || !matches!(
-                participant.storage_role.as_str(),
-                "document-keyed-files" | "document-session-files"
-            )
-        {
+        if participant.inventory_locator != locator {
+            return self.record_location_state(
+                operation_id,
+                location_id,
+                crate::lifecycle::RetentionLocationState::Unavailable,
+                Some("unverified-location-kind"),
+            );
+        }
+        if participant.storage_role == VECTOR_SHARD_STORAGE_ROLE {
+            return self.purge_and_audit_vector_shard_store(
+                operation_id,
+                location_id,
+                locator,
+                &participant,
+            );
+        }
+        if !matches!(
+            participant.storage_role.as_str(),
+            "document-keyed-files" | "document-session-files"
+        ) {
             return self.record_location_state(
                 operation_id,
                 location_id,
@@ -908,6 +922,201 @@ impl super::Workspace {
             ),
         };
         self.record_location_state(operation_id, location_id, state, detail)
+    }
+
+    fn purge_and_audit_vector_shard_store(
+        &mut self,
+        operation_id: &str,
+        location_id: &str,
+        locator: &str,
+        participant: &crate::lifecycle::RetentionParticipant,
+    ) -> crate::error::Result<()> {
+        let Some(participant_hash) = parse_vector_shard_participant_hash(&participant.name) else {
+            return self.record_location_state(
+                operation_id,
+                location_id,
+                crate::lifecycle::RetentionLocationState::Unavailable,
+                Some("participant-inventory-incomplete"),
+            );
+        };
+        let _sweep = match self.exclusive_sweep_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return self.record_location_state(
+                    operation_id,
+                    location_id,
+                    crate::lifecycle::RetentionLocationState::Unavailable,
+                    Some("participant-purge-lock-unavailable"),
+                );
+            }
+        };
+        let participants = self.retention_participants()?;
+        let current_generation = self.eligibility_generation()?;
+        let mut registered_hashes = std::collections::BTreeMap::new();
+        for candidate in &participants {
+            if candidate.storage_role != VECTOR_SHARD_STORAGE_ROLE
+                || candidate.inventory_locator != locator
+            {
+                continue;
+            }
+            if let Some(scope_hash) = parse_vector_shard_participant_hash(&candidate.name) {
+                let is_current = self
+                    .projection(&candidate.name)?
+                    .is_some_and(|proj| proj.eligibility_generation == current_generation);
+                registered_hashes.insert(scope_hash.to_owned(), is_current);
+            }
+        }
+        let Some(targeted_files) = self.targeted_participant_locators(operation_id)? else {
+            return self.record_location_state(
+                operation_id,
+                location_id,
+                crate::lifecycle::RetentionLocationState::Unavailable,
+                Some("participant-inventory-bound-exceeded"),
+            );
+        };
+        let is_purged = self.purge_stale_vector_shard_artifacts(
+            locator,
+            participant_hash,
+            &registered_hashes,
+            &targeted_files,
+        )?;
+        let audit_result = if is_purged {
+            audit_vector_shard_participant(
+                &self.root,
+                locator,
+                &participants,
+                &registered_hashes,
+                &targeted_files,
+            )
+        } else {
+            Err("participant-inventory-incomplete")
+        };
+        let (state, detail) = match audit_result {
+            Ok(()) => (crate::lifecycle::RetentionLocationState::Absent, None),
+            Err("participant-files-remain") => (
+                crate::lifecycle::RetentionLocationState::Unavailable,
+                Some("participant-files-remain"),
+            ),
+            Err("participant-inventory-bound-exceeded") => (
+                crate::lifecycle::RetentionLocationState::Unavailable,
+                Some("participant-inventory-bound-exceeded"),
+            ),
+            Err(_) => (
+                crate::lifecycle::RetentionLocationState::Unavailable,
+                Some("participant-inventory-incomplete"),
+            ),
+        };
+        self.record_location_state(operation_id, location_id, state, detail)
+    }
+
+    fn targeted_participant_locators(
+        &self,
+        operation_id: &str,
+    ) -> crate::error::Result<Option<std::collections::BTreeSet<String>>> {
+        let db = self.ledger()?;
+        let mut statement = db.prepare(
+            "SELECT locator FROM retention_locations
+                 WHERE operation_id = ?1 AND location_kind = 'participant-file'",
+        )?;
+        let rows = statement.query_map(rusqlite::params![operation_id], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut locators = std::collections::BTreeSet::new();
+        let mut visited = 0_usize;
+        for row in rows {
+            visited = visited.saturating_add(1);
+            if visited > MAX_PARTICIPANT_INVENTORY_ENTRIES {
+                return Ok(None);
+            }
+            locators.insert(row?);
+        }
+        Ok(Some(locators))
+    }
+
+    fn purge_stale_vector_shard_artifacts(
+        &self,
+        locator: &str,
+        participant_hash: &str,
+        registered_hashes: &std::collections::BTreeMap<String, bool>,
+        targeted_files: &std::collections::BTreeSet<String>,
+    ) -> crate::error::Result<bool> {
+        let Ok(relative) = crate::payload::validate_relative_path(locator) else {
+            return Ok(false);
+        };
+        let Ok(canonical_root) = self.root.canonicalize() else {
+            return Ok(false);
+        };
+        let Ok(Some(base)) = safe_inventory_directory(&canonical_root, &relative) else {
+            return Ok(true);
+        };
+        let base_str = locator.trim_end_matches('/');
+        let Ok(entries) = std::fs::read_dir(&base) else {
+            return Ok(false);
+        };
+        let mut to_purge = Vec::new();
+        let mut visited = 0_usize;
+        for entry in entries {
+            visited = visited.saturating_add(1);
+            if visited > MAX_PARTICIPANT_INVENTORY_ENTRIES {
+                return Ok(false);
+            }
+            let Ok(entry) = entry else {
+                return Ok(false);
+            };
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let rel_path = format!("{base_str}/{name}");
+            let should_purge = if let Some(hash) = parse_vector_shard_filename(&name) {
+                let is_current = registered_hashes.get(hash).copied().unwrap_or(false);
+                !is_current || targeted_files.contains(&rel_path)
+            } else if let Some(hash) = parse_vector_shard_temp_filename(&name) {
+                let is_current = registered_hashes.get(hash).copied().unwrap_or(false);
+                hash == participant_hash || !is_current || targeted_files.contains(&rel_path)
+            } else {
+                false
+            };
+            if should_purge {
+                to_purge.push(rel_path);
+            }
+        }
+        let mut is_complete = true;
+        for rel_path in to_purge {
+            crate::injectors::check(
+                self.faults.as_ref(),
+                crate::injectors::FaultPoint::BeforeRetentionPurge,
+            )?;
+            let mut guard = match crate::payload::quarantine_workspace_file(&self.root, &rel_path) {
+                Ok(guard) => guard,
+                Err(crate::error::Failure::InjectedFault(point)) => {
+                    return Err(crate::error::Failure::InjectedFault(point));
+                }
+                Err(_) => {
+                    is_complete = false;
+                    continue;
+                }
+            };
+            let decision = match participant_file_decision(&guard, None) {
+                Ok(decision) => decision,
+                Err(crate::error::Failure::InjectedFault(point)) => {
+                    return Err(crate::error::Failure::InjectedFault(point));
+                }
+                Err(_) => {
+                    drop(guard);
+                    is_complete = false;
+                    continue;
+                }
+            };
+            match self.purge_decided_working(&mut guard, decision) {
+                Ok((_, state, _)) if state.is_terminal() => {}
+                Ok(_) => is_complete = false,
+                Err(crate::error::Failure::InjectedFault(point)) => {
+                    return Err(crate::error::Failure::InjectedFault(point));
+                }
+                Err(_) => is_complete = false,
+            }
+        }
+        Ok(is_complete)
     }
 
     fn purge_known_participant_artifacts(
@@ -1679,6 +1888,9 @@ fn participant_file_decision(
 
 const MAX_PARTICIPANT_INVENTORY_ENTRIES: usize = 100_000;
 const MAX_PARTICIPANT_INVENTORY_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_VECTOR_SHARD_INVENTORY_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const VECTOR_SHARD_STORAGE_ROLE: &str = "vector-shard-projection";
+const VECTOR_SHARD_HASH_HEX_LEN: usize = 64;
 
 struct ParticipantAuditRequest<'a> {
     operation_id: &'a str,
@@ -2094,6 +2306,87 @@ fn audit_session_directory(
         }
     }
     Ok(has_targeted_file_remains)
+}
+
+fn audit_vector_shard_participant(
+    workspace_root: &std::path::Path,
+    locator: &str,
+    participants: &[crate::lifecycle::RetentionParticipant],
+    registered_hashes: &std::collections::BTreeMap<String, bool>,
+    targeted_files: &std::collections::BTreeSet<String>,
+) -> std::result::Result<(), &'static str> {
+    let relative = crate::payload::validate_relative_path(locator)
+        .map_err(|_| "participant-inventory-incomplete")?;
+    let canonical_root = workspace_root
+        .canonicalize()
+        .map_err(|_| "participant-inventory-incomplete")?;
+    let parent_relative = relative
+        .parent()
+        .ok_or("participant-inventory-incomplete")?;
+    let Some(parent) = safe_inventory_directory(&canonical_root, parent_relative)? else {
+        return Ok(());
+    };
+    let mut visited = 0_usize;
+    audit_registered_participant_siblings(&parent, parent_relative, participants, &mut visited)?;
+    let Some(base) = safe_inventory_directory(&canonical_root, &relative)? else {
+        return Ok(());
+    };
+    let base_str = locator.trim_end_matches('/');
+    let mut has_stale_or_targeted_remains = false;
+    for entry in std::fs::read_dir(&base).map_err(|_| "participant-inventory-incomplete")? {
+        charge_participant_entry(&mut visited)?;
+        let entry = entry.map_err(|_| "participant-inventory-incomplete")?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "participant-inventory-incomplete")?;
+        let Some(scope_hash) = parse_vector_shard_filename(&name) else {
+            return Err("participant-inventory-incomplete");
+        };
+        let Some(&is_current_generation) = registered_hashes.get(scope_hash) else {
+            return Err("participant-inventory-incomplete");
+        };
+        let metadata = std::fs::symlink_metadata(entry.path())
+            .map_err(|_| "participant-inventory-incomplete")?;
+        if metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || metadata.len() > MAX_VECTOR_SHARD_INVENTORY_FILE_BYTES
+        {
+            return Err("participant-inventory-incomplete");
+        }
+        std::fs::File::open(entry.path()).map_err(|_| "participant-inventory-incomplete")?;
+        let rel_path = format!("{base_str}/{name}");
+        if !is_current_generation || targeted_files.contains(&rel_path) {
+            has_stale_or_targeted_remains = true;
+        }
+    }
+    if has_stale_or_targeted_remains {
+        return Err("participant-files-remain");
+    }
+    Ok(())
+}
+
+fn parse_vector_shard_participant_hash(name: &str) -> Option<&str> {
+    let hash = name.strip_prefix("vector-shard:")?;
+    is_lower_hex_hash(hash).then_some(hash)
+}
+
+fn parse_vector_shard_filename(name: &str) -> Option<&str> {
+    let hash = name.strip_prefix("scope-")?.strip_suffix(".mvec")?;
+    is_lower_hex_hash(hash).then_some(hash)
+}
+
+fn parse_vector_shard_temp_filename(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix(".scope-")?;
+    let (hash, _tail) = rest.split_once(".mvec.tmp.")?;
+    is_lower_hex_hash(hash).then_some(hash)
+}
+
+fn is_lower_hex_hash(text: &str) -> bool {
+    text.len() == VECTOR_SHARD_HASH_HEX_LEN
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn inspect_participant_file(

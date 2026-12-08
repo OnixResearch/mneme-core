@@ -1362,9 +1362,24 @@ where
         }
     };
 
+    const BINARY_PREFILTER_ITEMS_MULTIPLIER: u32 = 4;
+    let request_items_u32 = request.max_items.min(u32::MAX as usize) as u32;
     let mut all_hits = Vec::new();
     for shard in &semantic_index.shards {
-        let top_k = shard.header.chunk_count.max(1);
+        let top_k = match shard_search.mode {
+            crate::shards::QuantizationMode::BinaryPrefilterInt8
+                if shard_search.binary_prefilter_candidates == 0 =>
+            {
+                request_items_u32
+                    .saturating_mul(BINARY_PREFILTER_ITEMS_MULTIPLIER)
+                    .max(shard_search.rescore_top_m)
+                    .max(crate::shards::DEFAULT_RESCORE_TOP_M)
+                    .min(shard.header.chunk_count.max(1))
+            }
+            crate::shards::QuantizationMode::Int8
+            | crate::shards::QuantizationMode::BinaryPrefilterInt8
+            | crate::shards::QuantizationMode::Float32 => shard.header.chunk_count.max(1),
+        };
         let hits = match shard.search_chunks(&query_f32, top_k, shard_search, allowed_ids) {
             Ok(hits) => hits,
             Err(error) => {
