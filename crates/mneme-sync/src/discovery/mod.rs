@@ -19,27 +19,38 @@ pub use blinded::{
     InMemoryBlindedStore, MAX_BLINDED_ADDRS_PER_ANNOUNCEMENT, MAX_BLINDED_CLOCK_SKEW_SECS,
     MAX_BLINDED_ENVELOPE_BYTES, MAX_BLINDED_EPOCH_SECS, MAX_BLINDED_PEERS_PER_QUERY,
     MAX_BLINDED_REPLAY_CACHE_ENTRIES, MAX_BLINDED_STORE_ENTRIES, MAX_BLINDED_TTL_SECS,
-    MIN_BLINDED_EPOCH_SECS, MIN_BLINDED_TTL_SECS, SharedBlindedReplayGuard,
-    VerifiedBlindedAnnouncement, derive_blinded_slot_key,
+    MAX_BLINDED_TTL_TO_EPOCH_RATIO, MIN_BLINDED_EPOCH_SECS, MIN_BLINDED_TTL_SECS,
+    SharedBlindedReplayGuard, VerifiedBlindedAnnouncement, derive_blinded_slot_key,
 };
 pub use rendezvous::{
     DEFAULT_RENDEZVOUS_CLOCK_SKEW_SECS, DEFAULT_RENDEZVOUS_MAX_PEERS,
     DEFAULT_RENDEZVOUS_TIMEOUT_SECS, DEFAULT_RENDEZVOUS_TTL_SECS, MAX_RENDEZVOUS_ADDRS_PER_PEER,
-    MAX_RENDEZVOUS_CLOCK_SKEW_SECS, MAX_RENDEZVOUS_MESSAGE_BYTES,
-    MAX_RENDEZVOUS_PEERS_PER_RESPONSE, MAX_RENDEZVOUS_PEERS_PER_TOPIC,
-    MAX_RENDEZVOUS_REPLAY_NONCES, MAX_RENDEZVOUS_SERVERS, MAX_RENDEZVOUS_TIMEOUT_SECS,
-    MAX_RENDEZVOUS_TOPICS, MAX_RENDEZVOUS_TTL_SECS, MIN_RENDEZVOUS_TTL_SECS,
-    PrivateRendezvousConfig, RENDEZVOUS_ALPN, RENDEZVOUS_ANNOUNCEMENT_VERSION,
-    RendezvousAnnouncement, RendezvousClient, RendezvousProtocolHandler, RendezvousReplayGuard,
-    RendezvousRequest, RendezvousResponse, RendezvousServer, RendezvousServerConfig,
-    SharedRendezvousReplayGuard, VerifiedRendezvousPeer, derive_rendezvous_topic_tag,
+    MAX_RENDEZVOUS_ANNOUNCEMENT_BYTES, MAX_RENDEZVOUS_CLOCK_SKEW_SECS,
+    MAX_RENDEZVOUS_MESSAGE_BYTES, MAX_RENDEZVOUS_PEERS_PER_RESPONSE,
+    MAX_RENDEZVOUS_PEERS_PER_TOPIC, MAX_RENDEZVOUS_REPLAY_NONCES, MAX_RENDEZVOUS_SERVERS,
+    MAX_RENDEZVOUS_TIMEOUT_SECS, MAX_RENDEZVOUS_TOPICS, MAX_RENDEZVOUS_TTL_SECS,
+    MIN_RENDEZVOUS_TTL_SECS, PrivateRendezvousConfig, RENDEZVOUS_ALPN,
+    RENDEZVOUS_ANNOUNCEMENT_VERSION, RendezvousAnnouncement, RendezvousClient,
+    RendezvousProtocolHandler, RendezvousReplayGuard, RendezvousRequest, RendezvousResponse,
+    RendezvousServer, RendezvousServerConfig, SharedRendezvousReplayGuard, VerifiedRendezvousPeer,
+    derive_rendezvous_topic_tag,
 };
+
+/// Maximum per-peer announcement nonces retained in one replay guard ring.
+pub const MAX_REPLAY_NONCES_PER_PEER: u64 = 32;
 
 const HEX_CHARS_PER_BYTE: usize = 2;
 const HEX_NIBBLE_SHIFT: u8 = 4;
 const HEX_NIBBLE_MASK: u8 = 0x0f;
 const HEX_ALPHA_OFFSET: u8 = 10;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+const MAX_REPLAY_NONCES_PER_PEER_USIZE: usize = 32;
+
+/// Best-effort safe zeroization of a 32-byte secret key buffer.
+pub(crate) fn wipe_key_bytes(bytes: &mut [u8; 32]) {
+    bytes.fill(0);
+    std::hint::black_box(bytes);
+}
 
 /// Returns `true` when every byte of `key` is zero.
 pub(crate) fn is_all_zero_key(key: &[u8; 32]) -> bool {
@@ -240,27 +251,134 @@ pub(crate) fn append_canonical_addrs(
 
 const INITIAL_REPLAY_DEQUE_CAP: usize = 1024;
 
-/// Bounded replay and timestamp-rollback guard for signed discovery announcements.
 #[derive(Clone, Debug)]
-pub(crate) struct BoundedReplayGuard {
-    capacity: usize,
-    seen_nonces: std::collections::BTreeSet<(iroh::EndpointId, [u8; 16])>,
-    order: std::collections::VecDeque<(iroh::EndpointId, [u8; 16])>,
-    latest_published_at: std::collections::BTreeMap<iroh::EndpointId, u64>,
+struct PeerReplayState {
+    latest_published_at: u64,
+    latest_nonce: [u8; 16],
+    seen_nonces: std::collections::BTreeSet<[u8; 16]>,
+    nonce_order: std::collections::VecDeque<[u8; 16]>,
+    evicted_at_latest: bool,
 }
 
-impl BoundedReplayGuard {
-    pub(crate) fn new(capacity: usize) -> Self {
-        let cap = capacity.max(1);
+impl PeerReplayState {
+    fn new(nonce: [u8; 16], published_at_secs: u64) -> Self {
+        let mut seen_nonces = std::collections::BTreeSet::new();
+        seen_nonces.insert(nonce);
+        let mut nonce_order =
+            std::collections::VecDeque::with_capacity(MAX_REPLAY_NONCES_PER_PEER_USIZE);
+        nonce_order.push_back(nonce);
         Self {
-            capacity: cap,
-            seen_nonces: std::collections::BTreeSet::new(),
-            order: std::collections::VecDeque::with_capacity(cap.min(INITIAL_REPLAY_DEQUE_CAP)),
-            latest_published_at: std::collections::BTreeMap::new(),
+            latest_published_at: published_at_secs,
+            latest_nonce: nonce,
+            seen_nonces,
+            nonce_order,
+            evicted_at_latest: false,
         }
     }
 
-    /// Verify that `(peer_id, nonce)` has not been replayed and `published_at_secs`
+    fn record_fresh(&mut self, nonce: [u8; 16], published_at_secs: u64) {
+        if published_at_secs > self.latest_published_at {
+            // All strictly older timestamps are permanently rejected by
+            // `published_at_secs < self.latest_published_at`, so we only need
+            // to track nonces at the new `latest_published_at` timestamp.
+            self.seen_nonces.clear();
+            self.nonce_order.clear();
+            self.latest_published_at = published_at_secs;
+            self.evicted_at_latest = false;
+        }
+        if self.nonce_order.len() >= MAX_REPLAY_NONCES_PER_PEER_USIZE
+            && let Some(evicted) = self.nonce_order.pop_front()
+        {
+            self.seen_nonces.remove(&evicted);
+            self.evicted_at_latest = true;
+        }
+        self.seen_nonces.insert(nonce);
+        self.nonce_order.push_back(nonce);
+        self.latest_nonce = nonce;
+    }
+}
+
+/// Mode controlling how [`BoundedReplayGuard`] handles an already-seen latest nonce.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplayCheckMode {
+    /// Reject every previously seen nonce (used for server ingestion & explicit single-envelope checks).
+    StrictRejectDuplicate,
+    /// Permit idempotent re-reading of the exact latest `(peer_id, latest_nonce)` while still
+    /// rejecting older nonces and timestamp rollbacks (used for atomic client discovery polls).
+    AllowIdempotentLatest,
+}
+
+/// Bounded per-peer replay and timestamp-rollback guard for signed discovery announcements.
+///
+/// Bounding both total tracked peers (`max_peers`) and per-peer nonce rings prevents
+/// both unbounded memory growth from ephemeral identities and cross-peer replay-eviction attacks.
+#[derive(Clone, Debug)]
+pub(crate) struct BoundedReplayGuard {
+    max_peers: usize,
+    peers: std::collections::BTreeMap<iroh::EndpointId, PeerReplayState>,
+    peer_order: std::collections::VecDeque<iroh::EndpointId>,
+}
+
+impl BoundedReplayGuard {
+    pub(crate) fn new(max_peers: usize) -> Self {
+        let cap = max_peers.max(1);
+        Self {
+            max_peers: cap,
+            peers: std::collections::BTreeMap::new(),
+            peer_order: std::collections::VecDeque::with_capacity(
+                cap.min(INITIAL_REPLAY_DEQUE_CAP),
+            ),
+        }
+    }
+
+    /// Verify and record `(peer_id, nonce, published_at_secs)` under `mode`.
+    pub(crate) fn check_and_record_with_mode(
+        &mut self,
+        peer_id: iroh::EndpointId,
+        nonce: [u8; 16],
+        published_at_secs: u64,
+        mode: ReplayCheckMode,
+    ) -> crate::error::Result<()> {
+        if let Some(state) = self.peers.get_mut(&peer_id) {
+            if state.seen_nonces.contains(&nonce) {
+                if mode == ReplayCheckMode::AllowIdempotentLatest
+                    && nonce == state.latest_nonce
+                    && published_at_secs == state.latest_published_at
+                {
+                    return Ok(());
+                }
+                return Err(crate::error::Failure::VerificationFailed(format!(
+                    "replayed discovery announcement nonce from peer {peer_id}"
+                )));
+            }
+            if published_at_secs < state.latest_published_at {
+                return Err(crate::error::Failure::VerificationFailed(format!(
+                    "stale discovery announcement timestamp rollback from peer {peer_id}: {published_at_secs} < {}",
+                    state.latest_published_at
+                )));
+            }
+            if state.evicted_at_latest && published_at_secs <= state.latest_published_at {
+                return Err(crate::error::Failure::VerificationFailed(format!(
+                    "same-second replay protection triggered for peer {peer_id} after per-peer nonce ring saturation at {}",
+                    state.latest_published_at
+                )));
+            }
+            state.record_fresh(nonce, published_at_secs);
+            return Ok(());
+        }
+
+        if self.peers.len() >= self.max_peers
+            && let Some(evicted_peer) = self.peer_order.pop_front()
+        {
+            self.peers.remove(&evicted_peer);
+        }
+        self.peers
+            .insert(peer_id, PeerReplayState::new(nonce, published_at_secs));
+        self.peer_order.push_back(peer_id);
+        Ok(())
+    }
+
+    /// Strictly verify that `(peer_id, nonce)` has not been replayed and `published_at_secs`
     /// does not roll back behind the latest accepted timestamp for `peer_id`.
     pub(crate) fn check_and_record(
         &mut self,
@@ -268,44 +386,31 @@ impl BoundedReplayGuard {
         nonce: [u8; 16],
         published_at_secs: u64,
     ) -> crate::error::Result<()> {
-        let key = (peer_id, nonce);
-        if self.seen_nonces.contains(&key) {
-            return Err(crate::error::Failure::VerificationFailed(format!(
-                "replayed discovery announcement nonce from peer {peer_id}"
-            )));
-        }
-        if let Some(&prev_ts) = self.latest_published_at.get(&peer_id)
-            && published_at_secs < prev_ts
-        {
-            return Err(crate::error::Failure::VerificationFailed(format!(
-                "stale discovery announcement timestamp rollback from peer {peer_id}: {published_at_secs} < {prev_ts}"
-            )));
-        }
-        if self.order.len() >= self.capacity
-            && let Some(evicted) = self.order.pop_front()
-        {
-            self.seen_nonces.remove(&evicted);
-        }
-        self.seen_nonces.insert(key);
-        self.order.push_back(key);
-        self.latest_published_at
-            .entry(peer_id)
-            .and_modify(|ts| {
-                if published_at_secs > *ts {
-                    *ts = published_at_secs;
-                }
-            })
-            .or_insert(published_at_secs);
-        Ok(())
+        self.check_and_record_with_mode(
+            peer_id,
+            nonce,
+            published_at_secs,
+            ReplayCheckMode::StrictRejectDuplicate,
+        )
     }
 
     /// Check whether `(peer_id, nonce)` was already accepted in this guard.
     pub(crate) fn contains_nonce(&self, peer_id: iroh::EndpointId, nonce: [u8; 16]) -> bool {
-        self.seen_nonces.contains(&(peer_id, nonce))
+        self.peers
+            .get(&peer_id)
+            .is_some_and(|state| state.seen_nonces.contains(&nonce))
     }
 
-    /// Return the number of tracked nonces.
+    /// Return the total number of tracked nonces across all peers.
     pub(crate) fn len_u64(&self) -> u64 {
-        self.seen_nonces.len() as u64
+        self.peers
+            .values()
+            .map(|state| state.seen_nonces.len() as u64)
+            .sum()
+    }
+
+    /// Return the total number of tracked peers (bounded by `max_peers`).
+    pub(crate) fn peer_count_u64(&self) -> u64 {
+        self.peers.len() as u64
     }
 }

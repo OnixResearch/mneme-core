@@ -293,6 +293,7 @@ pub struct SyncNode {
     memory_lookup: iroh::address_lookup::memory::MemoryLookup,
     discovery: crate::protocol::DiscoveryMode,
     blinded_replay: crate::discovery::SharedBlindedReplayGuard,
+    rendezvous_replay: crate::discovery::SharedRendezvousReplayGuard,
     private_relays: Option<crate::protocol::PrivateRelayAllowlist>,
     relays_disabled: bool,
     auth: crate::protocol::CapabilityAuthorizer,
@@ -439,6 +440,7 @@ impl SyncNode {
             memory_lookup,
             discovery: config.discovery,
             blinded_replay: crate::discovery::SharedBlindedReplayGuard::new(),
+            rendezvous_replay: crate::discovery::SharedRendezvousReplayGuard::new(),
             private_relays,
             relays_disabled,
             auth,
@@ -631,12 +633,26 @@ impl SyncNode {
                 let Some(envelope) = store.get(&slot_key, now_secs)? else {
                     continue;
                 };
-                let verified = envelope.open(config, peer.node_id, &allowlist, now_secs)?;
-                if !self
-                    .blinded_replay
-                    .has_seen(verified.peer_id, verified.nonce)
-                {
-                    self.blinded_replay.check_and_record(&verified)?;
+                let verified = match envelope.open(config, peer.node_id, &allowlist, now_secs) {
+                    Ok(verified) => verified,
+                    Err(error) => {
+                        tracing::warn!(
+                            peer = %peer.node_id,
+                            epoch,
+                            %error,
+                            "ignoring invalid or expired blinded announcement slot"
+                        );
+                        continue;
+                    }
+                };
+                if let Err(error) = self.blinded_replay.check_and_record_poll(&verified) {
+                    tracing::warn!(
+                        peer = %peer.node_id,
+                        epoch,
+                        %error,
+                        "ignoring replayed or rolled-back blinded announcement slot"
+                    );
+                    continue;
                 }
                 self.add_peer_addr(verified.addr.clone());
                 discovered.push(verified);
@@ -701,12 +717,13 @@ impl SyncNode {
             } else {
                 server.clone()
             };
-            match crate::discovery::RendezvousClient::announce_and_query_on_endpoint(
+            match crate::discovery::RendezvousClient::announce_and_query_with_replay_on_endpoint(
                 self.transport.endpoint(),
                 &target,
                 config,
                 announcement,
                 &allowlist,
+                Some(&self.rendezvous_replay),
                 now_secs,
             )
             .await
