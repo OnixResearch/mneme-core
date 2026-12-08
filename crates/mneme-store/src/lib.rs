@@ -27,8 +27,9 @@ pub mod trace;
 
 pub use branch::{
     BlastRadiusEntry, BranchCommitCommand, BranchCommitOutcome, BranchConflict, BranchDiff,
-    BranchId, BranchMetadata, BranchSnapshot, BranchState, ConflictReport, DisputedMergePair,
-    MergeOutcome, MergePolicy, MergedBranch, RebaseOutcome, UpdatedRecord, valid_time_overlaps,
+    BranchId, BranchMergeOutcome, BranchMetadata, BranchSnapshot, BranchState, ConflictChoice,
+    ConflictReport, DisputedMergePair, MergeOutcome, MergePolicy, MergedBranch, RebaseOutcome,
+    UpdatedRecord, valid_time_overlaps,
 };
 pub use catalog::{Manifest, ManifestMapRoots, ManifestProfile, ManifestRecord, ManifestV2};
 pub use coordinator::verify::{

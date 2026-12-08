@@ -317,8 +317,51 @@ pub enum BranchConflict {
 }
 
 impl BranchConflict {
+    /// Deterministic, canonical identifier for this conflict.
+    pub fn conflict_id(&self) -> String {
+        match self {
+            BranchConflict::StaleBase { .. } => "stale-base".to_owned(),
+            BranchConflict::BarrierAdvanced { .. } => "barrier-advanced".to_owned(),
+            BranchConflict::CompetingAssertion {
+                parent_record_id,
+                branch_record_id,
+                ..
+            } => format!(
+                "competing-{}-{}",
+                parent_record_id.to_hex(),
+                branch_record_id.to_hex()
+            ),
+            BranchConflict::ConcurrentRecordEdit { record_id, .. } => {
+                format!("concurrent-{}", record_id.to_hex())
+            }
+            BranchConflict::SuppressedRecord { record_id, .. } => {
+                format!("suppressed-{}", record_id.to_hex())
+            }
+            BranchConflict::InvalidatedReference {
+                branch_record_id,
+                referenced_record_id,
+                field,
+                ..
+            } => format!(
+                "invalidated-{}-{}-{}",
+                branch_record_id.to_hex(),
+                referenced_record_id.to_hex(),
+                field
+            ),
+        }
+    }
+
+    /// Whether this conflict is a semantic data conflict that can be resolved
+    /// explicitly with a [`ConflictChoice`].
+    pub fn is_semantic(&self) -> bool {
+        matches!(
+            self,
+            BranchConflict::CompetingAssertion { .. } | BranchConflict::ConcurrentRecordEdit { .. }
+        )
+    }
+
     /// Whether this conflict represents a retention/erasure violation that can
-    /// never be overridden by any merge policy.
+    /// never be overridden by any merge policy or conflict choice.
     pub fn is_erasure_violation(&self) -> bool {
         matches!(
             self,
@@ -333,6 +376,43 @@ impl BranchConflict {
             self,
             BranchConflict::StaleBase { .. } | BranchConflict::BarrierAdvanced { .. }
         )
+    }
+}
+
+/// Explicit per-conflict resolution choice for atomic branch merges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ConflictChoice {
+    /// Keep the parent workspace's record and omit the conflicting branch
+    /// record (and branch-only records supporting only that edit).
+    KeepParent,
+    /// Promote the branch's record, updating its predecessor to parent head
+    /// for same-ID edits or retracting the competing parent assertion with an
+    /// attributed decision in the same atomic commit for distinct-ID competing
+    /// assertions.
+    TakeBranch,
+    /// Land both competing assertions as `Lifecycle::Disputed` with full
+    /// preserved provenance (valid only for `CompetingAssertion` conflicts).
+    MarkDisputed,
+}
+
+impl ConflictChoice {
+    /// Stable lowercase symbol for serialization and audit logging.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ConflictChoice::KeepParent => "keep-parent",
+            ConflictChoice::TakeBranch => "take-branch",
+            ConflictChoice::MarkDisputed => "mark-disputed",
+        }
+    }
+
+    /// Parse a canonical conflict choice symbol.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "keep-parent" => Some(ConflictChoice::KeepParent),
+            "take-branch" => Some(ConflictChoice::TakeBranch),
+            "mark-disputed" => Some(ConflictChoice::MarkDisputed),
+            _ => None,
+        }
     }
 }
 
@@ -450,6 +530,9 @@ pub enum MergeOutcome {
     /// Merge was refused fail-closed with structured conflicts.
     Conflicted(ConflictReport),
 }
+
+/// Alias for [`MergeOutcome`] used by explicit resolution merges.
+pub type BranchMergeOutcome = MergeOutcome;
 
 impl MergeOutcome {
     /// Whether the merge landed on parent.
@@ -777,6 +860,112 @@ pub(crate) fn build_disputed_assertion_draft(
     }
 }
 
+/// Policy label recorded on attributed merge-resolution decisions.
+pub(crate) const MERGE_RESOLUTION_POLICY: &str = "branch-merge-resolution/v1";
+
+/// Minimum schema version carrying `RecordKind::Decision` and `Assertion.decision`.
+const EVIDENCE_SCHEMA_VERSION: u32 = 2;
+
+/// Inputs for building an attributed `Lifecycle::Retracted` parent transition
+/// plus its backing `RecordKind::Decision` in one atomic commit.
+pub(crate) struct ParentRetractionInput<'a> {
+    pub(crate) parent: &'a mneme_core::RecordEnvelope,
+    pub(crate) decision_id: mneme_core::RecordId,
+    pub(crate) decision_revision_id: mneme_core::RevisionId,
+    pub(crate) retracted_revision_id: mneme_core::RevisionId,
+    pub(crate) actor: &'a str,
+    pub(crate) input_revision: mneme_core::WorkspaceRevisionId,
+    pub(crate) branch_name: &'a str,
+    pub(crate) replacing_branch_ids: &'a [mneme_core::RecordId],
+}
+
+/// Build the attributed retraction decision and retracted parent assertion
+/// revision emitted atomically when a distinct-ID `CompetingAssertion` is
+/// resolved with [`ConflictChoice::TakeBranch`].
+pub(crate) fn build_parent_retraction_drafts(
+    input: ParentRetractionInput<'_>,
+) -> (crate::requests::RecordDraft, crate::requests::RecordDraft) {
+    debug_assert_eq!(input.parent.kind, mneme_core::RecordKind::Assertion);
+    let rationale = format!(
+        "explicit take-branch resolution while merging branch {}",
+        input.branch_name
+    );
+    let mut decision_entries = vec![
+        (
+            mneme_core::Symbol::from("decision-kind"),
+            mneme_core::Value::symbol("retraction"),
+        ),
+        (
+            mneme_core::Symbol::from("target"),
+            mneme_core::Reference::local(input.parent.record_id, mneme_core::RecordKind::Assertion)
+                .to_value(),
+        ),
+        (
+            mneme_core::Symbol::from("actor"),
+            mneme_core::Value::string(input.actor.to_owned()),
+        ),
+        (
+            mneme_core::Symbol::from("policy"),
+            mneme_core::Value::string(MERGE_RESOLUTION_POLICY.to_owned()),
+        ),
+        (
+            mneme_core::Symbol::from("input-revision"),
+            input.input_revision.to_value(),
+        ),
+        (
+            mneme_core::Symbol::from("outcome"),
+            mneme_core::Value::symbol("retracted"),
+        ),
+        (
+            mneme_core::Symbol::from("rationale"),
+            mneme_core::Value::string(rationale),
+        ),
+        (
+            mneme_core::Symbol::from("evidence"),
+            mneme_core::Value::set([]),
+        ),
+    ];
+    if !input.replacing_branch_ids.is_empty() {
+        decision_entries.push((
+            mneme_core::Symbol::from("related"),
+            mneme_core::Value::set(input.replacing_branch_ids.iter().map(|id| {
+                mneme_core::Reference::local(*id, mneme_core::RecordKind::Assertion).to_value()
+            })),
+        ));
+    }
+    let decision = crate::requests::RecordDraft {
+        schema_version: EVIDENCE_SCHEMA_VERSION,
+        kind: mneme_core::RecordKind::Decision,
+        record_id: input.decision_id,
+        revision_id: input.decision_revision_id,
+        predecessor: None,
+        scope: input.parent.scope.clone(),
+        payload: mneme_core::Payload::new(decision_entries),
+    };
+
+    let mut assertion_payload = input.parent.payload.clone();
+    assertion_payload.set_envelope_extra_parents(std::collections::BTreeSet::new());
+    assertion_payload.insert(
+        mneme_core::Symbol::from("lifecycle"),
+        mneme_core::Value::symbol(mneme_core::Lifecycle::Retracted.symbol()),
+    );
+    assertion_payload.insert(
+        mneme_core::Symbol::from("decision"),
+        mneme_core::Reference::local(input.decision_id, mneme_core::RecordKind::Decision)
+            .to_value(),
+    );
+    let retracted_assertion = crate::requests::RecordDraft {
+        schema_version: input.parent.schema_version.max(EVIDENCE_SCHEMA_VERSION),
+        kind: mneme_core::RecordKind::Assertion,
+        record_id: input.parent.record_id,
+        revision_id: input.retracted_revision_id,
+        predecessor: Some(input.parent.revision_id),
+        scope: input.parent.scope.clone(),
+        payload: assertion_payload,
+    };
+    (decision, retracted_assertion)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -862,5 +1051,101 @@ mod tests {
             .to_value(),
         );
         assert!(competing_assertion_conflict(&bounded_parent, &disjoint_branch).is_none());
+    }
+
+    #[test]
+    fn conflict_id_and_semantic_classification_are_deterministic() {
+        let parent_id = mneme_core::RecordId::from_bytes([0x11; 16]);
+        let branch_id = mneme_core::RecordId::from_bytes([0x22; 16]);
+        let rev_a = mneme_core::RevisionId::from_bytes([0x33; 16]);
+        let rev_b = mneme_core::RevisionId::from_bytes([0x44; 16]);
+        let ws_rev = mneme_core::WorkspaceRevisionId::from_bytes([0x55; 16]);
+
+        let stale = BranchConflict::StaleBase {
+            base_revision: ws_rev,
+            base_sequence: 1,
+            current_revision: ws_rev,
+            current_sequence: 2,
+        };
+        assert_eq!(stale.conflict_id(), "stale-base");
+        assert!(!stale.is_semantic());
+
+        let barrier = BranchConflict::BarrierAdvanced {
+            base_generation: 1,
+            current_generation: 2,
+        };
+        assert_eq!(barrier.conflict_id(), "barrier-advanced");
+        assert!(!barrier.is_semantic());
+
+        let competing = BranchConflict::CompetingAssertion {
+            subject: parent_id,
+            predicate: "storage-engine".to_owned(),
+            parent_record_id: parent_id,
+            parent_revision_id: rev_a,
+            branch_record_id: branch_id,
+            branch_revision_id: rev_b,
+            parent_valid_time: mneme_core::ValidTime::Unknown,
+            branch_valid_time: mneme_core::ValidTime::Unknown,
+        };
+        assert_eq!(
+            competing.conflict_id(),
+            format!("competing-{}-{}", parent_id.to_hex(), branch_id.to_hex())
+        );
+        assert!(competing.is_semantic());
+
+        let concurrent = BranchConflict::ConcurrentRecordEdit {
+            record_id: parent_id,
+            kind: mneme_core::RecordKind::Entity,
+            base_revision_id: None,
+            parent_revision_id: rev_a,
+            branch_revision_id: rev_b,
+        };
+        assert_eq!(
+            concurrent.conflict_id(),
+            format!("concurrent-{}", parent_id.to_hex())
+        );
+        assert!(concurrent.is_semantic());
+
+        let suppressed = BranchConflict::SuppressedRecord {
+            record_id: branch_id,
+            revision_id: rev_b,
+            reason: "forgotten".to_owned(),
+        };
+        assert_eq!(
+            suppressed.conflict_id(),
+            format!("suppressed-{}", branch_id.to_hex())
+        );
+        assert!(!suppressed.is_semantic());
+        assert!(suppressed.is_erasure_violation());
+
+        let invalidated = BranchConflict::InvalidatedReference {
+            branch_record_id: branch_id,
+            branch_revision_id: rev_b,
+            referenced_record_id: parent_id,
+            field: "source".to_owned(),
+            reason: "forgotten".to_owned(),
+        };
+        assert_eq!(
+            invalidated.conflict_id(),
+            format!(
+                "invalidated-{}-{}-source",
+                branch_id.to_hex(),
+                parent_id.to_hex()
+            )
+        );
+        assert!(!invalidated.is_semantic());
+        assert!(invalidated.is_erasure_violation());
+    }
+
+    #[test]
+    fn conflict_choice_symbols_roundtrip() {
+        for choice in [
+            ConflictChoice::KeepParent,
+            ConflictChoice::TakeBranch,
+            ConflictChoice::MarkDisputed,
+        ] {
+            assert_eq!(ConflictChoice::parse(choice.as_str()), Some(choice));
+        }
+        assert_eq!(ConflictChoice::parse("unknown"), None);
     }
 }

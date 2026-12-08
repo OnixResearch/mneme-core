@@ -1723,6 +1723,7 @@ impl Workspace {
         connection.execute_batch(searchtree::MANIFEST_MAP_DDL)?;
         connection.execute_batch(planning::BASE_PUBLICATIONS_DDL)?;
         connection.execute_batch(branch::BRANCH_DDL)?;
+        branch::migrate_branch_schema(&mut connection)?;
         custody::ensure_encrypted_scopes(&connection, &root)?;
         // A restore that was interrupted before its ledger was applied leaves
         // the restore marker behind; every read checks it live in the ledger, so
