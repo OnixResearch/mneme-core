@@ -2173,6 +2173,10 @@ mod tests {
             evidence: Vec::new(),
             ancestry_roots: std::collections::BTreeSet::new(),
             media_locations: Vec::new(),
+            temporal: crate::temporal::DocumentTemporal::recorded_only(
+                mneme_core::Timestamp::from_nanos(0),
+                0,
+            ),
         };
         let original = source_binding("sha256:context-a", &document);
         assert_ne!(original, source_binding("sha256:context-b", &document));

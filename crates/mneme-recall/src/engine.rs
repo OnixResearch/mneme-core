@@ -15,10 +15,11 @@ pub const FUSION_POLICY_VERSION: &str =
 const RRF_K: f64 = 60.0;
 const VECTOR_RRF_WEIGHT_WITH_LEXICAL: f64 = 0.25;
 const SEMANTIC_RRF_WEIGHT: f64 = 1.0;
+const TEMPORAL_PROXIMITY_RRF_WEIGHT: f64 = 0.5;
 /// Smallest item text that can carry its attribution inside the context budget.
 const MIN_ITEM_BYTES: usize = 32;
-/// Longest accepted query text.
-const MAX_QUERY_BYTES: usize = 4096;
+/// Default query byte budget before budgeted long-query selection activates.
+const MAX_QUERY_BYTES: u64 = crate::budget::DEFAULT_QUERY_BUDGET_BYTES;
 /// Deterministic work bound for one recall, in charged units.
 const WORK_LIMIT: u64 = 20_000_000;
 /// Units of work charged between two clock and cancellation observations.
@@ -56,6 +57,7 @@ struct IndexKey {
     at: mneme_core::Timestamp,
     include_disputed: bool,
     include_hypothetical: bool,
+    language_hint: Option<String>,
 }
 
 /// The authorization part of a cache key.
@@ -522,10 +524,22 @@ impl<'w> Service<'w> {
         &mut self,
         request: crate::model::Request,
     ) -> crate::failure::Result<crate::model::Response> {
+        self.recall_with_options(request, crate::model::RecallOptions::default())
+            .map(|planned| planned.response)
+    }
+
+    /// Execute one recall request with explicit analyzer, temporal-planner, and
+    /// query-budget options, returning both the response and inspectable
+    /// planner/budget diagnostics.
+    pub fn recall_with_options(
+        &mut self,
+        request: crate::model::Request,
+        options: crate::model::RecallOptions,
+    ) -> crate::failure::Result<crate::model::PlannedResponse> {
         validate(&request)?;
         let mut last = None;
         for attempt in 0..RECALL_ATTEMPTS {
-            match self.recall_once(&request) {
+            match self.recall_once(&request, &options) {
                 Ok(response) => return Ok(response),
                 Err(error) => {
                     if !decide_retry(attempt, &error) {
@@ -547,7 +561,8 @@ impl<'w> Service<'w> {
     fn recall_once(
         &mut self,
         request: &crate::model::Request,
-    ) -> crate::failure::Result<crate::model::Response> {
+        options: &crate::model::RecallOptions,
+    ) -> crate::failure::Result<crate::model::PlannedResponse> {
         let started = std::time::Instant::now();
         let mut budget = WorkBudget::new(started, request);
         let generation = self.workspace.eligibility_generation()?;
@@ -557,18 +572,36 @@ impl<'w> Service<'w> {
             self.cached_generation = Some(generation);
         }
         let current_revision = self.workspace.current_revision()?;
-        match self.bounded_once(request, &mut budget, generation, current_revision) {
-            Ok(response) => Ok(response),
-            Err(AttemptFailure::Stop(stop)) => Ok(stopped_response(
-                StoppedContext {
-                    request,
-                    budget: &budget,
-                    generation,
-                    current_revision,
-                    served_revision: request.revision,
-                },
-                stop,
-            )),
+        match self.bounded_once(request, options, &mut budget, generation, current_revision) {
+            Ok(planned) => Ok(planned),
+            Err(AttemptFailure::Stop(stop)) => {
+                let budget_bytes = effective_query_budget(options);
+                let selected = crate::budget::select_query_budget_with_stats(
+                    &request.query,
+                    budget_bytes,
+                    None,
+                    options.language_hint.as_deref(),
+                );
+                Ok(crate::model::PlannedResponse {
+                    response: stopped_response(
+                        StoppedContext {
+                            request,
+                            budget: &budget,
+                            generation,
+                            current_revision,
+                            served_revision: request.revision,
+                        },
+                        stop,
+                    ),
+                    diagnostics: crate::model::RecallDiagnostics {
+                        lexical_version: options.lexical_version,
+                        query_budget: selected.metadata,
+                        temporal_plan: None,
+                        temporal_nodes_visited: None,
+                        temporal_filtered_docs: None,
+                    },
+                })
+            }
             Err(AttemptFailure::Error(error)) => Err(error),
         }
     }
@@ -576,28 +609,63 @@ impl<'w> Service<'w> {
     fn bounded_once(
         &mut self,
         request: &crate::model::Request,
+        options: &crate::model::RecallOptions,
         budget: &mut WorkBudget,
         generation: u64,
         current_revision: mneme_core::WorkspaceRevisionId,
-    ) -> AttemptResult<crate::model::Response> {
+    ) -> AttemptResult<crate::model::PlannedResponse> {
         let AttemptSetup {
             served,
             mut index,
             key,
             modes,
             is_structured_requested,
-        } = self.prepare_attempt(request, budget, generation, current_revision)?;
+        } = self.prepare_attempt(request, options, budget, generation, current_revision)?;
         let pinned = std::sync::Arc::clone(&served.pinned);
         let served_revision = pinned.view.revision();
         budget.check()?;
         self.require_generation(generation)?;
+
+        let budget_bytes = effective_query_budget(options);
+        let selected_query = crate::budget::select_query_budget_with_stats(
+            &request.query,
+            budget_bytes,
+            index.as_ref().map(|built| &built.lexical),
+            options.language_hint.as_deref(),
+        );
+        let temporal_plan = crate::temporal::plan_temporal_query(
+            &selected_query.text,
+            request.at,
+            options.temporal_constraint,
+            options.relative_temporal_policy,
+        );
+        let (allowed_docs, temporal_nodes_visited) =
+            pushdown_temporal_filter(index.as_ref(), temporal_plan.constraint.as_ref(), budget)?;
+        let temporal_filtered_docs = allowed_docs
+            .as_ref()
+            .map(|docs| reported_amount(docs.len() as u128));
+        let temporal_nodes_visited =
+            temporal_nodes_visited.map(|nodes| reported_amount(nodes as u128));
+
         let mut progress = Progress::default();
+        if let Some(disclosure) = selected_query.metadata.disclosure_reason() {
+            push_reason(&mut progress.reasons, &disclosure);
+        }
+        let query_plan = QueryPlanContext {
+            effective_query: temporal_plan.cleaned_query.as_str(),
+            query_budget: &selected_query.metadata,
+            temporal_plan: &temporal_plan,
+            allowed_docs: allowed_docs.as_deref(),
+            lexical_version: options.lexical_version,
+            language_hint: options.language_hint.as_deref(),
+        };
         self.run_modes(ModeRunContext {
             modes: &modes,
             is_structured_requested,
             pinned: &pinned,
             index: &mut index,
             request,
+            query_plan: &query_plan,
             served_revision,
             generation,
             budget,
@@ -605,6 +673,7 @@ impl<'w> Service<'w> {
         })?;
         self.require_generation(generation)?;
         let mut fused = fuse(progress.candidates.clone(), &progress.ranking);
+        apply_temporal_proximity(&mut fused, index.as_ref(), &temporal_plan);
         enrich_claims(&mut fused, &pinned.view, budget, &mut progress.reasons)?;
         let (filtered, conformal_omissions) =
             apply_conformal_filter(fused, request.calibration.as_ref());
@@ -613,6 +682,7 @@ impl<'w> Service<'w> {
             candidates: filtered,
             index: index.as_ref(),
             request,
+            excerpt_query: query_plan.effective_query,
             budget: &mut *budget,
             execution: &mut progress.execution,
             reasons: &mut progress.reasons,
@@ -628,6 +698,8 @@ impl<'w> Service<'w> {
                 served_revision,
                 current_revision,
                 generation,
+                query_budget: &selected_query.metadata,
+                temporal_plan: &temporal_plan,
             },
             progress,
             packed,
@@ -637,7 +709,17 @@ impl<'w> Service<'w> {
         if let Some(index) = index.take() {
             self.indexes.insert(key, &pinned, index);
         }
-        Ok(response)
+        let diagnostics = crate::model::RecallDiagnostics {
+            lexical_version: options.lexical_version,
+            query_budget: selected_query.metadata,
+            temporal_plan: temporal_plan.is_active().then_some(temporal_plan),
+            temporal_nodes_visited,
+            temporal_filtered_docs,
+        };
+        Ok(crate::model::PlannedResponse {
+            response,
+            diagnostics,
+        })
     }
 
     fn run_modes(&mut self, context: ModeRunContext<'_>) -> AttemptResult<()> {
@@ -647,16 +729,17 @@ impl<'w> Service<'w> {
             pinned,
             index,
             request,
+            query_plan,
             served_revision,
             generation,
             budget,
             progress,
         } = context;
         if modes.use_lexical {
-            progress.add_lexical(index.as_ref(), request, modes.fallback_lexical, budget)?;
+            progress.add_lexical(index.as_ref(), query_plan, modes.fallback_lexical, budget)?;
         }
         if modes.use_vector {
-            progress.add_vector(index.as_ref(), request, budget)?;
+            progress.add_vector(index.as_ref(), query_plan, budget)?;
         }
         if modes.use_semantic {
             let needs_lexical_fallback = progress.add_semantic(SemanticModeContext {
@@ -671,7 +754,7 @@ impl<'w> Service<'w> {
                 },
             })?;
             if needs_lexical_fallback && request.allow_fallback && !modes.use_lexical {
-                progress.add_lexical(index.as_ref(), request, true, budget)?;
+                progress.add_lexical(index.as_ref(), query_plan, true, budget)?;
             }
         }
         if modes.use_graph_ppr {
@@ -713,6 +796,7 @@ impl<'w> Service<'w> {
     fn prepare_attempt(
         &mut self,
         request: &crate::model::Request,
+        options: &crate::model::RecallOptions,
         budget: &mut WorkBudget,
         generation: u64,
         current_revision: mneme_core::WorkspaceRevisionId,
@@ -744,9 +828,16 @@ impl<'w> Service<'w> {
             at: request.at,
             include_disputed: request.include_disputed,
             include_hypothetical: request.include_hypothetical,
+            language_hint: options.language_hint.clone(),
         };
         let index = if modes.needs_index() {
-            Some(self.take_index(&key, &served.pinned, request, budget)?)
+            Some(self.take_index(
+                &key,
+                &served.pinned,
+                request,
+                options.language_hint.as_deref(),
+                budget,
+            )?)
         } else {
             None
         };
@@ -766,12 +857,19 @@ impl<'w> Service<'w> {
         key: &IndexKey,
         pinned: &std::sync::Arc<PinnedView>,
         request: &crate::model::Request,
+        language_hint: Option<&str>,
         budget: &mut WorkBudget,
     ) -> AttemptResult<crate::model::CachedIndex> {
         if let Some(index) = self.indexes.take(key, pinned) {
             return Ok(index);
         }
-        crate::lookup::build_index(&pinned.view, request, &pinned.sources, budget)
+        crate::lookup::build_index(
+            &pinned.view,
+            request,
+            &pinned.sources,
+            language_hint,
+            budget,
+        )
     }
 
     /// The pinned view for this request: a cached view when its pinned state is
@@ -1233,12 +1331,74 @@ pub(crate) fn barrier_failure(
     }
 }
 
+struct QueryPlanContext<'a> {
+    effective_query: &'a str,
+    query_budget: &'a crate::budget::QueryBudgetMetadata,
+    temporal_plan: &'a crate::temporal::TemporalPlan,
+    allowed_docs: Option<&'a [usize]>,
+    lexical_version: crate::model::LexicalVersion,
+    language_hint: Option<&'a str>,
+}
+
+fn effective_query_budget(options: &crate::model::RecallOptions) -> u64 {
+    options
+        .query_budget_bytes
+        .unwrap_or(MAX_QUERY_BYTES)
+        .clamp(1, crate::budget::HARD_MAX_QUERY_BYTES)
+}
+
+fn pushdown_temporal_filter(
+    index: Option<&crate::model::CachedIndex>,
+    constraint: Option<&crate::temporal::TemporalConstraint>,
+    budget: &mut WorkBudget,
+) -> AttemptResult<(Option<Vec<usize>>, Option<usize>)> {
+    let (Some(index), Some(constraint)) = (index, constraint) else {
+        return Ok((None, None));
+    };
+    let result = index.temporal_index.filter(constraint);
+    let charge = reported_amount(result.nodes_visited.max(1) as u128);
+    budget.charge(charge)?;
+    Ok((Some(result.doc_indices), Some(result.nodes_visited)))
+}
+
+fn apply_temporal_proximity(
+    candidates: &mut [crate::model::Candidate],
+    index: Option<&crate::model::CachedIndex>,
+    plan: &crate::temporal::TemporalPlan,
+) {
+    let (Some(index), Some((win_start, win_end))) = (index, plan.anchor_window) else {
+        return;
+    };
+    for candidate in candidates.iter_mut() {
+        let Some(document) = index.document(&candidate.id) else {
+            continue;
+        };
+        let proximity =
+            crate::temporal::temporal_proximity(&document.temporal, win_start, win_end, plan.axis);
+        let boost = TEMPORAL_PROXIMITY_RRF_WEIGHT * proximity / (RRF_K + 1.0);
+        candidate
+            .score_components
+            .insert("temporal-proximity".to_owned(), proximity);
+        candidate
+            .score_components
+            .insert("rrf-temporal".to_owned(), boost);
+        candidate.score += boost;
+    }
+    candidates.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+}
+
 struct ModeRunContext<'a> {
     modes: &'a Modes,
     is_structured_requested: bool,
     pinned: &'a PinnedView,
     index: &'a mut Option<crate::model::CachedIndex>,
     request: &'a crate::model::Request,
+    query_plan: &'a QueryPlanContext<'a>,
     served_revision: mneme_core::WorkspaceRevisionId,
     generation: u64,
     budget: &'a mut WorkBudget,
@@ -1349,14 +1509,14 @@ impl Progress {
     fn add_lexical(
         &mut self,
         index: Option<&crate::model::CachedIndex>,
-        request: &crate::model::Request,
+        query_plan: &QueryPlanContext<'_>,
         is_fallback: bool,
         budget: &mut WorkBudget,
     ) -> AttemptResult<()> {
         let index = index.ok_or_else(|| {
             crate::failure::QueryError::InvalidRequest("lexical index was not built".to_owned())
         })?;
-        let entries = lexical_rank(index, request, budget)?;
+        let entries = lexical_rank_planned(index, query_plan, budget)?;
         for (id, score) in &entries {
             budget.charge(1)?;
             let Some(document) = index.document(id) else {
@@ -1377,19 +1537,22 @@ impl Progress {
                 .map(|(id, score)| (id.clone(), *score))
                 .collect(),
         ));
+        let mut mode_reasons = Vec::new();
+        if is_fallback {
+            mode_reasons.push("lexical fallback for an unavailable requested mode".to_owned());
+        }
+        if let Some(disclosure) = query_plan.query_budget.disclosure_reason() {
+            mode_reasons.push(disclosure);
+        }
         self.mode_reports.push(crate::model::ModeReport {
             mode: crate::model::Mode::Lexical,
             status: crate::model::ModeStatus::Used,
-            index_version: Some(crate::lookup::LEXICAL_INDEX_VERSION.to_owned()),
+            index_version: Some(query_plan.lexical_version.index_version().to_owned()),
             revision: Some(index.revision),
             coverage: index.coverage.clone(),
             candidates: entries.len(),
             relation_exhaustive: None,
-            reason: if is_fallback {
-                Some("lexical fallback for an unavailable requested mode".to_owned())
-            } else {
-                None
-            },
+            reason: (!mode_reasons.is_empty()).then(|| mode_reasons.join("; ")),
             structured_work: None,
             semantic_observation: None,
         });
@@ -1399,13 +1562,13 @@ impl Progress {
     fn add_vector(
         &mut self,
         index: Option<&crate::model::CachedIndex>,
-        request: &crate::model::Request,
+        query_plan: &QueryPlanContext<'_>,
         budget: &mut WorkBudget,
     ) -> AttemptResult<()> {
         let index = index.ok_or_else(|| {
             crate::failure::QueryError::InvalidRequest("vector index was not built".to_owned())
         })?;
-        let entries = vector_rank(index, request, budget)?;
+        let entries = vector_rank_planned(index, query_plan, budget)?;
         for (id, score) in &entries {
             budget.charge(1)?;
             let Some(document) = index.document(id) else {
@@ -1801,6 +1964,8 @@ struct CompletionContext<'a> {
     served_revision: mneme_core::WorkspaceRevisionId,
     current_revision: mneme_core::WorkspaceRevisionId,
     generation: u64,
+    query_budget: &'a crate::budget::QueryBudgetMetadata,
+    temporal_plan: &'a crate::temporal::TemporalPlan,
 }
 
 fn finish_response(
@@ -1814,6 +1979,8 @@ fn finish_response(
         served_revision,
         current_revision,
         generation,
+        query_budget,
+        temporal_plan,
     } = context;
     let mut execution = progress.execution;
     let Progress {
@@ -1837,7 +2004,7 @@ fn finish_response(
         elapsed_ms: budget.elapsed_ms(),
         work_used: budget.work_used(),
     });
-    let index_versions = mode_reports
+    let mut index_versions = mode_reports
         .iter()
         .filter_map(|report| match (&report.index_version, report.status) {
             (Some(version), crate::model::ModeStatus::Used | crate::model::ModeStatus::Partial) => {
@@ -1846,6 +2013,19 @@ fn finish_response(
             _ => None,
         })
         .collect::<std::collections::BTreeMap<_, _>>();
+    if query_budget.truncated {
+        index_versions.insert("query-budget".to_owned(), query_budget.diagnostic_value());
+    }
+    if temporal_plan.is_active() {
+        index_versions.insert(
+            "temporal-index".to_owned(),
+            crate::temporal::TEMPORAL_INDEX_VERSION.to_owned(),
+        );
+        index_versions.insert(
+            "temporal-planner".to_owned(),
+            temporal_plan.explanation.clone(),
+        );
+    }
     crate::model::Response {
         context: crate::model::Context {
             schema_version: crate::INDEX_SCHEMA_VERSION,
@@ -1974,9 +2154,10 @@ fn validate(request: &crate::model::Request) -> crate::failure::Result<()> {
             "max_quote_bytes is too small for an attributed excerpt".to_owned(),
         ));
     }
-    if request.query.len() > MAX_QUERY_BYTES {
+    if reported_amount(request.query.len() as u128) > crate::budget::HARD_MAX_QUERY_BYTES {
         return Err(crate::failure::QueryError::InvalidRequest(format!(
-            "query is longer than {MAX_QUERY_BYTES} bytes"
+            "query exceeds hard {}-byte ceiling",
+            crate::budget::HARD_MAX_QUERY_BYTES
         )));
     }
     if let Some(config) = &request.graph_ppr {
@@ -2095,12 +2276,44 @@ pub(crate) fn lexical_rank(
     request: &crate::model::Request,
     budget: &mut WorkBudget,
 ) -> AttemptResult<Vec<(String, f64)>> {
+    let selected = crate::budget::select_query_budget_with_stats(
+        &request.query,
+        MAX_QUERY_BYTES,
+        Some(&index.lexical),
+        None,
+    );
+    let plan = crate::temporal::plan_temporal_query(
+        &selected.text,
+        request.at,
+        None,
+        crate::temporal::RelativeTemporalPolicy::SoftProximity,
+    );
+    let (allowed, _) = pushdown_temporal_filter(Some(index), plan.constraint.as_ref(), budget)?;
+    let query_plan = QueryPlanContext {
+        effective_query: plan.cleaned_query.as_str(),
+        query_budget: &selected.metadata,
+        temporal_plan: &plan,
+        allowed_docs: allowed.as_deref(),
+        lexical_version: crate::model::LexicalVersion::Bm25fV3,
+        language_hint: None,
+    };
+    lexical_rank_planned(index, &query_plan, budget)
+}
+
+fn lexical_rank_planned(
+    index: &crate::model::CachedIndex,
+    query_plan: &QueryPlanContext<'_>,
+    budget: &mut WorkBudget,
+) -> AttemptResult<Vec<(String, f64)>> {
     let query_terms: std::collections::BTreeSet<String> =
-        crate::lookup::lexical_terms(&request.query)
-            .into_iter()
-            .collect();
+        crate::lookup::lexical_terms_with_language(
+            query_plan.effective_query,
+            query_plan.language_hint,
+        )
+        .into_iter()
+        .collect();
     if query_terms.is_empty() {
-        return Ok(Vec::new());
+        return temporal_only_rank(index, query_plan, budget);
     }
     let weights: Vec<(&str, f64)> = query_terms
         .iter()
@@ -2112,17 +2325,95 @@ pub(crate) fn lexical_rank(
         .iter()
         .map(|(_, idf)| idf * (LEXICAL_K1 + 1.0))
         .sum();
-    let query_lower = request.query.to_lowercase();
-    let mut entries = Vec::with_capacity(index.documents.len());
-    for document in &index.documents {
+    let query_lower = query_plan.effective_query.to_lowercase();
+    let capacity = query_plan
+        .allowed_docs
+        .map_or(index.documents.len(), <[usize]>::len);
+    let mut entries = Vec::with_capacity(capacity);
+    if let Some(allowed) = query_plan.allowed_docs {
+        for doc_idx in allowed {
+            let Some(document) = index.documents.get(*doc_idx) else {
+                continue;
+            };
+            score_lexical_document(
+                index,
+                document,
+                &weights,
+                ceiling,
+                &query_lower,
+                query_plan.lexical_version,
+                budget,
+                &mut entries,
+            )?;
+        }
+    } else {
+        for document in &index.documents {
+            score_lexical_document(
+                index,
+                document,
+                &weights,
+                ceiling,
+                &query_lower,
+                query_plan.lexical_version,
+                budget,
+                &mut entries,
+            )?;
+        }
+    }
+    sort_rank(&mut entries);
+    Ok(entries)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_lexical_document(
+    index: &crate::model::CachedIndex,
+    document: &crate::model::IndexedDocument,
+    weights: &[(&str, f64)],
+    ceiling: f64,
+    query_lower: &str,
+    version: crate::model::LexicalVersion,
+    budget: &mut WorkBudget,
+    entries: &mut Vec<(String, f64)>,
+) -> AttemptResult<()> {
+    budget.charge(1)?;
+    let weighted = match version {
+        crate::model::LexicalVersion::Bm25V2 => bm25_v2(&index.lexical, document, weights),
+        crate::model::LexicalVersion::Bm25fV3 => bm25f(&index.lexical, document, weights),
+    };
+    let Some(weighted) = weighted else {
+        return Ok(());
+    };
+    let is_phrase = !query_lower.is_empty() && document.normalized.contains(query_lower);
+    // A full-query phrase scores above every weighted sum, which is below 1.
+    let score = weighted / ceiling + if is_phrase { 1.0 } else { 0.0 };
+    entries.push((document.id.clone(), score));
+    Ok(())
+}
+
+fn temporal_only_rank(
+    index: &crate::model::CachedIndex,
+    query_plan: &QueryPlanContext<'_>,
+    budget: &mut WorkBudget,
+) -> AttemptResult<Vec<(String, f64)>> {
+    let (Some(allowed), Some((win_start, win_end))) = (
+        query_plan.allowed_docs,
+        query_plan.temporal_plan.anchor_window,
+    ) else {
+        return Ok(Vec::new());
+    };
+    let mut entries = Vec::with_capacity(allowed.len());
+    for doc_idx in allowed {
         budget.charge(1)?;
-        let Some(weighted) = bm25f(&index.lexical, document, &weights) else {
+        let Some(document) = index.documents.get(*doc_idx) else {
             continue;
         };
-        let is_phrase = !query_lower.is_empty() && document.normalized.contains(&query_lower);
-        // A full-query phrase scores above every weighted sum, which is below 1.
-        let score = weighted / ceiling + if is_phrase { 1.0 } else { 0.0 };
-        entries.push((document.id.clone(), score));
+        let prox = crate::temporal::temporal_proximity(
+            &document.temporal,
+            win_start,
+            win_end,
+            query_plan.temporal_plan.axis,
+        );
+        entries.push((document.id.clone(), prox.max(0.01)));
     }
     sort_rank(&mut entries);
     Ok(entries)
@@ -2130,6 +2421,30 @@ pub(crate) fn lexical_rank(
 
 /// BM25F term-frequency saturation for lexical ranking.
 const LEXICAL_K1: f64 = 1.2;
+/// Flat BM25 length normalisation for `mneme-lexical-bm25-v2`.
+const BM25_V2_B: f64 = 0.75;
+
+/// Legacy flat single-field BM25 (`mneme-lexical-bm25-v2`) treating all fields
+/// uniformly with `b = 0.75`.
+fn bm25_v2(
+    statistics: &crate::model::LexicalStatistics,
+    document: &crate::model::IndexedDocument,
+    weights: &[(&str, f64)],
+) -> Option<f64> {
+    let denominator = 1.0 - BM25_V2_B + BM25_V2_B * statistics.relative_total_length(document);
+    let norm_denom = if denominator > 0.0 { denominator } else { 1.0 };
+    let mut sum = 0.0;
+    let mut is_matched = false;
+    for (term, idf) in weights {
+        let count = document.total_term_count(term);
+        if count > 0 {
+            let tf = f64::from(count);
+            sum += idf * tf * (LEXICAL_K1 + 1.0) / (tf + LEXICAL_K1 * norm_denom);
+            is_matched = true;
+        }
+    }
+    is_matched.then_some(sum)
+}
 
 /// Pre-saturation BM25F sum of the query terms a document contains, or nothing
 /// when it contains none of them.
@@ -2171,12 +2486,12 @@ fn bm25f(
     is_matched.then_some(sum)
 }
 
-fn vector_rank(
+fn vector_rank_planned(
     index: &crate::model::CachedIndex,
-    request: &crate::model::Request,
+    query_plan: &QueryPlanContext<'_>,
     budget: &mut WorkBudget,
 ) -> AttemptResult<Vec<(String, f64)>> {
-    let query_vector = crate::lookup::trigram_counts(&request.query.to_lowercase());
+    let query_vector = crate::lookup::trigram_counts(&query_plan.effective_query.to_lowercase());
     if query_vector.is_empty() {
         return Ok(Vec::new());
     }
@@ -2188,29 +2503,52 @@ fn vector_rank(
     if query_norm == 0.0 {
         return Ok(Vec::new());
     }
-    let mut entries = Vec::with_capacity(index.documents.len());
-    for document in &index.documents {
-        budget.charge(1)?;
-        if document.trigram_norm == 0.0 {
-            continue;
+    let capacity = query_plan
+        .allowed_docs
+        .map_or(index.documents.len(), <[usize]>::len);
+    let mut entries = Vec::with_capacity(capacity);
+    if let Some(allowed) = query_plan.allowed_docs {
+        for doc_idx in allowed {
+            let Some(document) = index.documents.get(*doc_idx) else {
+                continue;
+            };
+            score_vector_document(document, &query_vector, query_norm, budget, &mut entries)?;
         }
-        let dot = query_vector
-            .iter()
-            .filter_map(|(hash, count)| {
-                document
-                    .trigrams
-                    .get(hash)
-                    .map(|document_count| f64::from(*count) * f64::from(*document_count))
-            })
-            .sum::<f64>();
-        if dot == 0.0 {
-            continue;
+    } else {
+        for document in &index.documents {
+            score_vector_document(document, &query_vector, query_norm, budget, &mut entries)?;
         }
-        let score = dot / (query_norm * document.trigram_norm);
-        entries.push((document.id.clone(), score));
     }
     sort_rank(&mut entries);
     Ok(entries)
+}
+
+fn score_vector_document(
+    document: &crate::model::IndexedDocument,
+    query_vector: &std::collections::BTreeMap<u64, u32>,
+    query_norm: f64,
+    budget: &mut WorkBudget,
+    entries: &mut Vec<(String, f64)>,
+) -> AttemptResult<()> {
+    budget.charge(1)?;
+    if document.trigram_norm == 0.0 {
+        return Ok(());
+    }
+    let dot = query_vector
+        .iter()
+        .filter_map(|(hash, count)| {
+            document
+                .trigrams
+                .get(hash)
+                .map(|document_count| f64::from(*count) * f64::from(*document_count))
+        })
+        .sum::<f64>();
+    if dot == 0.0 {
+        return Ok(());
+    }
+    let score = dot / (query_norm * document.trigram_norm);
+    entries.push((document.id.clone(), score));
+    Ok(())
 }
 
 fn sort_rank(entries: &mut [(String, f64)]) {
@@ -2480,6 +2818,7 @@ struct PackInputs<'a> {
     candidates: Vec<crate::model::Candidate>,
     index: Option<&'a crate::model::CachedIndex>,
     request: &'a crate::model::Request,
+    excerpt_query: &'a str,
     budget: &'a mut WorkBudget,
     execution: &'a mut crate::model::Execution,
     reasons: &'a mut Vec<String>,
@@ -2490,6 +2829,7 @@ fn pack(inputs: PackInputs<'_>) -> Packed {
         candidates,
         index,
         request,
+        excerpt_query,
         budget,
         execution,
         reasons,
@@ -2504,6 +2844,7 @@ fn pack(inputs: PackInputs<'_>) -> Packed {
     {
         let mut context = CandidatePackingContext {
             request,
+            excerpt_query,
             index,
             budget,
             packed: &mut packed,
@@ -2562,6 +2903,7 @@ fn order_by_independence(values: Vec<crate::model::Candidate>) -> Vec<crate::mod
 
 struct CandidatePackingContext<'a> {
     request: &'a crate::model::Request,
+    excerpt_query: &'a str,
     index: Option<&'a crate::model::CachedIndex>,
     budget: &'a mut WorkBudget,
     packed: &'a mut PackedCandidates,
@@ -2652,7 +2994,7 @@ fn fill_quote(
         omit_candidate(candidate, stop.omission(), context.packed);
         return None;
     }
-    let Some(excerpt) = crate::lookup::source_excerpt(&document.text, &context.request.query, cap)
+    let Some(excerpt) = crate::lookup::source_excerpt(&document.text, context.excerpt_query, cap)
     else {
         omit_candidate(candidate, "quote-unavailable", context.packed);
         return None;
