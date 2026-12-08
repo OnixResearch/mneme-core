@@ -58,6 +58,59 @@ impl SourceRow {
             digest,
         }))
     }
+
+    /// The columns the row stores after its record and revision ids.
+    pub(super) fn columns(&self) -> SourceColumns {
+        SourceColumns {
+            scope: self.scope.clone(),
+            path: self.binding.as_ref().map(|(path, _)| path.clone()),
+            entity: self
+                .binding
+                .as_ref()
+                .map(|(_, entity)| entity.as_bytes().to_vec()),
+            digest: self.digest.map(|digest| digest.as_bytes().to_vec()),
+            algorithm: self
+                .digest
+                .map(|digest| digest.algorithm().symbol().to_owned()),
+        }
+    }
+}
+
+/// The stored columns of one `merkle_source_index` row after its key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SourceColumns {
+    pub(super) scope: String,
+    pub(super) path: Option<String>,
+    pub(super) entity: Option<Vec<u8>>,
+    pub(super) digest: Option<Vec<u8>>,
+    pub(super) algorithm: Option<String>,
+}
+
+/// Drop the source facts of every revision a `Forgotten` suppression names, in
+/// the transaction that records the suppression, so a forgotten source's path,
+/// entity binding and digest never outlive the forget.
+pub(super) fn forget_source_facts(
+    transaction: &rusqlite::Transaction<'_>,
+    suppressions: &[crate::lifecycle::RetentionSuppression],
+) -> crate::error::Result<()> {
+    let mut identity =
+        transaction.prepare_cached("DELETE FROM merkle_source_index WHERE record_id = ?1")?;
+    let mut revision = transaction.prepare_cached(
+        "DELETE FROM merkle_source_index WHERE record_id = ?1 AND revision_id = ?2",
+    )?;
+    for suppression in suppressions {
+        if suppression.mode != crate::lifecycle::SuppressionMode::Forgotten {
+            continue;
+        }
+        let target = suppression.target.as_bytes().as_slice();
+        match suppression.revision {
+            None => identity.execute(rusqlite::params![target])?,
+            Some(revision_id) => {
+                revision.execute(rusqlite::params![target, revision_id.as_bytes().as_slice()])?
+            }
+        };
+    }
+    Ok(())
 }
 
 /// Everything a prepared commit writes beyond its own record and blob rows.
@@ -212,6 +265,48 @@ fn open_revisions(
         .collect()
 }
 
+/// The open revisions of one record at the head, after requiring membership
+/// and the record map to name the same revisions.
+///
+/// The kind the validation base uses is the one the authenticated record map
+/// names; the unauthenticated records table must agree with it.
+fn mapped_open_revisions(
+    connection: &rusqlite::Connection,
+    records: &mut super::searchtree::MapTree<'_>,
+    head: &HeadMaps,
+    record_id: mneme_core::RecordId,
+) -> crate::error::Result<Vec<OpenRevision>> {
+    let revision = head.row.revision;
+    let open = open_revisions(connection, record_id, revision)?;
+    let mapped = records
+        .get(
+            head.roots.record_map_root,
+            &super::manifestv2::record_key(record_id),
+        )?
+        .map(|entry| super::manifestv2::RecordMapEntry::from_payload(&entry.payload))
+        .transpose()
+        .map_err(|reason| crate::error::Failure::Integrity { revision, reason })?;
+    let (mapped_kind, mapped_revisions): (
+        Option<mneme_core::RecordKind>,
+        std::collections::BTreeSet<mneme_core::RevisionId>,
+    ) = mapped.map_or_else(Default::default, |entry| {
+        (Some(entry.kind), entry.revisions.into_keys().collect())
+    });
+    let open_ids: std::collections::BTreeSet<mneme_core::RevisionId> =
+        open.iter().map(|open| open.revision_id).collect();
+    let reason = if mapped_revisions != open_ids {
+        "the record map does not match the head's membership"
+    } else if open.iter().any(|open| Some(open.kind) != mapped_kind) {
+        "the records table names another kind than the record map"
+    } else {
+        return Ok(open);
+    };
+    Err(crate::error::Failure::Integrity {
+        revision,
+        reason: reason.to_owned(),
+    })
+}
+
 /// The retained revisions of one record committed at or before `sequence`.
 fn known_revisions(
     connection: &rusqlite::Connection,
@@ -359,7 +454,37 @@ pub(super) struct HeadMaps {
     pub(super) roots: crate::catalog::ManifestMapRoots,
 }
 
+/// Whether the ledger marks its maps and source facts current for its head,
+/// so that the next commit validates against the source facts.
+pub(super) fn is_source_index_current(
+    connection: &rusqlite::Connection,
+) -> crate::error::Result<bool> {
+    if !super::table_exists(connection, "merkle_source_index")? {
+        return Ok(false);
+    }
+    let marker = super::meta_blob_optional(connection, super::manifestv2::META_MAP_HEAD)?;
+    let head = super::meta_blob_optional(connection, super::META_CURRENT_SEQUENCE)?;
+    Ok(marker.is_some() && marker == head)
+}
+
 impl super::Workspace {
+    /// Drop the source facts and the marker that makes them current, so the
+    /// next commit takes the full path and rebuilds them, and both maps, from
+    /// its verified base snapshot.
+    pub(super) fn reset_source_index(&mut self) -> crate::error::Result<()> {
+        let transaction = self
+            .connection
+            .get_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute("DELETE FROM merkle_source_index", [])?;
+        transaction.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            rusqlite::params![super::manifestv2::META_MAP_HEAD],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     /// The head's maps, when they and the source facts are current for it.
     pub(super) fn incremental_head(
         &self,
@@ -401,30 +526,11 @@ impl super::Workspace {
         let mut records = super::manifestv2::record_tree(&transaction, revision);
         let no_parents = std::collections::BTreeSet::new();
         for record_id in touched_records(command) {
-            let open = open_revisions(&transaction, record_id, revision)?;
-            let mapped = records
-                .get(
-                    head.roots.record_map_root,
-                    &super::manifestv2::record_key(record_id),
-                )?
-                .map(|entry| super::manifestv2::RecordMapEntry::from_payload(&entry.payload))
-                .transpose()
-                .map_err(|reason| crate::error::Failure::Integrity { revision, reason })?;
-            let mapped_revisions: std::collections::BTreeSet<mneme_core::RevisionId> = mapped
-                .map(|entry| entry.revisions.into_keys().collect())
-                .unwrap_or_default();
-            let open_revisions: std::collections::BTreeSet<mneme_core::RevisionId> =
-                open.iter().map(|open| open.revision_id).collect();
-            if mapped_revisions != open_revisions {
-                return Err(crate::error::Failure::Integrity {
-                    revision,
-                    reason: "the record map does not match the head's membership".to_owned(),
-                });
-            }
-            let visible: Vec<OpenRevision> = open
-                .into_iter()
-                .filter(|open| !forgotten.matches(record_id, open.revision_id))
-                .collect();
+            let visible: Vec<OpenRevision> =
+                mapped_open_revisions(&transaction, &mut records, head, record_id)?
+                    .into_iter()
+                    .filter(|open| !forgotten.matches(record_id, open.revision_id))
+                    .collect();
             for open in &visible {
                 index.add_frontier_revision(record_id, open.kind, open.revision_id, &no_parents);
             }
@@ -867,10 +973,12 @@ struct BlobJournal {
     removed: std::collections::BTreeSet<mneme_core::ContentDigest>,
 }
 
-/// Apply reference-count changes and publication flags to the blob map.
+/// Apply reference-count changes and this commit's publications to the blob
+/// map.
 ///
 /// The digests touched are those whose count changes, those this commit
-/// publishes, and those the base revision published, whose flag clears.
+/// publishes, and those the base revision published: only those can hold a
+/// zero count, which a digest keeps only while a publication requires it.
 fn apply_blobs(
     store: &mut super::searchtree::MapTree<'_>,
     root: super::searchtree::NodeDigest,
@@ -911,12 +1019,9 @@ fn apply_blobs(
             .ok_or(crate::error::Failure::ValueOutOfRange(
                 "blob reference count",
             ))?;
-        let next = super::manifestv2::BlobMapEntry {
-            digest,
-            refs,
-            is_published: is_published.contains(&bytes),
-        };
-        journal.root = match (prior, next.is_required()) {
+        let next = super::manifestv2::BlobMapEntry { digest, refs };
+        let is_required = refs > 0 || is_published.contains(&bytes);
+        journal.root = match (prior, is_required) {
             (Some(_), false) => {
                 journal.removed.insert(digest);
                 store

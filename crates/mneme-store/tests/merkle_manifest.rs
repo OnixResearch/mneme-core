@@ -424,3 +424,297 @@ fn a_flat_v1_workspace_reads_verifies_and_migrates_on_its_next_commit() {
     assert!(report.is_healthy(), "{:?}", report.issues);
     assert!(report.revisions_verified >= 5);
 }
+
+/// Drop the marker that makes the maps current, so the next commit takes the
+/// full path and builds both maps from its complete record set.
+fn force_full_build(root: &std::path::Path) {
+    ledger(root)
+        .execute("DELETE FROM meta WHERE key = 'manifest_map_head'", [])
+        .expect("drop the map marker");
+}
+
+/// Commit the fixture, then `batches` in turn, each on the incremental path or,
+/// when `is_full`, on the full path; returns the head's roots.
+fn roots_after(
+    batches: &[Vec<mneme_store::RecordDraft>],
+    is_full: bool,
+) -> mneme_store::ManifestMapRoots {
+    let temp = tempfile::tempdir().expect("temp");
+    let mut workspace =
+        mneme_store::Workspace::create(temp.path(), common::config(1_000)).expect("create");
+    let genesis = workspace.current_revision().expect("genesis");
+    workspace
+        .commit(common::fixture_command(genesis, "fixture"))
+        .expect("fixture");
+    for (index, batch) in batches.iter().enumerate() {
+        if is_full {
+            force_full_build(temp.path());
+        }
+        let trace = workspace.read_trace();
+        commit(&mut workspace, &format!("batch-{index}"), batch.clone());
+        assert_eq!(
+            workspace.read_trace().snapshot_builds > trace.snapshot_builds,
+            is_full,
+            "batch {index} took the intended path"
+        );
+    }
+    drop(workspace);
+    let report =
+        mneme_store::verify_workspace(temp.path(), mneme_store::VerifyMode::Full).expect("verify");
+    assert!(report.is_healthy(), "{:?}", report.issues);
+    let workspace = common::open(temp.path(), 2_000);
+    head_roots(&workspace)
+}
+
+#[test]
+fn incremental_commits_in_any_order_reach_the_roots_of_a_full_build() {
+    let entities: Vec<mneme_store::RecordDraft> = (0..48).map(|index| entity(index, 0)).collect();
+    let updates: Vec<mneme_store::RecordDraft> =
+        (0..48).step_by(5).map(|index| entity(index, 1)).collect();
+    let single = roots_after(&[entities.clone(), updates.clone()], true);
+    for order in orders(entities.len()) {
+        let ordered: Vec<mneme_store::RecordDraft> =
+            order.iter().map(|at| entities[*at].clone()).collect();
+        let mut reordered_updates = updates.clone();
+        let shift = order[0]
+            .checked_rem(updates.len())
+            .expect("a nonempty update batch");
+        reordered_updates.rotate_left(shift);
+        assert_eq!(
+            roots_after(&[ordered.clone(), reordered_updates.clone()], false),
+            single,
+            "one incremental batch in order {order:?}"
+        );
+        let mut chunks: Vec<Vec<mneme_store::RecordDraft>> =
+            ordered.chunks(11).map(<[_]>::to_vec).collect();
+        chunks.push(reordered_updates);
+        assert_eq!(
+            roots_after(&chunks, false),
+            roots_after(&chunks, true),
+            "chunked commits in order {order:?}"
+        );
+    }
+}
+
+#[test]
+fn publishing_an_already_required_source_leaves_the_blob_map_root_unchanged() {
+    let roots = |is_published: bool| {
+        let temp = tempfile::tempdir().expect("temp");
+        let mut workspace =
+            mneme_store::Workspace::create(temp.path(), common::config(1_000)).expect("create");
+        let genesis = workspace.current_revision().expect("genesis");
+        workspace
+            .commit(common::fixture_command(genesis, "fixture"))
+            .expect("fixture");
+        let mut command = common::publication_command(
+            workspace.current_revision().expect("base"),
+            &common::scope(),
+            "entities",
+            "published/project.adoc",
+            mneme_core::fixtures::SOURCE_TEXT.as_bytes(),
+        );
+        command.records = vec![entity(1, 0), entity(2, 0)];
+        if !is_published {
+            command.publications.clear();
+        }
+        workspace.commit(command).expect("entities");
+        let published = head_roots(&workspace);
+        commit(&mut workspace, "after", vec![entity(3, 0)]);
+        drop(workspace);
+        let report = mneme_store::verify_workspace(temp.path(), mneme_store::VerifyMode::Full)
+            .expect("verify");
+        assert!(report.is_healthy(), "{:?}", report.issues);
+        let workspace = common::open(temp.path(), 2_000);
+        (published, head_roots(&workspace))
+    };
+    assert_eq!(
+        roots(true),
+        roots(false),
+        "the same record and required blob sets have one pair of roots"
+    );
+}
+
+fn source_index_issues(root: &std::path::Path) -> usize {
+    mneme_store::verify_workspace(root, mneme_store::VerifyMode::Full)
+        .expect("verify runs")
+        .issues
+        .iter()
+        .filter(|issue| issue.kind == mneme_store::IssueKind::SourceIndexMismatch)
+        .count()
+}
+
+fn scrub(workspace: &mut mneme_store::Workspace) -> mneme_store::ScrubReport {
+    workspace
+        .scrub_workspace(&mneme_store::ScrubControl::new(), &mut |_| {})
+        .expect("scrub runs")
+        .into_report()
+        .expect("an uncancelled scrub completes")
+}
+
+fn source_index_rows(root: &std::path::Path) -> i64 {
+    ledger(root)
+        .query_row("SELECT COUNT(*) FROM merkle_source_index", [], |row| {
+            row.get(0)
+        })
+        .expect("source rows")
+}
+
+#[test]
+fn a_deleted_or_forged_source_fact_fails_verification_and_scrub_drops_the_facts() {
+    let forged_digest = mneme_core::ContentDigest::of_source_bytes(b"never committed");
+    let scope = common::scope().to_string();
+    for tamper in [
+        "DELETE FROM merkle_source_index WHERE path = 'project.adoc'".to_owned(),
+        format!(
+            "INSERT INTO merkle_source_index
+                 (record_id, revision_id, scope, path, entity, digest, algorithm)
+             VALUES (zeroblob(16), zeroblob(16), '{scope}', NULL, NULL, X'{}', '{}')",
+            forged_digest.to_hex(),
+            forged_digest.algorithm().symbol()
+        ),
+    ] {
+        let temp = tempfile::tempdir().expect("temp");
+        let mut workspace = small_vault(temp.path());
+        assert_eq!(source_index_issues(temp.path()), 0, "the vault verifies");
+        let rows = source_index_rows(temp.path());
+        assert!(rows > 0, "the fixture source binds project.adoc");
+        assert_eq!(ledger(temp.path()).execute(&tamper, []).expect("tamper"), 1);
+        assert_eq!(
+            source_index_issues(temp.path()),
+            1,
+            "verify finds: {tamper}"
+        );
+
+        let report = scrub(&mut workspace);
+        assert!(!report.verify.is_healthy(), "scrub finds: {tamper}");
+        assert!(
+            report
+                .verify
+                .issues
+                .iter()
+                .all(|issue| issue.kind == mneme_store::IssueKind::SourceIndexMismatch),
+            "{:?}",
+            report.verify.issues
+        );
+        assert!(report.is_source_index_repaired);
+        assert!(!report.is_projection_repaired);
+        assert_eq!(source_index_rows(temp.path()), 0, "the facts were dropped");
+        assert!(
+            mneme_store::verify_workspace(temp.path(), mneme_store::VerifyMode::Full)
+                .expect("verify")
+                .is_healthy(),
+            "facts that are no longer current decide nothing"
+        );
+
+        let trace = workspace.read_trace();
+        commit(&mut workspace, "rebuild", vec![entity(41, 0)]);
+        assert!(
+            workspace.read_trace().snapshot_builds > trace.snapshot_builds,
+            "the next commit rebuilds from its verified base"
+        );
+        assert_eq!(source_index_rows(temp.path()), rows, "{tamper}");
+        assert_eq!(source_index_issues(temp.path()), 0, "{tamper}");
+    }
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    let mut pending = vec![(from.to_path_buf(), to.to_path_buf())];
+    while let Some((source, target)) = pending.pop() {
+        std::fs::create_dir_all(&target).expect("mkdir");
+        for entry in std::fs::read_dir(&source).expect("read dir") {
+            let entry = entry.expect("entry");
+            let path = target.join(entry.file_name());
+            if entry.file_type().expect("type").is_dir() {
+                pending.push((entry.path(), path));
+            } else {
+                std::fs::copy(entry.path(), path).expect("copy");
+            }
+        }
+    }
+}
+
+/// The source-fact rows naming `record`, `path` or `digest`.
+fn facts_naming(
+    root: &std::path::Path,
+    record: mneme_core::RecordId,
+    path: &str,
+    digest: mneme_core::ContentDigest,
+) -> i64 {
+    ledger(root)
+        .query_row(
+            "SELECT COUNT(*) FROM merkle_source_index
+             WHERE record_id = ?1 OR path = ?2 OR digest = ?3",
+            rusqlite::params![
+                record.as_bytes().as_slice(),
+                path,
+                digest.as_bytes().as_slice()
+            ],
+            |row| row.get(0),
+        )
+        .expect("source rows")
+}
+
+#[test]
+fn forgetting_a_source_drops_its_path_binding_and_digest_from_the_source_facts() {
+    const PATH: &str = "medical/diagnosis.adoc";
+    const BYTES: &[u8] = b"= Diagnosis\n\nPrivate.\n";
+    let record = mneme_core::RecordId::from_bytes([0x5d; 16]);
+    let digest = mneme_core::ContentDigest::of_source_bytes(BYTES);
+    let temp = tempfile::tempdir().expect("temp");
+    let restored = tempfile::tempdir().expect("restored");
+    let mut workspace = small_vault(temp.path());
+    let base = workspace.current_revision().expect("base");
+    workspace
+        .commit(common::record_command(
+            base,
+            &common::scope(),
+            "diagnosis",
+            vec![common::retained_source_record(
+                record,
+                mneme_core::RevisionId::from_bytes([0x5e; 16]),
+                &common::scope(),
+                BYTES,
+                Some(PATH),
+            )],
+            vec![common::source_blob(BYTES)],
+            Vec::new(),
+        ))
+        .expect("commit the source");
+    assert_eq!(facts_naming(temp.path(), record, PATH, digest), 1);
+    copy_tree(temp.path(), restored.path());
+
+    let generation = workspace.eligibility_generation().expect("generation");
+    let base = workspace.current_revision().expect("base");
+    workspace
+        .commit(common::audit_barrier_command(
+            base,
+            "forget",
+            common::forget_content_barrier(record, BYTES, generation + 1, "forget-diagnosis"),
+        ))
+        .expect("forget");
+    assert_eq!(
+        facts_naming(temp.path(), record, PATH, digest),
+        0,
+        "the forgetting commit drops the facts"
+    );
+    assert_eq!(source_index_issues(temp.path()), 0);
+    let suppression = workspace
+        .export_suppression_ledger()
+        .expect("export the suppression ledger");
+    commit(&mut workspace, "after", vec![entity(41, 0)]);
+    assert_eq!(facts_naming(temp.path(), record, PATH, digest), 0);
+    drop(workspace);
+
+    let mut copy = mneme_store::Workspace::open_restored(restored.path(), common::config(3_000))
+        .expect("open the restored copy");
+    assert_eq!(facts_naming(restored.path(), record, PATH, digest), 1);
+    copy.apply_restore_suppression_ledger(&suppression)
+        .expect("apply the ledger");
+    assert_eq!(
+        facts_naming(restored.path(), record, PATH, digest),
+        0,
+        "applying the ledger drops the facts"
+    );
+    drop(copy);
+    assert_eq!(source_index_issues(restored.path()), 0);
+}

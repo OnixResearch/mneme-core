@@ -493,22 +493,38 @@ impl<'c> MapTree<'c> {
     }
 
     /// Make `sub`, a subtree at `level`, a root: drop levels that hold no key.
+    ///
+    /// Every stored node on the way is verified at the place it holds before
+    /// its entries are inspected or its child followed: `sub` as a root, and
+    /// each node below it as the only child of the entry-less node above, one
+    /// level down and unbounded.
     fn close_root(
         &mut self,
         mut level: u32,
         mut sub: Option<NodeDigest>,
     ) -> crate::error::Result<NodeDigest> {
+        let mut place = Place::root(level);
         for _ in 0..MAX_WALK_DEPTH {
             let Some(digest) = sub else {
                 return self.empty_root();
             };
-            let (_, node, is_pending) = self.fetch(digest)?;
+            let (recomputed, node, is_pending) = self.fetch(digest)?;
+            if !is_pending {
+                self.verify_at(digest, recomputed, &node, place)?;
+            }
             if !node.entries.is_empty() || level == 0 {
-                if !is_pending {
-                    self.node_at(digest, Place::root(level))?;
+                // A node promoted from below must also be canonical as a root.
+                if !is_pending && place.parent.is_some() {
+                    self.verify_at(digest, recomputed, &node, Place::root(level))?;
                 }
                 return Ok(digest);
             }
+            place = Place {
+                level: level.saturating_sub(1),
+                parent: Some(level),
+                low: None,
+                high: None,
+            };
             sub = node.right();
             level = level.saturating_sub(1);
         }
@@ -1335,5 +1351,57 @@ mod tests {
             .entries(digest)
             .expect_err("misordered keys");
         assert!(error.to_string().contains("not canonical"), "{error}");
+    }
+
+    #[test]
+    fn removing_the_top_key_verifies_the_wrapper_it_promotes_to_root() {
+        let connection = ledger();
+        let mut top = [0x80_u8; super::DIGEST_LEN];
+        top[30] = 0x11;
+        top[31] = 0;
+        let below = [0x11_u8; super::DIGEST_LEN];
+        let unrelated = [0x22_u8; super::DIGEST_LEN];
+        assert_eq!(super::key_level(&top), 2);
+        assert_eq!(super::key_level(&below), 0);
+        let mut map = open_tree(&connection);
+        let root = map.build(&[entry(below, 0), entry(top, 0)]).expect("build");
+        persist(&connection, map, root);
+        let mut other = open_tree(&connection);
+        let leaf = other.build(&[entry(unrelated, 0)]).expect("build leaf");
+        persist(&connection, other, leaf);
+
+        let mut reader = open_tree(&connection);
+        let (_, node, _) = reader.fetch(root).expect("root");
+        assert_eq!((node.level, node.entries.len()), (2, 1));
+        let wrapper = node.child(0).expect("the gap below the top key");
+        let (_, wrapped, _) = reader.fetch(wrapper).expect("wrapper");
+        assert_eq!((wrapped.level, wrapped.entries.len()), (1, 0));
+        let (rest, removed) = open_tree(&connection)
+            .remove(root, &top)
+            .expect("the untouched map drops its top key");
+        assert!(removed.is_some());
+        assert!(
+            open_tree(&connection)
+                .get(rest, &below)
+                .expect("lookup")
+                .is_some()
+        );
+
+        let forged = reader
+            .encode(&super::Node::wrapping(1, Some(leaf)))
+            .expect("encode");
+        connection
+            .execute(
+                "UPDATE merkle_map_nodes SET body = ?1 WHERE digest = ?2",
+                rusqlite::params![forged, wrapper.as_slice()],
+            )
+            .expect("rewrite the wrapper");
+        let error = open_tree(&connection)
+            .remove(root, &top)
+            .expect_err("a rewritten wrapper is never promoted to the root");
+        assert!(
+            error.to_string().contains("does not match the digest"),
+            "{error}"
+        );
     }
 }

@@ -87,6 +87,10 @@ pub enum IssueKind {
     /// SQLite metadata projection (`entities`, `relations`, `documents`)
     /// disagrees with the active non-forgotten head records.
     ProjectionMismatch,
+    /// The source facts commits validate against (`merkle_source_index`) are
+    /// marked current but disagree with the active non-forgotten head source
+    /// revisions: a row is missing, extra, or holds other facts.
+    SourceIndexMismatch,
 }
 
 impl IssueKind {
@@ -106,7 +110,17 @@ impl IssueKind {
             IssueKind::ManifestMismatch => "manifest-mismatch",
             IssueKind::CorruptOutboard => "corrupt-outboard",
             IssueKind::ProjectionMismatch => "projection-mismatch",
+            IssueKind::SourceIndexMismatch => "source-index-mismatch",
         }
+    }
+
+    /// Whether the finding concerns a derived index a scrub rebuilds rather
+    /// than ledger or payload data.
+    const fn is_derived(self) -> bool {
+        matches!(
+            self,
+            IssueKind::ProjectionMismatch | IssueKind::SourceIndexMismatch
+        )
     }
 }
 
@@ -224,9 +238,13 @@ pub struct ScrubReport {
     pub affected_digests: Vec<String>,
     /// Record identities that reference a damaged blob, sorted.
     pub affected_records: Vec<String>,
-    /// Whether the derived metadata projection was the only damage and was
-    /// rebuilt from verified records.
+    /// Whether the derived indexes were the only damage and the metadata
+    /// projection was rebuilt from verified records.
     pub is_projection_repaired: bool,
+    /// Whether mismatched source facts were dropped, with the marker that
+    /// makes them current, so the next commit rebuilds them from its verified
+    /// base instead of validating against them.
+    pub is_source_index_repaired: bool,
 }
 
 /// How one scrub ended.
@@ -302,8 +320,8 @@ pub(super) struct ScrubHooks<'a> {
     pub(super) control: &'a ScrubControl,
     /// Called once per checked blob.
     pub(super) progress: &'a mut dyn FnMut(ScrubProgress),
-    /// Called once, as soon as the first damage other than a metadata
-    /// projection mismatch is found and before any further progress report.
+    /// Called once, as soon as the first damage other than a derived index
+    /// mismatch is found and before any further progress report.
     pub(super) on_damage: &'a mut dyn FnMut(),
 }
 
@@ -442,13 +460,14 @@ struct Scrub<'a> {
 impl Scrub<'_> {
     /// Run every check; `false` when the scrub was cancelled before the end.
     fn run(&mut self) -> crate::error::Result<bool> {
-        let phases: [fn(&mut Self) -> crate::error::Result<()>; 9] = [
+        let phases: [fn(&mut Self) -> crate::error::Result<()>; 10] = [
             Self::load_digests,
             Self::load_purged_blobs,
             Self::check_records,
             Self::check_blobs,
             Self::check_source_references,
             Self::check_metadata_projection,
+            Self::check_source_index,
             |scrub| scrub.check_revisions().map(|_| ()),
             Self::check_journal_digests,
             Self::find_orphans,
@@ -1354,6 +1373,121 @@ impl Scrub<'_> {
         mneme_core::RecordEnvelope::from_value(&value).ok()
     }
 
+    /// Check 2d: the source facts the next commit validates its sources
+    /// against are exactly the facts of the active, non-forgotten head source
+    /// revisions.
+    ///
+    /// Only facts the ledger marks current for the head decide admission; a
+    /// head without that marker sends the next commit down the full path,
+    /// which rebuilds them. A revision whose envelope the scrub did not verify
+    /// (quick mode, or a damaged record blob reported elsewhere) only requires
+    /// its row, if any, to name an active source revision.
+    fn check_source_index(&mut self) -> crate::error::Result<()> {
+        if !super::planning::is_source_index_current(self.connection)? {
+            return Ok(());
+        }
+        let expected = self.expected_source_facts()?;
+        let mut statement = self.connection.prepare(
+            "SELECT record_id, revision_id, scope, path, entity, digest, algorithm
+             FROM merkle_source_index",
+        )?;
+        let stored = statement
+            .query_map([], |row| {
+                Ok((
+                    (row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?),
+                    super::planning::SourceColumns {
+                        scope: row.get(2)?,
+                        path: row.get(3)?,
+                        entity: row.get(4)?,
+                        digest: row.get(5)?,
+                        algorithm: row.get(6)?,
+                    },
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(statement);
+        let mut unseen = expected;
+        for (key, columns) in stored {
+            let shown = format!("{}@{}", hex(&key.0), hex(&key.1));
+            let detail = match unseen.remove(&key) {
+                None => "source index names no active, non-forgotten source revision of the head",
+                Some(Some(None)) => {
+                    "source index holds facts for a source revision that binds no path and retains no bytes"
+                }
+                Some(Some(Some(wanted))) if wanted != columns => {
+                    "source index facts disagree with the head source revision's envelope"
+                }
+                Some(_) => continue,
+            };
+            self.push(source_index_issue(shown, detail));
+        }
+        for (key, wanted) in unseen {
+            if let Some(Some(_)) = wanted {
+                self.push(source_index_issue(
+                    format!("{}@{}", hex(&key.0), hex(&key.1)),
+                    "an active head source revision is missing from the source index",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The source facts each active, non-forgotten head source revision
+    /// requires: `Some(None)` when it requires no row, `None` when its envelope
+    /// was not verified.
+    #[allow(clippy::type_complexity)] // one keyed map of the three outcomes
+    fn expected_source_facts(
+        &self,
+    ) -> crate::error::Result<
+        std::collections::BTreeMap<
+            (Vec<u8>, Vec<u8>),
+            Option<Option<super::planning::SourceColumns>>,
+        >,
+    > {
+        let forgotten = super::sweep::forgotten_suppressions_in(self.connection)?;
+        let context = mneme_core::WorkspaceRevisionId::from_bytes([0; 16]);
+        let mut statement = self.connection.prepare(
+            "SELECT r.record_id, r.revision_id, r.full_digest
+             FROM record_membership m
+             JOIN records r ON r.record_id = m.record_id AND r.revision_id = m.revision_id
+             WHERE m.last_sequence IS NULL AND r.kind = ?1",
+        )?;
+        let rows = statement
+            .query_map(
+                rusqlite::params![mneme_core::RecordKind::SourceRevision.symbol()],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                },
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let expected = rows
+            .into_iter()
+            .filter_map(|(record_bytes, revision_bytes, full_bytes)| {
+                let record_id = super::record_id_from_blob(&record_bytes, context).ok()?;
+                let revision_id = super::revision_id_from_blob(&revision_bytes, context).ok()?;
+                if forgotten.matches(record_id, revision_id) {
+                    return None;
+                }
+                let wanted = if self.mode == VerifyMode::Full {
+                    self.decode_verified_envelope(&full_bytes)
+                        .filter(|record| {
+                            record.record_id == record_id && record.revision_id == revision_id
+                        })
+                        .and_then(|record| super::planning::SourceRow::of(&record).ok())
+                        .map(|row| row.map(|row| row.columns()))
+                } else {
+                    None
+                };
+                Some(((record_bytes, revision_bytes), wanted))
+            })
+            .collect();
+        Ok(expected)
+    }
+
     fn verify_projected_entities(
         &mut self,
         expected: &std::collections::BTreeMap<[u8; 16], ExpectedEntityRow>,
@@ -1900,7 +2034,7 @@ impl Scrub<'_> {
     }
 
     fn push(&mut self, issue: VerifyIssue) {
-        if issue.kind != IssueKind::ProjectionMismatch && !self.is_damage_reported {
+        if !issue.kind.is_derived() && !self.is_damage_reported {
             // Invalidate before the progress report that follows this finding,
             // so a caller that cancels there cannot leave a warm cache behind.
             self.is_damage_reported = true;
@@ -2070,6 +2204,18 @@ fn projection_issue(record: Option<String>, detail: String) -> VerifyIssue {
     }
 }
 
+fn source_index_issue(record: String, detail: &str) -> VerifyIssue {
+    VerifyIssue {
+        kind: IssueKind::SourceIndexMismatch,
+        digest: None,
+        path: None,
+        records: vec![record],
+        revision: None,
+        sequence: None,
+        detail: detail.to_owned(),
+    }
+}
+
 struct ExpectedEntityFields {
     scope: String,
     entity_type: String,
@@ -2229,9 +2375,12 @@ impl super::Workspace {
     /// processes. A cancelled scrub returns the findings it made. When the run
     /// ends with any such damage recorded, every verified fact is dropped again
     /// the same way, so a handle that re-warmed while the scrub ran does not
-    /// outlive the run's later findings. When the derived metadata projection
-    /// is the only damage, a writable handle rebuilds it from the verified
-    /// ledger records.
+    /// outlive the run's later findings. When derived indexes are the only
+    /// damage, a writable handle rebuilds the metadata projection from the
+    /// verified ledger records; mismatched source facts are dropped by a
+    /// writable handle in any case, with the marker that makes them current, so
+    /// the next commit rebuilds them from its verified base instead of
+    /// validating against them.
     pub fn scrub_workspace(
         &mut self,
         control: &ScrubControl,
@@ -2273,27 +2422,25 @@ impl super::Workspace {
                     affected_digests,
                     affected_records,
                     is_projection_repaired: false,
+                    is_source_index_repaired: false,
                 },
             });
         }
-        let is_projection_repaired =
-            self.repair_projection_after_scrub(&verify, is_payload_damaged)?;
+        let (is_projection_repaired, is_source_index_repaired) =
+            self.repair_derived_after_scrub(&verify, is_payload_damaged)?;
         Ok(ScrubOutcome::Completed(ScrubReport {
             verify,
             affected_digests,
             affected_records,
             is_projection_repaired,
+            is_source_index_repaired,
         }))
     }
 }
 
-/// Whether a report holds any finding other than a metadata projection
-/// mismatch.
+/// Whether a report holds any finding other than a derived index mismatch.
 fn has_damage(verify: &VerifyReport) -> bool {
-    verify
-        .issues
-        .iter()
-        .any(|issue| issue.kind != IssueKind::ProjectionMismatch)
+    verify.issues.iter().any(|issue| !issue.kind.is_derived())
 }
 
 /// The sorted digests and records the damaging findings of a report name.
@@ -2301,7 +2448,7 @@ fn affected_by(verify: &VerifyReport) -> (Vec<String>, Vec<String>) {
     let damaged = verify
         .issues
         .iter()
-        .filter(|issue| issue.kind != IssueKind::ProjectionMismatch)
+        .filter(|issue| !issue.kind.is_derived())
         .collect::<Vec<_>>();
     let affected_digests = damaged
         .iter()
@@ -2319,17 +2466,32 @@ fn affected_by(verify: &VerifyReport) -> (Vec<String>, Vec<String>) {
 }
 
 impl super::Workspace {
-    /// Rebuild the metadata projection when it is the only damage a scrub found.
-    fn repair_projection_after_scrub(
+    /// Repair the derived indexes a scrub found damaged; returns whether the
+    /// metadata projection and the source facts were repaired.
+    ///
+    /// The projection is rebuilt only when derived indexes are the only damage,
+    /// since the rebuild reads every active record. Mismatched source facts are
+    /// always dropped: that only sends the next commit down the full path,
+    /// which verifies its base before rebuilding them.
+    fn repair_derived_after_scrub(
         &mut self,
         verify: &VerifyReport,
         is_payload_damaged: bool,
-    ) -> crate::error::Result<bool> {
-        if is_payload_damaged || verify.is_healthy() || self.is_read_only {
-            return Ok(false);
+    ) -> crate::error::Result<(bool, bool)> {
+        if self.is_read_only {
+            return Ok((false, false));
         }
-        self.repair_metadata_projection()?;
-        Ok(true)
+        let has_kind = |kind| verify.issues.iter().any(|issue| issue.kind == kind);
+        let is_projection_repairable =
+            !is_payload_damaged && has_kind(IssueKind::ProjectionMismatch);
+        let is_source_index_damaged = has_kind(IssueKind::SourceIndexMismatch);
+        if is_projection_repairable {
+            self.repair_metadata_projection()?;
+        }
+        if is_source_index_damaged {
+            self.reset_source_index()?;
+        }
+        Ok((is_projection_repairable, is_source_index_damaged))
     }
 }
 

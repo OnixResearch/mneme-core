@@ -12,12 +12,16 @@
 //!   removed;
 //! * the blob map has one entry per required content digest, keyed by
 //!   `BLAKE3(BLOB_KEY_DOMAIN || digest)`, naming the digest, how many current
-//!   record revisions require it, and whether this revision's own publications
-//!   require it. A digest is required exactly when its count is positive or it
-//!   is published, which is exactly the v1 manifest's blob set.
+//!   record revisions require it. A digest is required exactly when its count
+//!   is positive or this revision's own publications require it, which is
+//!   exactly the v1 manifest's blob set; an entry with a zero count is one only
+//!   a publication requires, and the next commit that does not publish it again
+//!   drops it. Whether a digest that records already require is also published
+//!   is not recorded, so the map is a function of the required set alone.
 //!
-//! Both maps are functions of the revision's record set and publications alone,
-//! never of the order records were committed in.
+//! The record map is a function of the revision's record set alone and the
+//! blob map of its required blob set alone, never of the order records were
+//! committed in.
 //!
 //! **Migration rule.** Revisions committed under v1 keep their v1 manifest and
 //! still verify as v1. The first commit after this format reaches a workspace,
@@ -30,6 +34,13 @@
 //! it changes. A head without a current marker (for example after a ledger
 //! repair) takes the full build again, so the incremental path never runs on
 //! state it cannot trust.
+//!
+//! The source facts decide which paths and digests a commit may claim, so
+//! they are held to the head like the maps: a forget drops the forgotten
+//! revisions' facts in its own transaction, [`super::verify::verify_workspace`]
+//! requires current facts to be exactly those of the active, non-forgotten
+//! head source revisions, and `scrub_workspace` drops mismatched facts with
+//! the marker so the next commit rebuilds them.
 
 /// Domain separation for record map keys.
 const RECORD_KEY_DOMAIN: &[u8] = b"mneme.manifest-map.record-key.v2\0";
@@ -213,14 +224,13 @@ fn id_bytes(value: &mneme_core::Value) -> Result<[u8; mneme_core::RecordId::LENG
         .ok_or_else(|| "identifier must be exactly sixteen bytes".to_owned())
 }
 
-/// One blob map entry: a required digest and why it is required.
+/// One blob map entry: a required digest and how many current record
+/// revisions require it; zero when only a publication of this revision does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BlobMapEntry {
     pub(super) digest: mneme_core::ContentDigest,
     /// Current record revisions that require the digest.
     pub(super) refs: u64,
-    /// Whether one of this revision's publications requires the digest.
-    pub(super) is_published: bool,
 }
 
 impl BlobMapEntry {
@@ -230,7 +240,6 @@ impl BlobMapEntry {
             vec![
                 self.digest.to_value(),
                 mneme_core::Value::bytes(self.refs.to_be_bytes().to_vec()),
-                mneme_core::Value::Boolean(self.is_published),
             ],
         )
     }
@@ -245,15 +254,12 @@ impl BlobMapEntry {
         }
     }
 
-    /// Decode a stored payload, refusing anything but one canonical entry of a
-    /// digest that is actually required.
+    /// Decode a stored payload, refusing anything but one canonical entry.
     pub(super) fn from_payload(payload: &[u8]) -> Result<Self, String> {
         let value = mneme_core::binary::decode(payload)
             .map_err(|diagnostic| format!("blob map entry: {diagnostic}"))?;
-        let fields = labelled_fields(&value, "blob-map-entry", 3)?;
-        let (Some(digest), Some(refs), Some(published)) =
-            (fields.first(), fields.get(1), fields.get(2))
-        else {
+        let fields = labelled_fields(&value, "blob-map-entry", 2)?;
+        let (Some(digest), Some(refs)) = (fields.first(), fields.get(1)) else {
             return Err("blob map entry has the wrong arity".to_owned());
         };
         let digest = mneme_core::ContentDigest::from_value(digest, &mneme_core::Path::root())
@@ -262,26 +268,15 @@ impl BlobMapEntry {
             .as_bytes()
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or_else(|| "blob map reference count must be eight bytes".to_owned())?;
-        let is_published = published
-            .as_boolean()
-            .ok_or_else(|| "blob map publication flag must be a boolean".to_owned())?;
         let entry = BlobMapEntry {
             digest,
             refs: u64::from_be_bytes(refs),
-            is_published,
         };
-        if mneme_core::binary::encode(&entry.to_value()) != payload {
-            Err("blob map entry is not canonically encoded".to_owned())
-        } else if entry.is_required() {
+        if mneme_core::binary::encode(&entry.to_value()) == payload {
             Ok(entry)
         } else {
-            Err("blob map names a digest nothing requires".to_owned())
+            Err("blob map entry is not canonically encoded".to_owned())
         }
-    }
-
-    /// Whether the digest belongs in the required blob set.
-    pub(super) const fn is_required(self) -> bool {
-        self.refs > 0 || self.is_published
     }
 }
 
@@ -579,7 +574,6 @@ pub(super) fn build_maps(
             BlobMapEntry {
                 digest: *digest,
                 refs: *refs,
-                is_published: published.contains(digest),
             }
             .to_map_entry()
         })

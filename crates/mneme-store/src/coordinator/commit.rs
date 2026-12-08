@@ -1048,11 +1048,12 @@ impl super::Workspace {
         super::searchtree::write_nodes(transaction, &prepared.plan.nodes)?;
         Self::insert_membership(transaction, prepared)?;
         Self::insert_blob_set_changes(transaction, prepared)?;
-        Self::update_source_index(transaction, &prepared.plan)?;
+        Self::update_source_index(transaction, prepared)?;
         let intent_ids = Self::insert_publication_intents(transaction, command, prepared)?;
         Self::insert_command_row(transaction, command, prepared)?;
-        if command.retention.is_some() {
+        if let Some(retention) = &command.retention {
             Self::insert_retention_commit(root, transaction, command, prepared)?;
+            super::planning::forget_source_facts(transaction, &retention.suppressions)?;
         }
         super::index::apply_commit(
             transaction,
@@ -1269,12 +1270,27 @@ impl super::Workspace {
     }
 
     /// Bring the source facts in line with the new head's current revisions.
+    ///
+    /// An incremental plan patches facts that were current for its base when it
+    /// was prepared; when a repair dropped them since, the commit fails rather
+    /// than leave the new head with only its own changes.
     fn update_source_index(
         transaction: &rusqlite::Transaction<'_>,
-        plan: &super::planning::CommitPlan,
+        prepared: &super::PreparedCommit,
     ) -> crate::error::Result<()> {
+        let plan = &prepared.plan;
         if plan.is_source_rebuild {
             transaction.execute("DELETE FROM merkle_source_index", [])?;
+        } else {
+            let base_sequence = prepared.next_sequence.saturating_sub(1);
+            let marker = super::meta_blob_optional(transaction, super::manifestv2::META_MAP_HEAD)?;
+            if marker.as_deref() != Some(base_sequence.to_string().as_bytes()) {
+                return Err(crate::error::Failure::Integrity {
+                    revision: prepared.base,
+                    reason: "the source facts stopped being current while the commit was prepared"
+                        .to_owned(),
+                });
+            }
         }
         let mut remove = transaction.prepare_cached(
             "DELETE FROM merkle_source_index WHERE record_id = ?1 AND revision_id = ?2",
@@ -1291,20 +1307,15 @@ impl super::Workspace {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
         for row in &plan.sources_added {
+            let columns = row.columns();
             insert.execute(rusqlite::params![
                 row.record_id.as_bytes().as_slice(),
                 row.revision_id.as_bytes().as_slice(),
-                row.scope,
-                row.binding.as_ref().map(|(path, _)| path.as_str()),
-                row.binding
-                    .as_ref()
-                    .map(|(_, entity)| entity.as_bytes().as_slice()),
-                row.digest
-                    .as_ref()
-                    .map(|digest| digest.as_bytes().as_slice()),
-                row.digest
-                    .as_ref()
-                    .map(|digest| digest.algorithm().symbol()),
+                columns.scope,
+                columns.path,
+                columns.entity,
+                columns.digest,
+                columns.algorithm,
             ])?;
         }
         Ok(())

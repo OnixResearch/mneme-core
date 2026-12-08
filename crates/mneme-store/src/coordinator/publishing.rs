@@ -60,14 +60,18 @@ impl super::Workspace {
     /// immediate transaction, so it cannot interleave with a commit between that
     /// commit's blob staging and its own ledger write.
     ///
-    /// The work is proportional to pending state, never to the vault: no record
-    /// payload is read. The head revision's manifest is rebuilt from its ledger
-    /// rows and must match its committed digest before any publication resumes,
-    /// so a corrupted head never publishes. Each payload is still hashed on its
+    /// No record payload is read. Before any publication resumes, the head is
+    /// checked against its ledger rows, reading in proportion to the head's
+    /// record set, so a corrupted head never publishes: a v1 head rebuilds its flat manifest
+    /// from membership and the blob journal and requires its committed digest;
+    /// a v2 head requires its row's manifest digest to commit to its two map
+    /// roots, verifies every node of both maps, and requires them to name
+    /// exactly that membership, the journal-folded blob set and the reference
+    /// counts the record map implies. Each payload is still hashed on its
     /// first read in the process and refused there when it fails, and
     /// [`super::Workspace::scrub_workspace`] checks every payload in the
     /// background, reports damaged digests and the records that need them, and
-    /// repairs the derived metadata projection.
+    /// repairs the derived metadata projection and source facts.
     pub fn recover(&mut self) -> crate::error::Result<super::RecoveryReport> {
         let (staged, orphan_blobs) = {
             // The exclusive lock is held across the sweep, so no commit is
