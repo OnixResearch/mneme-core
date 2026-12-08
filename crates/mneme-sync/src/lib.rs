@@ -15,6 +15,7 @@
 pub mod blobstore;
 pub mod bundle;
 pub mod capability;
+pub mod discovery;
 pub mod error;
 pub mod node;
 pub mod protocol;
@@ -43,7 +44,27 @@ pub use capability::{
     generate_token_id, generate_tombstone_id, timestamp_to_epoch_secs, verify_capability,
     verify_capability_with_policy,
 };
-pub use error::{Failure, Result};
+pub use discovery::{
+    BLINDED_ANNOUNCEMENT_VERSION, BlindedAnnouncement, BlindedDhtConfig, BlindedDiscoveryStore,
+    BlindedReplayGuard, BlindedSlotKey, DEFAULT_BLINDED_CLOCK_SKEW_SECS,
+    DEFAULT_BLINDED_EPOCH_SECS, DEFAULT_BLINDED_MAX_PEERS_PER_QUERY, DEFAULT_BLINDED_TTL_SECS,
+    DEFAULT_RENDEZVOUS_CLOCK_SKEW_SECS, DEFAULT_RENDEZVOUS_MAX_PEERS,
+    DEFAULT_RENDEZVOUS_TIMEOUT_SECS, DEFAULT_RENDEZVOUS_TTL_SECS, InMemoryBlindedStore,
+    MAX_BLINDED_ADDRS_PER_ANNOUNCEMENT, MAX_BLINDED_CLOCK_SKEW_SECS, MAX_BLINDED_ENVELOPE_BYTES,
+    MAX_BLINDED_EPOCH_SECS, MAX_BLINDED_PEERS_PER_QUERY, MAX_BLINDED_REPLAY_CACHE_ENTRIES,
+    MAX_BLINDED_STORE_ENTRIES, MAX_BLINDED_TTL_SECS, MAX_RENDEZVOUS_ADDRS_PER_PEER,
+    MAX_RENDEZVOUS_CLOCK_SKEW_SECS, MAX_RENDEZVOUS_MESSAGE_BYTES,
+    MAX_RENDEZVOUS_PEERS_PER_RESPONSE, MAX_RENDEZVOUS_PEERS_PER_TOPIC,
+    MAX_RENDEZVOUS_REPLAY_NONCES, MAX_RENDEZVOUS_SERVERS, MAX_RENDEZVOUS_TIMEOUT_SECS,
+    MAX_RENDEZVOUS_TOPICS, MAX_RENDEZVOUS_TTL_SECS, MIN_BLINDED_EPOCH_SECS, MIN_BLINDED_TTL_SECS,
+    MIN_RENDEZVOUS_TTL_SECS, PrivateRendezvousConfig, RENDEZVOUS_ALPN,
+    RENDEZVOUS_ANNOUNCEMENT_VERSION, RendezvousAnnouncement, RendezvousClient,
+    RendezvousProtocolHandler, RendezvousReplayGuard, RendezvousRequest, RendezvousResponse,
+    RendezvousServer, RendezvousServerConfig, SharedBlindedReplayGuard,
+    SharedRendezvousReplayGuard, VerifiedBlindedAnnouncement, VerifiedRendezvousPeer,
+    derive_blinded_slot_key, derive_rendezvous_topic_tag,
+};
+pub use error::{Failure, Result, SyncError};
 pub use node::{
     PullOutcome, PullRequest, SyncNode, SyncNodeConfig, SyncTransferStats, VaultGossipTopic,
     WorkspaceConfigFactory,

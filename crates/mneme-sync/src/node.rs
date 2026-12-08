@@ -291,6 +291,8 @@ pub struct SyncNode {
     transport: crate::transport::IrohTransport,
     router: iroh::protocol::Router,
     memory_lookup: iroh::address_lookup::memory::MemoryLookup,
+    discovery: crate::protocol::DiscoveryMode,
+    blinded_replay: crate::discovery::SharedBlindedReplayGuard,
     private_relays: Option<crate::protocol::PrivateRelayAllowlist>,
     relays_disabled: bool,
     auth: crate::protocol::CapabilityAuthorizer,
@@ -371,6 +373,8 @@ impl SyncNode {
         durable_policy: Option<std::sync::Arc<crate::capability::policy::LiveAuthorization>>,
         extra_protocols: Vec<(Vec<u8>, Box<dyn iroh::protocol::DynProtocolHandler>)>,
     ) -> crate::error::Result<Self> {
+        config.discovery.validate()?;
+        validate_discovery_relay_compatibility(&config.discovery, &config.relay)?;
         let memory_lookup = iroh::address_lookup::memory::MemoryLookup::new();
         let confined: LookupConfined =
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -396,8 +400,8 @@ impl SyncNode {
         let private_relays = config.relay.private_allowlist().cloned();
         let relays_disabled = matches!(config.relay, crate::protocol::RelayPreference::Disabled);
         let should_confine_lookup = private_relays.is_some()
-            || (relays_disabled
-                && config.discovery == crate::protocol::DiscoveryMode::OfflineLoopback);
+            || config.discovery.requires_strict_confinement()
+            || (relays_disabled && config.discovery.is_confined_discovery());
         if should_confine_lookup {
             confine_address_lookup(&endpoint, &memory_lookup, &confined)?;
         }
@@ -433,6 +437,8 @@ impl SyncNode {
             transport,
             router,
             memory_lookup,
+            discovery: config.discovery,
+            blinded_replay: crate::discovery::SharedBlindedReplayGuard::new(),
             private_relays,
             relays_disabled,
             auth,
@@ -508,6 +514,257 @@ impl SyncNode {
     /// Return the private relay allowlist enforced by this node, if any.
     pub const fn private_relays(&self) -> Option<&crate::protocol::PrivateRelayAllowlist> {
         self.private_relays.as_ref()
+    }
+
+    /// Return the active [`crate::protocol::DiscoveryMode`] configured for this node.
+    pub const fn discovery_mode(&self) -> &crate::protocol::DiscoveryMode {
+        &self.discovery
+    }
+
+    /// Return the count of Iroh address-lookup services currently active on this node's endpoint.
+    ///
+    /// Under [`crate::protocol::DiscoveryMode::BlindedDht`] and
+    /// [`crate::protocol::DiscoveryMode::PrivateRendezvous`], this is always `1` (the node's
+    /// explicit filtered memory lookup, with zero mDNS, zero Mainline DHT, and zero ambient
+    /// gossip lookup).
+    pub fn address_lookup_service_count(&self) -> crate::error::Result<u64> {
+        let services = self
+            .transport
+            .endpoint()
+            .address_lookup()
+            .map_err(|error| {
+                crate::error::Failure::Transport(format!("endpoint address lookup: {error}"))
+            })?;
+        Ok(services.len() as u64)
+    }
+
+    fn sanitized_local_addr(&self) -> iroh::EndpointAddr {
+        let addr = self.addr();
+        if self.relays_disabled {
+            strip_all_relay_addrs(addr)
+        } else if let Some(allowlist) = &self.private_relays {
+            allowlist.retain_permitted(addr)
+        } else {
+            addr
+        }
+    }
+
+    /// Seal and publish this node's encrypted [`crate::discovery::BlindedAnnouncement`]
+    /// into `store` under its current epoch's blinded slot key.
+    ///
+    /// Requires [`crate::protocol::DiscoveryMode::BlindedDht`].
+    pub fn publish_blinded_announcement(
+        &self,
+        store: &dyn crate::discovery::BlindedDiscoveryStore,
+    ) -> crate::error::Result<crate::discovery::BlindedAnnouncement> {
+        let crate::protocol::DiscoveryMode::BlindedDht(config) = &self.discovery else {
+            return Err(crate::error::Failure::InvalidConfig(
+                "publish_blinded_announcement requires DiscoveryMode::BlindedDht".to_owned(),
+            ));
+        };
+        let now_secs = crate::capability::timestamp_to_epoch_secs(self.auth.clock.now())?;
+        let local_addr = self.sanitized_local_addr();
+        let announcement = crate::discovery::BlindedAnnouncement::seal(
+            config,
+            &self.secret_key,
+            &local_addr,
+            now_secs,
+        )?;
+        store.put(announcement.clone(), now_secs)?;
+        Ok(announcement)
+    }
+
+    /// Verify, decrypt, replay-check, and admit one [`crate::discovery::BlindedAnnouncement`]
+    /// for an allowlisted `expected_peer`, feeding its address into local memory lookup
+    /// without granting trust.
+    pub fn ingest_blinded_announcement(
+        &self,
+        announcement: &crate::discovery::BlindedAnnouncement,
+        expected_peer: iroh::EndpointId,
+    ) -> crate::error::Result<crate::discovery::VerifiedBlindedAnnouncement> {
+        let crate::protocol::DiscoveryMode::BlindedDht(config) = &self.discovery else {
+            return Err(crate::error::Failure::InvalidConfig(
+                "ingest_blinded_announcement requires DiscoveryMode::BlindedDht".to_owned(),
+            ));
+        };
+        let allowlist = self.auth.policy_peers()?.snapshot()?;
+        let now_secs = crate::capability::timestamp_to_epoch_secs(self.auth.clock.now())?;
+        let verified = announcement.open(config, expected_peer, &allowlist, now_secs)?;
+        self.blinded_replay.check_and_record(&verified)?;
+        self.add_peer_addr(verified.addr.clone());
+        Ok(verified)
+    }
+
+    /// Query `store` for epoch-rotated blinded slots belonging to peers in [`crate::trust::PeerAllowlist`],
+    /// authenticate and decrypt each announcement fail-closed, and register verified peer addresses
+    /// in local memory lookup.
+    pub fn discover_blinded_peers(
+        &self,
+        store: &dyn crate::discovery::BlindedDiscoveryStore,
+    ) -> crate::error::Result<Vec<crate::discovery::VerifiedBlindedAnnouncement>> {
+        let crate::protocol::DiscoveryMode::BlindedDht(config) = &self.discovery else {
+            return Err(crate::error::Failure::InvalidConfig(
+                "discover_blinded_peers requires DiscoveryMode::BlindedDht".to_owned(),
+            ));
+        };
+        config.validate()?;
+        let allowlist = self.auth.policy_peers()?.snapshot()?;
+        let now_secs = crate::capability::timestamp_to_epoch_secs(self.auth.clock.now())?;
+        let epochs = config.lookup_epochs(now_secs)?;
+        let local_id = self.node_id();
+        let max_peers = usize::try_from(config.max_peers_per_query).map_err(|_| {
+            crate::error::Failure::InvalidConfig("blinded max_peers_per_query overflow".to_owned())
+        })?;
+
+        let mut discovered = Vec::new();
+        for peer in allowlist
+            .peers()
+            .filter(|entry| entry.node_id != local_id)
+            .take(max_peers)
+        {
+            for &epoch in &epochs {
+                let slot_key = crate::discovery::derive_blinded_slot_key(
+                    &config.namespace_key,
+                    peer.node_id,
+                    epoch,
+                );
+                let Some(envelope) = store.get(&slot_key, now_secs)? else {
+                    continue;
+                };
+                let verified = envelope.open(config, peer.node_id, &allowlist, now_secs)?;
+                if !self
+                    .blinded_replay
+                    .has_seen(verified.peer_id, verified.nonce)
+                {
+                    self.blinded_replay.check_and_record(&verified)?;
+                }
+                self.add_peer_addr(verified.addr.clone());
+                discovered.push(verified);
+                break;
+            }
+        }
+        Ok(discovered)
+    }
+
+    /// Discover allowlisted peers via [`Self::discover_blinded_peers`] and subscribe to
+    /// `vault_id`'s gossip topic using the discovered peers as bootstrap neighbors.
+    pub async fn subscribe_gossip_with_blinded_discovery(
+        &self,
+        vault_id: &str,
+        store: &dyn crate::discovery::BlindedDiscoveryStore,
+    ) -> crate::error::Result<(VaultGossipTopic, Vec<iroh::EndpointId>)> {
+        let discovered = self.discover_blinded_peers(store)?;
+        let peer_ids: Vec<iroh::EndpointId> =
+            discovered.into_iter().map(|entry| entry.peer_id).collect();
+        let topic = self.subscribe_gossip(vault_id, peer_ids.clone()).await?;
+        Ok((topic, peer_ids))
+    }
+
+    /// Perform single-round-trip `AnnounceAndQuery` against the configured private
+    /// rendezvous server(s), verify each returned peer against `topic_key` and
+    /// [`crate::trust::PeerAllowlist`], and register verified addresses in local memory lookup.
+    ///
+    /// Fails closed if no configured rendezvous server responds; never falls back to public DHT
+    /// or mDNS.
+    pub async fn discover_rendezvous_peers(
+        &self,
+    ) -> crate::error::Result<Vec<crate::discovery::VerifiedRendezvousPeer>> {
+        let crate::protocol::DiscoveryMode::PrivateRendezvous(config) = &self.discovery else {
+            return Err(crate::error::Failure::InvalidConfig(
+                "discover_rendezvous_peers requires DiscoveryMode::PrivateRendezvous".to_owned(),
+            ));
+        };
+        config.validate()?;
+        let allowlist = self.auth.policy_peers()?.snapshot()?;
+        let now_secs = crate::capability::timestamp_to_epoch_secs(self.auth.clock.now())?;
+        let local_addr = self.sanitized_local_addr();
+        let max_peers = usize::try_from(config.max_peers_per_query).map_err(|_| {
+            crate::error::Failure::InvalidConfig(
+                "rendezvous max_peers_per_query overflow".to_owned(),
+            )
+        })?;
+
+        let mut merged = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut succeeded_servers: u64 = 0;
+        let mut last_error: Option<crate::error::Failure> = None;
+
+        for server in &config.servers {
+            let announcement = crate::discovery::RendezvousAnnouncement::create(
+                config,
+                &self.secret_key,
+                &local_addr,
+                now_secs,
+            )?;
+            let target = if let Some(relay_allowlist) = &self.private_relays {
+                relay_allowlist.retain_permitted(server.clone())
+            } else {
+                server.clone()
+            };
+            match crate::discovery::RendezvousClient::announce_and_query_on_endpoint(
+                self.transport.endpoint(),
+                &target,
+                config,
+                announcement,
+                &allowlist,
+                now_secs,
+            )
+            .await
+            {
+                Ok(peers) => {
+                    succeeded_servers = succeeded_servers.saturating_add(1);
+                    for peer in peers {
+                        if merged.len() >= max_peers {
+                            break;
+                        }
+                        if seen.insert(peer.peer_id) {
+                            self.add_peer_addr(peer.addr.clone());
+                            merged.push(peer);
+                        }
+                    }
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                }
+            }
+        }
+        if succeeded_servers == 0 {
+            return Err(last_error.unwrap_or_else(|| {
+                crate::error::Failure::Transport(
+                    "no configured private rendezvous server responded".to_owned(),
+                )
+            }));
+        }
+        Ok(merged)
+    }
+
+    /// Discover allowlisted peers via [`Self::discover_rendezvous_peers`] and subscribe to
+    /// `vault_id`'s gossip topic using the discovered peers as bootstrap neighbors.
+    pub async fn subscribe_gossip_with_rendezvous(
+        &self,
+        vault_id: &str,
+    ) -> crate::error::Result<(VaultGossipTopic, Vec<iroh::EndpointId>)> {
+        let discovered = self.discover_rendezvous_peers().await?;
+        let peer_ids: Vec<iroh::EndpointId> =
+            discovered.into_iter().map(|entry| entry.peer_id).collect();
+        let topic = self.subscribe_gossip(vault_id, peer_ids.clone()).await?;
+        Ok((topic, peer_ids))
+    }
+
+    /// Send a raw [`crate::discovery::RendezvousRequest`] through this node's confined endpoint.
+    pub async fn send_rendezvous_request(
+        &self,
+        server: &iroh::EndpointAddr,
+        request: &crate::discovery::RendezvousRequest,
+        timeout: std::time::Duration,
+    ) -> crate::error::Result<crate::discovery::RendezvousResponse> {
+        crate::discovery::RendezvousClient::send_raw_request_on_endpoint(
+            self.transport.endpoint(),
+            server,
+            request,
+            timeout,
+        )
+        .await
     }
 
     /// Access the in-memory allowlist (not used by nodes bound with durable policy).
@@ -2137,14 +2394,71 @@ fn private_dns_resolver() -> iroh::dns::DnsResolver {
         .build()
 }
 
+/// Fail-closed dial policy blocking connects until address-lookup confinement has removed
+/// all ambient lookup services (used by `BlindedDht` and `PrivateRendezvous` under non-private relays).
+#[derive(Debug)]
+struct ConfinedLookupDialPolicy {
+    confined: LookupConfined,
+}
+
+impl iroh::endpoint::EndpointHooks for ConfinedLookupDialPolicy {
+    async fn before_connect(
+        &self,
+        remote: &iroh::EndpointAddr,
+        _alpn: &[u8],
+    ) -> iroh::endpoint::BeforeConnectOutcome {
+        if !self.confined.load(std::sync::atomic::Ordering::Acquire) {
+            tracing::warn!(
+                peer = %remote.id,
+                "refused connect before address lookup confinement"
+            );
+            return iroh::endpoint::BeforeConnectOutcome::Reject;
+        }
+        iroh::endpoint::BeforeConnectOutcome::Accept
+    }
+}
+
+/// Validate that configured private rendezvous server addresses are compatible with `relay`.
+fn validate_discovery_relay_compatibility(
+    discovery: &crate::protocol::DiscoveryMode,
+    relay: &crate::protocol::RelayPreference,
+) -> crate::error::Result<()> {
+    let crate::protocol::DiscoveryMode::PrivateRendezvous(rv) = discovery else {
+        return Ok(());
+    };
+    match relay {
+        crate::protocol::RelayPreference::Disabled => {
+            for (index, server) in rv.servers.iter().enumerate() {
+                if server.relay_urls().next().is_some() {
+                    return Err(crate::error::Failure::InvalidConfig(format!(
+                        "private rendezvous server #{index} carries a relay URL while relays are disabled"
+                    )));
+                }
+            }
+        }
+        crate::protocol::RelayPreference::PrivateOnly(allowlist) => {
+            for (index, server) in rv.servers.iter().enumerate() {
+                if !server.relay_urls().all(|url| allowlist.permits(url)) {
+                    return Err(crate::error::Failure::InvalidConfig(format!(
+                        "private rendezvous server #{index} carries a relay URL outside PrivateOnly allowlist"
+                    )));
+                }
+            }
+        }
+        crate::protocol::RelayPreference::Default | crate::protocol::RelayPreference::Custom(_) => {
+        }
+    }
+    Ok(())
+}
+
 /// Apply the fail-closed private relay policy, refusing ambient discovery.
 fn apply_private_relay_policy(
     builder: iroh::endpoint::Builder,
-    discovery: crate::protocol::DiscoveryMode,
+    discovery: &crate::protocol::DiscoveryMode,
     allowlist: &crate::protocol::PrivateRelayAllowlist,
     confined: &LookupConfined,
 ) -> crate::error::Result<iroh::endpoint::Builder> {
-    if discovery != crate::protocol::DiscoveryMode::OfflineLoopback {
+    if discovery.is_ambient_discovery() {
         return Err(crate::error::Failure::InvalidConfig(format!(
             "private-only relays refuse ambient {discovery:?} discovery"
         )));
@@ -2175,7 +2489,7 @@ async fn bind_iroh_endpoint(
         builder = builder.hooks(GossipDialPolicy(auth.clone()));
     }
     if matches!(config.relay, crate::protocol::RelayPreference::Disabled) {
-        let confined_flag = if config.discovery == crate::protocol::DiscoveryMode::OfflineLoopback {
+        let confined_flag = if config.discovery.is_confined_discovery() {
             Some(std::sync::Arc::clone(confined))
         } else {
             None
@@ -2188,7 +2502,13 @@ async fn bind_iroh_endpoint(
                 confined: confined_flag,
             });
     } else if let Some(allowlist) = config.relay.private_allowlist() {
-        builder = apply_private_relay_policy(builder, config.discovery, allowlist, confined)?;
+        builder = apply_private_relay_policy(builder, &config.discovery, allowlist, confined)?;
+    } else if config.discovery.requires_strict_confinement() {
+        builder = builder
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .hooks(ConfinedLookupDialPolicy {
+                confined: std::sync::Arc::clone(confined),
+            });
     }
     if matches!(
         config.discovery,
@@ -2196,7 +2516,7 @@ async fn bind_iroh_endpoint(
     ) {
         builder = builder.address_lookup(iroh_mdns_address_lookup::MdnsAddressLookup::builder());
     }
-    if config.discovery == crate::protocol::DiscoveryMode::MdnsAndDht {
+    if matches!(config.discovery, crate::protocol::DiscoveryMode::MdnsAndDht) {
         builder = builder.address_lookup(iroh_mainline_address_lookup::DhtAddressLookup::builder());
     }
     for addr in &config.bind_addrs {

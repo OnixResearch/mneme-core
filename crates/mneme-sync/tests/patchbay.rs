@@ -291,7 +291,7 @@ mod linux_tests {
         let node_a = bind_node_on_device(
             &dev_a,
             seed_base,
-            discovery,
+            discovery.clone(),
             mneme_sync::RelayPreference::Disabled,
         )
         .await?;
@@ -741,6 +741,156 @@ mod linux_tests {
         shutdown_pair(pair).await
     }
 
+    async fn scenario_private_rendezvous_sync() -> anyhow::Result<()> {
+        const RV_TOPIC_KEY: [u8; 32] = [0x6b; 32];
+        const RV_SEED_SERVER: u8 = 70;
+        const RV_SEED_A: u8 = 71;
+        const RV_SEED_B: u8 = 72;
+        const RV_TIMEOUT_SECS: u64 = 15;
+        const RV_FIXED_NANOS: i64 = 1_700_000_000_000_000_000;
+
+        let lab = patchbay::Lab::new().await?;
+        let dc_eu = lab.add_router("dc-rv-eu").build().await?;
+        let dc_us = lab.add_router("dc-rv-us").build().await?;
+        let dev_rv = lab
+            .add_device("rendezvous")
+            .iface("eth0", dc_eu.id())
+            .build()
+            .await?;
+        let dev_a = lab
+            .add_device("rv-peer-a")
+            .iface("eth0", dc_eu.id())
+            .build()
+            .await?;
+        let dev_b = lab
+            .add_device("rv-peer-b")
+            .iface("eth0", dc_us.id())
+            .build()
+            .await?;
+
+        let rv_ip = dev_rv.ip().context("rendezvous device missing IPv4")?;
+        let rv_bind = std::net::SocketAddr::new(std::net::IpAddr::V4(rv_ip), 0);
+        let rv_clock: std::sync::Arc<dyn mneme_store::Clock> = std::sync::Arc::new(
+            mneme_store::FixedClock::new(mneme_core::Timestamp::from_nanos(RV_FIXED_NANOS)),
+        );
+        let server = dev_rv
+            .spawn(move |_| async move {
+                let cfg = mneme_sync::RendezvousServerConfig::new(
+                    deterministic_secret_key(RV_SEED_SERVER),
+                    rv_clock,
+                    vec![rv_bind],
+                )
+                .with_allowed_topic_keys([RV_TOPIC_KEY])
+                .map_err(|e| anyhow::anyhow!("rv server cfg: {e}"))?;
+                mneme_sync::RendezvousServer::bind(cfg)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("bind rv server: {e}"))
+            })?
+            .await??;
+
+        let rv_cfg = mneme_sync::PrivateRendezvousConfig::new(RV_TOPIC_KEY, vec![server.addr()])
+            .map_err(|e| anyhow::anyhow!("rv client cfg: {e}"))?;
+        let mode = mneme_sync::DiscoveryMode::PrivateRendezvous(rv_cfg);
+        let node_a = bind_node_on_device(
+            &dev_a,
+            RV_SEED_A,
+            mode.clone(),
+            mneme_sync::RelayPreference::Disabled,
+        )
+        .await?;
+        let node_b = bind_node_on_device(
+            &dev_b,
+            RV_SEED_B,
+            mode,
+            mneme_sync::RelayPreference::Disabled,
+        )
+        .await?;
+
+        assert_eq!(
+            node_a
+                .address_lookup_service_count()
+                .map_err(|e| anyhow::anyhow!("lookup count a: {e}"))?,
+            1
+        );
+        assert_eq!(
+            node_b
+                .address_lookup_service_count()
+                .map_err(|e| anyhow::anyhow!("lookup count b: {e}"))?,
+            1
+        );
+
+        node_a
+            .allowlist()
+            .allow(mneme_sync::AllowedPeer {
+                node_id: node_b.node_id(),
+                label: Some("rv-peer-b".to_owned()),
+                allowance: mneme_sync::ScopeAllowance::from_scopes([scope()]),
+            })
+            .expect("allow b");
+        node_b
+            .allowlist()
+            .allow(mneme_sync::AllowedPeer {
+                node_id: node_a.node_id(),
+                label: Some("rv-peer-a".to_owned()),
+                allowance: mneme_sync::ScopeAllowance::from_scopes([scope()]),
+            })
+            .expect("allow a");
+
+        // Neither peer has manual peer addresses; discovery occurs solely via private rendezvous.
+        let _ = node_a
+            .discover_rendezvous_peers()
+            .await
+            .map_err(|e| anyhow::anyhow!("rv announce a: {e}"))?;
+        let discovered_by_b = node_b
+            .discover_rendezvous_peers()
+            .await
+            .map_err(|e| anyhow::anyhow!("rv discover b: {e}"))?;
+        assert_eq!(discovered_by_b.len(), 1);
+        assert_eq!(discovered_by_b[0].peer_id, node_a.node_id());
+
+        let temp = tempfile::tempdir()?;
+        let source_root = temp.path().join("peer-a");
+        let dest_root = temp.path().join("peer-b");
+        let dest_state = temp.path().join("peer-b-state");
+        let (source_ws, vault_id) = create_fixture_workspace(&source_root, None);
+        node_a
+            .publish_workspace(&source_ws, &vault_id, &scope())
+            .await
+            .map_err(|e| anyhow::anyhow!("publish: {e}"))?;
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(RV_TIMEOUT_SECS),
+            node_b.pull_scope(mneme_sync::PullRequest {
+                peer: node_a.node_id(),
+                scope: scope(),
+                destination: dest_root.clone(),
+                state_dir: Some(dest_state),
+                workspace_config: config_factory(),
+            }),
+        )
+        .await
+        .context("private rendezvous pull timed out")?
+        .map_err(|e| anyhow::anyhow!("private rendezvous pull failed: {e}"))?;
+        assert_eq!(outcome.disposition, mneme_sync::PullDisposition::Restored);
+        assert_peers_verified_equal(&source_root, &dest_root, &outcome);
+
+        node_a
+            .shutdown()
+            .await
+            .map_err(|e| anyhow::anyhow!("shutdown a: {e}"))?;
+        node_b
+            .shutdown()
+            .await
+            .map_err(|e| anyhow::anyhow!("shutdown b: {e}"))?;
+        server
+            .shutdown()
+            .await
+            .map_err(|e| anyhow::anyhow!("shutdown server: {e}"))?;
+        drop(dev_a);
+        drop(dev_b);
+        drop(dev_rv);
+        Ok(())
+    }
+
     pub fn run() -> std::process::ExitCode {
         if let Err(err) = patchbay::init_userns() {
             return super::skip_or_fail(&format!("user namespaces unavailable ({err})"));
@@ -800,6 +950,11 @@ mod linux_tests {
                 .await
                 .expect("scenario_network_partition_and_heal");
             eprintln!("patchbay scenario_network_partition_and_heal ... ok");
+
+            scenario_private_rendezvous_sync()
+                .await
+                .expect("scenario_private_rendezvous_sync");
+            eprintln!("patchbay scenario_private_rendezvous_sync ... ok");
         });
         std::process::ExitCode::SUCCESS
     }

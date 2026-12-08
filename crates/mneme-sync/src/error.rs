@@ -50,3 +50,6 @@ pub enum Failure {
 
 /// Convenience result alias for sync operations.
 pub type Result<T> = std::result::Result<T, Failure>;
+
+/// Typed sync error alias matching [`Failure`].
+pub type SyncError = Failure;

@@ -256,7 +256,7 @@ impl PrivateRelayAllowlist {
 }
 
 /// Address lookup / discovery mode for an Iroh sync endpoint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiscoveryMode {
     /// No LAN multicast or internet DHT; addresses are supplied via memory lookup.
     OfflineLoopback,
@@ -264,6 +264,55 @@ pub enum DiscoveryMode {
     MdnsOnly,
     /// Local-first mDNS plus Mainline DHT address lookup.
     MdnsAndDht,
+    /// Opt-in Tor-style time-epoch rotating blinded DHT slot discovery.
+    ///
+    /// Strictly disables ambient unblinded Mainline DHT, mDNS, and gossip
+    /// ambient address lookup. Peer addresses are encrypted inside epoch-derived
+    /// blinded envelopes and verified against [`crate::trust::PeerAllowlist`].
+    BlindedDht(crate::discovery::BlindedDhtConfig),
+    /// Opt-in self-hosted private topic rendezvous protocol (`iroh-lighthouse`-style).
+    ///
+    /// Strictly disables ambient unblinded Mainline DHT, mDNS, and gossip
+    /// ambient address lookup. Peers authenticate with a shared 32-byte
+    /// `topic_key` and Ed25519 signatures over [`crate::discovery::RENDEZVOUS_ALPN`]
+    /// and filter results strictly through [`crate::trust::PeerAllowlist`].
+    PrivateRendezvous(crate::discovery::PrivateRendezvousConfig),
+}
+
+impl DiscoveryMode {
+    /// Validate discovery configuration fail-closed before binding any sockets.
+    pub fn validate(&self) -> crate::error::Result<()> {
+        match self {
+            DiscoveryMode::OfflineLoopback
+            | DiscoveryMode::MdnsOnly
+            | DiscoveryMode::MdnsAndDht => Ok(()),
+            DiscoveryMode::BlindedDht(config) => config.validate(),
+            DiscoveryMode::PrivateRendezvous(config) => config.validate(),
+        }
+    }
+
+    /// Return `true` when this mode enables ambient unblinded LAN mDNS or public Mainline DHT.
+    pub const fn is_ambient_discovery(&self) -> bool {
+        matches!(self, DiscoveryMode::MdnsOnly | DiscoveryMode::MdnsAndDht)
+    }
+
+    /// Return `true` when this mode strictly confines Iroh address lookup to explicit memory lookup.
+    pub const fn is_confined_discovery(&self) -> bool {
+        matches!(
+            self,
+            DiscoveryMode::OfflineLoopback
+                | DiscoveryMode::BlindedDht(_)
+                | DiscoveryMode::PrivateRendezvous(_)
+        )
+    }
+
+    /// Return `true` when this mode requires strict confinement regardless of relay preference.
+    pub const fn requires_strict_confinement(&self) -> bool {
+        matches!(
+            self,
+            DiscoveryMode::BlindedDht(_) | DiscoveryMode::PrivateRendezvous(_)
+        )
+    }
 }
 
 /// Serialized representation of a [`mneme_core::ContentDigest`].
