@@ -1710,16 +1710,13 @@ fn add_fact(evaluation: &mut Evaluation<'_>, predicate: &str, contents: FactCont
     let terms_for_delta = contents.terms.clone();
     let max_supports = evaluation.budget.limits.max_supports_per_fact;
     let store = evaluation.facts.entry(predicate.to_owned()).or_default();
-    let outcome = if store.rows.contains_key(&contents.terms) {
+    let is_changed = if store.rows.contains_key(&contents.terms) {
         merge_existing_fact(store, contents, max_supports, &mut evaluation.budget)
     } else {
         insert_new_fact(store, contents);
-        MergeFactOutcome {
-            is_semantic_changed: true,
-            is_delta_dirty: true,
-        }
+        true
     };
-    if outcome.is_delta_dirty
+    if is_changed
         && let Some(round_deltas) = evaluation.round_deltas.as_mut()
         && let Some(updated) = evaluation
             .facts
@@ -1733,20 +1730,22 @@ fn add_fact(evaluation: &mut Evaluation<'_>, predicate: &str, contents: FactCont
             .rows
             .insert(terms_for_delta, updated.clone());
     }
-    outcome.is_semantic_changed
+    is_changed
 }
 
-struct MergeFactOutcome {
-    is_semantic_changed: bool,
-    is_delta_dirty: bool,
-}
-
+/// Merge an additional derivation into an already-materialized fact.
+///
+/// Returns `true` only when the fact's downstream-observable state changed
+/// (epistemic status upgraded, valid-time interval union expanded, or attached
+/// vault set grew). Pure provenance growth (new alternate supports, sources, or
+/// canonical roots) is recorded in-place and folded lazily by [`crate::lineage`]
+/// on read without re-queueing the already-derived tuple into `round_deltas`.
 fn merge_existing_fact(
     store: &mut FactStore,
     contents: FactContents,
     max_supports: usize,
     budget: &mut Budget<'_>,
-) -> MergeFactOutcome {
+) -> bool {
     let FactContents {
         terms,
         support,
@@ -1760,10 +1759,7 @@ fn merge_existing_fact(
     assert!(!support.rule_id.is_empty());
     assert_eq!(support.epistemic, epistemic);
     let Some(data) = store.rows.get_mut(&terms) else {
-        return MergeFactOutcome {
-            is_semantic_changed: false,
-            is_delta_dirty: false,
-        };
+        return false;
     };
     let prev_epistemic = data.epistemic;
     let was_active = data.is_active();
@@ -1773,16 +1769,12 @@ fn merge_existing_fact(
     let Some((is_validity_changed, is_validity_truncated)) =
         merge_bounded_validity(data, &validity, budget)
     else {
-        return MergeFactOutcome {
-            is_semantic_changed: false,
-            is_delta_dirty: false,
-        };
+        return false;
     };
     if is_validity_truncated {
         store.truncated = true;
     }
-    let is_semantic_changed = is_upgraded || is_validity_changed;
-    let (is_provenance_grew, is_support_truncated) = merge_fact_support(
+    let (is_vaults_grew, is_support_truncated) = merge_fact_support(
         data,
         FactSupportUpdate {
             support,
@@ -1799,10 +1791,7 @@ fn merge_existing_fact(
     if !was_active && is_now_active {
         index_active_terms(store, &terms);
     }
-    MergeFactOutcome {
-        is_semantic_changed,
-        is_delta_dirty: is_semantic_changed || is_provenance_grew,
-    }
+    is_upgraded || is_validity_changed || is_vaults_grew
 }
 
 fn merge_bounded_validity(
@@ -1848,10 +1837,7 @@ fn merge_fact_support(
         canonical_roots,
         vaults,
     } = update;
-    let prev_roots_len = data.canonical_roots.len();
-    let prev_sources_len = data.sources.len();
     let prev_vaults_len = data.vaults.len();
-    let prev_supports_len = data.supports.len();
     if let Some(existing) = data
         .supports
         .iter_mut()
@@ -1861,10 +1847,8 @@ fn merge_fact_support(
         data.sources.extend(sources);
         data.canonical_roots.extend(canonical_roots);
         data.vaults.extend(vaults);
-        let is_grew = data.canonical_roots.len() != prev_roots_len
-            || data.sources.len() != prev_sources_len
-            || data.vaults.len() != prev_vaults_len;
-        return (is_grew, false);
+        let is_vaults_grew = data.vaults.len() != prev_vaults_len;
+        return (is_vaults_grew, false);
     }
     if data.supports.len() >= max_supports {
         data.truncated = true;
@@ -1874,11 +1858,8 @@ fn merge_fact_support(
     data.sources.extend(sources);
     data.canonical_roots.extend(canonical_roots);
     data.vaults.extend(vaults);
-    let is_grew = data.canonical_roots.len() != prev_roots_len
-        || data.sources.len() != prev_sources_len
-        || data.vaults.len() != prev_vaults_len
-        || data.supports.len() != prev_supports_len;
-    (is_grew, false)
+    let is_vaults_grew = data.vaults.len() != prev_vaults_len;
+    (is_vaults_grew, false)
 }
 
 fn index_active_terms(store: &mut FactStore, terms: &FactKey) {

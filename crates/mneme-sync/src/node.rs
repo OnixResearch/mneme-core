@@ -309,7 +309,7 @@ impl std::fmt::Debug for SyncNode {
 impl SyncNode {
     /// Bind an Iroh endpoint and start capability-enforced blobs, gossip, and control protocols.
     pub async fn bind(config: SyncNodeConfig) -> crate::error::Result<Self> {
-        Self::bind_inner(config, None).await
+        Self::bind_inner(config, None, Vec::new()).await
     }
 
     /// Bind with a durable peer allowlist and revocation set rechecked at authorization boundaries.
@@ -320,12 +320,55 @@ impl SyncNode {
     ) -> crate::error::Result<Self> {
         let policy =
             crate::capability::policy::LiveAuthorization::open(paths, &config.revocations)?;
-        Self::bind_inner(config, Some(std::sync::Arc::new(policy))).await
+        Self::bind_inner(config, Some(std::sync::Arc::new(policy)), Vec::new()).await
+    }
+
+    /// Bind an Iroh endpoint with additional custom ALPN protocol handlers registered on the
+    /// node's confined [`iroh::protocol::Router`].
+    ///
+    /// Reserved built-in ALPNs ([`crate::protocol::SYNC_CONTROL_ALPN`], `iroh_blobs::ALPN`,
+    /// `iroh_gossip::ALPN`), empty or oversized ALPNs, and duplicate entries fail closed with
+    /// [`crate::error::Failure::InvalidConfig`] before any socket is bound. The underlying
+    /// `iroh::Endpoint` remains encapsulated, so `PrivateOnly` and `Disabled` relay policies
+    /// apply identically to built-in and custom ALPNs.
+    pub async fn bind_with_protocols<I, A, H>(
+        config: SyncNodeConfig,
+        extra_protocols: I,
+    ) -> crate::error::Result<Self>
+    where
+        I: IntoIterator<Item = (A, H)>,
+        A: AsRef<[u8]>,
+        H: Into<Box<dyn iroh::protocol::DynProtocolHandler>>,
+    {
+        let validated = validate_extra_protocols(extra_protocols)?;
+        Self::bind_inner(config, None, validated).await
+    }
+
+    /// Bind with a durable peer allowlist/revocation policy and additional custom ALPN handlers
+    /// on the node's confined [`iroh::protocol::Router`].
+    ///
+    /// Applies the same ALPN validation and endpoint confinement guarantees as
+    /// [`Self::bind_with_protocols`] and [`Self::bind_with_live_policy`].
+    pub async fn bind_with_live_policy_and_protocols<I, A, H>(
+        config: SyncNodeConfig,
+        paths: &crate::state::SyncPaths,
+        extra_protocols: I,
+    ) -> crate::error::Result<Self>
+    where
+        I: IntoIterator<Item = (A, H)>,
+        A: AsRef<[u8]>,
+        H: Into<Box<dyn iroh::protocol::DynProtocolHandler>>,
+    {
+        let validated = validate_extra_protocols(extra_protocols)?;
+        let policy =
+            crate::capability::policy::LiveAuthorization::open(paths, &config.revocations)?;
+        Self::bind_inner(config, Some(std::sync::Arc::new(policy)), validated).await
     }
 
     async fn bind_inner(
         config: SyncNodeConfig,
         durable_policy: Option<std::sync::Arc<crate::capability::policy::LiveAuthorization>>,
+        extra_protocols: Vec<(Vec<u8>, Box<dyn iroh::protocol::DynProtocolHandler>)>,
     ) -> crate::error::Result<Self> {
         let memory_lookup = iroh::address_lookup::memory::MemoryLookup::new();
         let confined: LookupConfined =
@@ -369,11 +412,14 @@ impl SyncNode {
         let control_handler =
             crate::protocol::SyncControlHandler::new(auth.clone(), scopes.clone(), hlc.clone());
 
-        let router = iroh::protocol::Router::builder(endpoint.clone())
+        let mut router_builder = iroh::protocol::Router::builder(endpoint.clone())
             .accept(iroh_blobs::ALPN, blobs_handler)
             .accept(iroh_gossip::ALPN, gossip_handler)
-            .accept(crate::protocol::SYNC_CONTROL_ALPN, control_handler)
-            .spawn();
+            .accept(crate::protocol::SYNC_CONTROL_ALPN, control_handler);
+        for (alpn, handler) in extra_protocols {
+            router_builder = router_builder.accept(alpn, handler);
+        }
+        let router = router_builder.spawn();
 
         let transport = crate::transport::IrohTransport::new(endpoint, blobs, gossip);
 
@@ -1925,6 +1971,69 @@ impl iroh::endpoint::EndpointHooks for GossipDialPolicy {
 /// Set once the endpoint's address-lookup registry holds only the node's filtered lookup.
 type LookupConfined = std::sync::Arc<std::sync::atomic::AtomicBool>;
 
+type ExtraProtocolEntry = (Vec<u8>, Box<dyn iroh::protocol::DynProtocolHandler>);
+
+/// Validate custom ALPN registrations before binding any network socket.
+fn validate_extra_protocols<I, A, H>(
+    extra_protocols: I,
+) -> crate::error::Result<Vec<ExtraProtocolEntry>>
+where
+    I: IntoIterator<Item = (A, H)>,
+    A: AsRef<[u8]>,
+    H: Into<Box<dyn iroh::protocol::DynProtocolHandler>>,
+{
+    const RESERVED_ALPNS: [&[u8]; 3] = [
+        iroh_blobs::ALPN,
+        iroh_gossip::ALPN,
+        crate::protocol::SYNC_CONTROL_ALPN,
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    let mut validated = Vec::new();
+    for (alpn, handler) in extra_protocols {
+        let alpn_bytes = alpn.as_ref().to_vec();
+        if alpn_bytes.is_empty() || alpn_bytes.len() > usize::from(u8::MAX) {
+            return Err(crate::error::Failure::InvalidConfig(
+                "custom ALPN must be between 1 and 255 bytes".to_owned(),
+            ));
+        }
+        if RESERVED_ALPNS.contains(&alpn_bytes.as_slice()) {
+            return Err(crate::error::Failure::InvalidConfig(format!(
+                "custom ALPN {} conflicts with a reserved SyncNode protocol",
+                String::from_utf8_lossy(&alpn_bytes)
+            )));
+        }
+        if !seen.insert(alpn_bytes.clone()) {
+            return Err(crate::error::Failure::InvalidConfig(format!(
+                "duplicate custom ALPN {}",
+                String::from_utf8_lossy(&alpn_bytes)
+            )));
+        }
+        validated.push((alpn_bytes, handler.into()));
+    }
+    Ok(validated)
+}
+
+/// Fail-closed `Disabled` relay dial policy refusing any target carrying a relay URL.
+#[derive(Debug)]
+struct NoRelayDialPolicy;
+
+impl iroh::endpoint::EndpointHooks for NoRelayDialPolicy {
+    async fn before_connect(
+        &self,
+        remote: &iroh::EndpointAddr,
+        _alpn: &[u8],
+    ) -> iroh::endpoint::BeforeConnectOutcome {
+        if remote.relay_urls().next().is_some() {
+            tracing::warn!(
+                peer = %remote.id,
+                "refused connect carrying a relay URL while relays are disabled"
+            );
+            return iroh::endpoint::BeforeConnectOutcome::Reject;
+        }
+        iroh::endpoint::BeforeConnectOutcome::Accept
+    }
+}
+
 /// Fail-closed `PrivateOnly` dial policy.
 ///
 /// Iroh 1.5 runs `before_connect` before it resolves the remote through the endpoint's
@@ -2035,7 +2144,13 @@ async fn bind_iroh_endpoint(
     if auth.durable_policy.is_some() {
         builder = builder.hooks(GossipDialPolicy(auth.clone()));
     }
-    if let Some(allowlist) = config.relay.private_allowlist() {
+    if matches!(config.relay, crate::protocol::RelayPreference::Disabled) {
+        builder = builder
+            .net_report_config(iroh::NetReportConfig::minimal())
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .dns_resolver(private_dns_resolver())
+            .hooks(NoRelayDialPolicy);
+    } else if let Some(allowlist) = config.relay.private_allowlist() {
         builder = apply_private_relay_policy(builder, config.discovery, allowlist, confined)?;
     }
     if matches!(
@@ -2273,5 +2388,175 @@ mod tests {
             matches!(after, iroh::endpoint::BeforeConnectOutcome::Accept),
             "a confined registry must accept an exactly allowlisted target: {after:?}"
         );
+    }
+
+    const TEST_CUSTOM_ALPN: &[u8] = b"/mneme/test-custom/1";
+
+    #[derive(Debug, Clone)]
+    struct EchoCustomProtocol;
+
+    impl iroh::protocol::ProtocolHandler for EchoCustomProtocol {
+        async fn accept(
+            &self,
+            connection: iroh::endpoint::Connection,
+        ) -> Result<(), iroh::protocol::AcceptError> {
+            let (mut send, mut recv) = connection.accept_bi().await?;
+            let payload = recv
+                .read_to_end(1024)
+                .await
+                .map_err(iroh::protocol::AcceptError::from_err)?;
+            send.write_all(&payload)
+                .await
+                .map_err(iroh::protocol::AcceptError::from_err)?;
+            send.finish()?;
+            connection.closed().await;
+            Ok(())
+        }
+    }
+
+    fn test_node_config(seed: u8, relay: crate::protocol::RelayPreference) -> SyncNodeConfig {
+        SyncNodeConfig {
+            secret_key: iroh::SecretKey::from_bytes(&[seed; 32]),
+            allowlist: crate::trust::SharedAllowlist::new(crate::trust::PeerAllowlist::new()),
+            revocations: crate::capability::SharedRevocationSet::new(
+                crate::capability::RevocationSet::new(),
+            ),
+            trusted_roots: std::collections::BTreeSet::new(),
+            clock: std::sync::Arc::new(mneme_store::FixedClock::new(
+                mneme_core::Timestamp::from_nanos(1_700_000_000_000_000_000),
+            )),
+            discovery: crate::protocol::DiscoveryMode::OfflineLoopback,
+            relay,
+            bind_addrs: vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))],
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_with_protocols_refuses_reserved_duplicate_and_empty_alpns() {
+        for reserved in [
+            crate::protocol::SYNC_CONTROL_ALPN,
+            iroh_blobs::ALPN,
+            iroh_gossip::ALPN,
+        ] {
+            let err = SyncNode::bind_with_protocols(
+                test_node_config(70, crate::protocol::RelayPreference::Disabled),
+                [(reserved, EchoCustomProtocol)],
+            )
+            .await
+            .expect_err("reserved ALPN override must fail closed");
+            assert!(
+                matches!(err, crate::error::Failure::InvalidConfig(_)),
+                "expected InvalidConfig for reserved ALPN, got {err:?}"
+            );
+        }
+
+        let dup_err = SyncNode::bind_with_protocols(
+            test_node_config(71, crate::protocol::RelayPreference::Disabled),
+            [
+                (TEST_CUSTOM_ALPN, EchoCustomProtocol),
+                (TEST_CUSTOM_ALPN, EchoCustomProtocol),
+            ],
+        )
+        .await
+        .expect_err("duplicate custom ALPN must fail closed");
+        assert!(matches!(dup_err, crate::error::Failure::InvalidConfig(_)));
+
+        let empty_err = SyncNode::bind_with_protocols(
+            test_node_config(72, crate::protocol::RelayPreference::Disabled),
+            [(b"".as_slice(), EchoCustomProtocol)],
+        )
+        .await
+        .expect_err("empty custom ALPN must fail closed");
+        assert!(matches!(empty_err, crate::error::Failure::InvalidConfig(_)));
+    }
+
+    #[tokio::test]
+    async fn bind_with_protocols_serves_custom_alpn_under_private_only_and_disabled_confinement() {
+        let allowed = relay("http://127.0.0.1:9/private/");
+        let (unlisted, accepted) = counting_listener();
+        let allowlist = crate::protocol::PrivateRelayAllowlist::new([allowed.clone()])
+            .expect("private relay allowlist");
+
+        let server = SyncNode::bind_with_protocols(
+            test_node_config(
+                73,
+                crate::protocol::RelayPreference::PrivateOnly(allowlist.clone()),
+            ),
+            [(TEST_CUSTOM_ALPN, EchoCustomProtocol)],
+        )
+        .await
+        .expect("bind server with custom ALPN");
+        let client = SyncNode::bind_with_protocols(
+            test_node_config(74, crate::protocol::RelayPreference::PrivateOnly(allowlist)),
+            std::iter::empty::<(&[u8], EchoCustomProtocol)>(),
+        )
+        .await
+        .expect("bind private-only client");
+
+        // Address lookup confinement holds on nodes bound with custom ALPNs.
+        assert_eq!(lookup_services(&server).len(), 1);
+        assert_eq!(lookup_services(&client).len(), 1);
+
+        // Dial the custom ALPN over loopback and verify round-trip payload.
+        let conn =
+            tokio::time::timeout(DIAL_WINDOW, client.connect(server.addr(), TEST_CUSTOM_ALPN))
+                .await
+                .expect("custom ALPN connect within dial window")
+                .expect("custom ALPN connect succeeds");
+        let (mut send, mut recv) = conn.open_bi().await.expect("open bi");
+        send.write_all(b"hello-custom-alpn")
+            .await
+            .expect("write custom payload");
+        send.finish().expect("finish send");
+        let echoed = recv.read_to_end(1024).await.expect("read echoed payload");
+        assert_eq!(echoed, b"hello-custom-alpn");
+        conn.close(0_u32.into(), b"done");
+
+        // PrivateOnly dial policy still rejects unlisted relay URLs on the custom ALPN.
+        let unlisted_target =
+            iroh::EndpointAddr::new(server.node_id()).with_relay_url(unlisted.clone());
+        let refusal = tokio::time::timeout(
+            DIAL_WINDOW,
+            client.connect(unlisted_target, TEST_CUSTOM_ALPN),
+        )
+        .await
+        .expect("dial hook refuses before dial window closes")
+        .expect_err("unlisted relay on custom ALPN must be refused");
+        assert!(
+            refusal.to_string().contains("rejected locally"),
+            "unexpected dial failure: {refusal}"
+        );
+
+        // Disabled relay policy also rejects targets carrying a relay URL on the custom ALPN.
+        let disabled_client = SyncNode::bind_with_protocols(
+            test_node_config(75, crate::protocol::RelayPreference::Disabled),
+            std::iter::empty::<(&[u8], EchoCustomProtocol)>(),
+        )
+        .await
+        .expect("bind disabled client");
+        let disabled_refusal = tokio::time::timeout(
+            DIAL_WINDOW,
+            disabled_client.connect(
+                iroh::EndpointAddr::new(server.node_id()).with_relay_url(unlisted),
+                TEST_CUSTOM_ALPN,
+            ),
+        )
+        .await
+        .expect("disabled dial hook refuses before dial window closes")
+        .expect_err("relay URL under Disabled must be refused");
+        assert!(
+            disabled_refusal.to_string().contains("rejected locally"),
+            "unexpected disabled dial failure: {disabled_refusal}"
+        );
+
+        tokio::time::sleep(SETTLE_WINDOW).await;
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        disabled_client
+            .shutdown()
+            .await
+            .expect("shutdown disabled client");
+        client.shutdown().await.expect("shutdown client");
+        server.shutdown().await.expect("shutdown server");
     }
 }

@@ -283,6 +283,38 @@ fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
     left.dev() == right.dev() && left.ino() == right.ino()
 }
 
+fn sidecar_path(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
+}
+
+/// Inspect SQLite sidecar files (`-wal`, `-shm`, `-journal`) beside `path`
+/// without following symbolic links, refusing any existing sidecar that is not
+/// a regular file. Returns `true` when a non-empty regular `-wal` file exists.
+fn require_regular_sidecars(path: &std::path::Path) -> crate::error::Result<bool> {
+    let mut has_wal = false;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = sidecar_path(path, suffix);
+        match std::fs::symlink_metadata(&sidecar) {
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                return Err(unsafe_key_path(
+                    &sidecar,
+                    "key-tree sidecar is not a regular file",
+                ));
+            }
+            Ok(metadata) => {
+                if suffix == "-wal" && metadata.len() > 0 {
+                    has_wal = true;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(crate::error::Failure::io(&sidecar, error)),
+        }
+    }
+    Ok(has_wal)
+}
+
 /// Most key-tree entries one directory digest lists; a directory beyond it
 /// hashes to its own value, so it still invalidates every verified fact.
 const MAX_KEY_FILES: usize = 65_536;
@@ -397,6 +429,7 @@ impl PuncturableTree {
         // path that a symbolic link replaced in between.
         let _existing = existing_key_file(root, scope)?;
         let path = db_path(root, scope);
+        let _has_wal = require_regular_sidecars(&path)?;
         let connection = rusqlite::Connection::open_with_flags(
             &path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -415,8 +448,9 @@ impl PuncturableTree {
 
     /// Open an existing GGM key tree for `scope` without creating a new one.
     ///
-    /// A key-tree path that is a symbolic link or not a regular file is refused,
-    /// and SQLite opens it without following a link or creating a file.
+    /// A key-tree path or SQLite sidecar (`-wal`, `-shm`, `-journal`) that is a
+    /// symbolic link or not a regular file is refused, and SQLite opens the
+    /// database without following a link or creating a file.
     pub fn open_existing(
         root: &std::path::Path,
         scope: &mneme_core::ScopeId,
@@ -424,6 +458,7 @@ impl PuncturableTree {
         let Some(path) = existing_key_file(root, scope)? else {
             return Ok(None);
         };
+        let _has_wal = require_regular_sidecars(&path)?;
         let connection = rusqlite::Connection::open_with_flags(
             &path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -440,11 +475,12 @@ impl PuncturableTree {
     /// Open an existing GGM key tree for `scope` for key derivation only.
     ///
     /// The connection is read-only and never writes the key tree. Without a
-    /// non-empty write-ahead log, wherever the key tree lives, the file is
-    /// opened as immutable, so no `-wal` or `-shm` sidecar is created; with one,
-    /// it is opened read-only so its committed frames are read. A key-tree path
-    /// that is a symbolic link or not a regular file is refused, and SQLite
-    /// opens it without following a link.
+    /// non-empty regular write-ahead log, wherever the key tree lives, the file
+    /// is opened as immutable, so no `-wal` or `-shm` sidecar is created; with
+    /// one, it is opened read-only so its committed frames are read. A key-tree
+    /// path or SQLite sidecar (`-wal`, `-shm`, `-journal`) that is a symbolic
+    /// link or not a regular file is refused fail-closed, and SQLite opens the
+    /// database without following a link.
     pub fn open_existing_read_only(
         root: &std::path::Path,
         scope: &mneme_core::ScopeId,
@@ -452,9 +488,7 @@ impl PuncturableTree {
         let Some(path) = existing_key_file(root, scope)? else {
             return Ok(None);
         };
-        let mut wal = path.clone().into_os_string();
-        wal.push("-wal");
-        let has_wal = std::fs::symlink_metadata(&wal).is_ok_and(|metadata| metadata.len() > 0);
+        let has_wal = require_regular_sidecars(&path)?;
         let connection = if has_wal {
             rusqlite::Connection::open_with_flags(
                 &path,
@@ -989,5 +1023,77 @@ mod tests {
         };
         let decoded = KeyPunctureBarrier::from_value(&barrier.to_value()).expect("decode");
         assert_eq!(decoded, barrier);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_existing_read_only_refuses_symlinked_wal_and_shm_sidecars() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let scope = mneme_core::ScopeId::new(mneme_core::ScopeClass::User, "confidential-wal-link")
+            .expect("scope");
+        let expected_dek = {
+            let tree = PuncturableTree::open_or_init(temp.path(), &scope).expect("init tree");
+            *tree.derive_dek(0, "baseline").expect("derive baseline")
+        };
+        let key_file = db_path(temp.path(), &scope);
+        let wal_path = sidecar_path(&key_file, "-wal");
+        let shm_path = sidecar_path(&key_file, "-shm");
+        for sidecar in [&wal_path, &shm_path] {
+            if std::fs::symlink_metadata(sidecar).is_ok() {
+                std::fs::remove_file(sidecar).expect("remove clean sidecar");
+            }
+        }
+
+        // Symlinked -wal pointing to a non-empty external target must fail closed.
+        let decoy = temp.path().join("external-wal-target");
+        std::fs::write(&decoy, b"not-a-real-wal-payload").expect("write decoy");
+        std::os::unix::fs::symlink(&decoy, &wal_path).expect("symlink -wal");
+        let wal_err = PuncturableTree::open_existing_read_only(temp.path(), &scope)
+            .err()
+            .expect("symlinked -wal must be refused");
+        assert!(
+            matches!(wal_err, crate::error::Failure::UnsupportedLayout(_)),
+            "expected UnsupportedLayout for symlinked -wal, got {wal_err:?}"
+        );
+        let rw_err = PuncturableTree::open_existing(temp.path(), &scope)
+            .err()
+            .expect("open_existing must also refuse symlinked -wal");
+        assert!(
+            matches!(rw_err, crate::error::Failure::UnsupportedLayout(_)),
+            "expected UnsupportedLayout for open_existing with symlinked -wal, got {rw_err:?}"
+        );
+        std::fs::remove_file(&wal_path).expect("remove -wal symlink");
+
+        // Dangling symlink at -wal must also fail closed.
+        std::os::unix::fs::symlink(temp.path().join("missing-target"), &wal_path)
+            .expect("dangling symlink -wal");
+        let dangling_err = PuncturableTree::open_existing_read_only(temp.path(), &scope)
+            .err()
+            .expect("dangling symlinked -wal must be refused");
+        assert!(
+            matches!(dangling_err, crate::error::Failure::UnsupportedLayout(_)),
+            "expected UnsupportedLayout for dangling -wal, got {dangling_err:?}"
+        );
+        std::fs::remove_file(&wal_path).expect("remove dangling -wal symlink");
+
+        // Symlinked -shm must also fail closed.
+        std::os::unix::fs::symlink(&decoy, &shm_path).expect("symlink -shm");
+        let shm_err = PuncturableTree::open_existing_read_only(temp.path(), &scope)
+            .err()
+            .expect("symlinked -shm must be refused");
+        assert!(
+            matches!(shm_err, crate::error::Failure::UnsupportedLayout(_)),
+            "expected UnsupportedLayout for symlinked -shm, got {shm_err:?}"
+        );
+        std::fs::remove_file(&shm_path).expect("remove -shm symlink");
+
+        // Once symlinks are removed, read-only open succeeds cleanly and derives the same DEK.
+        let ro = PuncturableTree::open_existing_read_only(temp.path(), &scope)
+            .expect("clean read-only open")
+            .expect("existing tree");
+        assert_eq!(
+            *ro.derive_dek(0, "after").expect("derive after"),
+            expected_dek
+        );
     }
 }

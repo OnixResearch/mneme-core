@@ -1223,3 +1223,215 @@ fn canonical_is_a_reserved_rule_id_and_leaves_are_structural() {
         vec![("relation".to_owned(), roots)]
     );
 }
+
+/// Build a workspace with `n` functions and custom `(caller, callee)` call edges.
+fn call_graph(n: u32, edges: &[(u32, u32)]) -> Chain {
+    let temp = tempfile::tempdir().expect("temp");
+    let mut workspace = mneme_store::Workspace::create(
+        temp.path(),
+        mneme_store::WorkspaceConfig {
+            clock: Box::new(mneme_store::FixedClock::new(
+                mneme_core::Timestamp::from_nanos(1_000),
+            )),
+            faults: Box::new(mneme_store::NoFaults),
+        },
+    )
+    .expect("create");
+    let endpoint = |id| mneme_core::Reference::local(id, mneme_core::RecordKind::Entity).to_value();
+    let mut records = (0..n).map(function_draft).collect::<Vec<_>>();
+    for (edge_idx, &(caller, callee)) in edges.iter().enumerate() {
+        let idx = u32::try_from(edge_idx).expect("edge index fits u32");
+        records.push(mneme_store::RecordDraft {
+            schema_version: 1,
+            kind: mneme_core::RecordKind::Relation,
+            record_id: call_id(idx),
+            revision_id: mneme_core::RevisionId::from_bytes(tagged(0x2c, idx)),
+            predecessor: None,
+            scope: scope(),
+            payload: mneme_core::Payload::new([
+                (
+                    mneme_core::Symbol::from("relation-type"),
+                    mneme_core::Value::symbol("calls"),
+                ),
+                (
+                    mneme_core::Symbol::from("from"),
+                    endpoint(function_id(caller)),
+                ),
+                (
+                    mneme_core::Symbol::from("to"),
+                    endpoint(function_id(callee)),
+                ),
+                (
+                    mneme_core::Symbol::from("properties"),
+                    mneme_core::Value::dictionary([]),
+                ),
+            ]),
+        });
+    }
+    workspace
+        .commit(mneme_store::CommitCommand {
+            base: workspace.current_revision().expect("base"),
+            actor: "provenance-scaling".to_owned(),
+            scope: scope(),
+            idempotency_key: format!("graph-{n}-{}", edges.len()),
+            records,
+            source_blobs: Vec::new(),
+            publications: Vec::new(),
+            import_candidates: Vec::new(),
+            retention: None,
+        })
+        .expect("commit graph");
+    Chain {
+        _temp: temp,
+        workspace,
+    }
+}
+
+#[test]
+fn dense_cyclic_reachability_does_not_blow_up_with_max_supports() {
+    let n = 20_u32;
+    let mut edges = Vec::new();
+    for i in 0..n {
+        for step in 1..=3_u32 {
+            if i + step < n {
+                edges.push((i, i + step));
+            }
+        }
+    }
+    // Back edges forming overlapping cycles across the dense diamond graph.
+    edges.extend_from_slice(&[(19, 0), (14, 4), (9, 1), (17, 7)]);
+
+    let mut graph = call_graph(n, &edges);
+
+    let mut limits_one = limits();
+    limits_one.max_supports_per_fact = 1;
+    let build_one = build_with(&mut graph, blast_radius_bundle(), limits_one);
+
+    let mut limits_eight = limits();
+    limits_eight.max_supports_per_fact = 8;
+    let build_eight = build_with(&mut graph, blast_radius_bundle(), limits_eight);
+
+    assert_eq!(
+        build_eight.status(),
+        mneme_datalog::ExecutionStatus::Complete
+    );
+    let rows_one = query_all(&mut graph, &build_one);
+    let rows_eight = query_all(&mut graph, &build_eight);
+    assert_eq!(rows_one.len(), usize::try_from(n * n).expect("n*n"));
+    assert_eq!(rows_eight.len(), usize::try_from(n * n).expect("n*n"));
+    assert_eq!(row_pairs(n, &rows_eight), row_pairs(n, &rows_one));
+
+    let committed_call_ids: std::collections::BTreeSet<_> = (0..u32::try_from(edges.len())
+        .expect("len"))
+        .map(call_id)
+        .collect();
+    let mut multi_support_rows = 0_usize;
+    for row in &rows_eight {
+        assert!(
+            !row.supports.is_empty(),
+            "every row must retain valid support"
+        );
+        if row.supports.len() > 1 {
+            multi_support_rows += 1;
+        }
+        let roots: std::collections::BTreeSet<_> = row
+            .supports
+            .iter()
+            .flat_map(|support| support.premises.iter())
+            .flat_map(|premise| premise.canonical_roots.iter().copied())
+            .collect();
+        assert!(
+            !roots.is_empty(),
+            "every row must resolve non-empty transitive canonical roots"
+        );
+        assert!(
+            roots.is_subset(&committed_call_ids),
+            "every canonical root must be a committed call edge"
+        );
+    }
+    assert!(
+        multi_support_rows > 0,
+        "dense cyclic graph must still record multiple distinct supports per fact"
+    );
+    assert_eq!(
+        build_eight.work(),
+        build_one.work(),
+        "growing supports up to max_supports_per_fact must not re-queue already-derived tuples"
+    );
+}
+
+#[test]
+fn deep_recursive_chain_add_rule_completes_rapidly_in_repl_session() {
+    let depth = 45_u32;
+    let nodes = depth + 1;
+    let mut c = chain(nodes);
+    let mut session = mneme_datalog::ReplSession::open(
+        &mut c.workspace,
+        mneme_datalog::ReplSessionRequest {
+            actor: "provenance-scaling".to_owned(),
+            scope: scope(),
+            revision: None,
+            limits: mneme_datalog::ReplLimits {
+                per_step: mneme_datalog::Limits {
+                    max_work: 50_000_000,
+                    max_time_ms: if cfg!(debug_assertions) {
+                        15_000
+                    } else {
+                        5_000
+                    },
+                    max_result_rows: 100_000,
+                    max_supports_per_fact: 8,
+                    max_recursion_depth: 128,
+                },
+                max_total_work: 100_000_000,
+                max_rules: 32,
+                max_total_rows: 100_000,
+            },
+            incomplete_extents: std::collections::BTreeSet::new(),
+            complete_predicates: std::collections::BTreeSet::from(["relation".to_owned()]),
+            access: mneme_memory::Access::Operator,
+            at: None,
+        },
+    )
+    .expect("open repl session");
+
+    let bundle = blast_radius_bundle();
+    session
+        .add_rule(bundle.rules[0].clone())
+        .expect("add base rule");
+    let summary = session
+        .add_rule(bundle.rules[1].clone())
+        .expect("add recursive rule");
+    assert_eq!(summary.status, mneme_datalog::ExecutionStatus::Complete);
+    assert!(
+        summary.step_work <= 25_000,
+        "deep recursive add_rule must stay O(rows), got step_work={}",
+        summary.step_work
+    );
+
+    let result = session
+        .query_relation(None, mneme_datalog::Query::all("blast_radius", 0))
+        .expect("query blast_radius");
+    assert!(result.exhaustive);
+    let expected_rows = usize::try_from(depth * (depth + 1) / 2).expect("rows");
+    assert_eq!(result.rows.len(), expected_rows);
+    assert_eq!(row_pairs(nodes, &result.rows), reference_pairs(nodes));
+
+    let deepest = result
+        .rows
+        .iter()
+        .find(|row| {
+            row.values.len() == 2
+                && row.values[0] == function_id(depth).to_value()
+                && row.values[1] == function_id(0).to_value()
+        })
+        .expect("deepest pair (f_depth, f_0)");
+    let all_edges: std::collections::BTreeSet<_> = (0..depth).map(call_id).collect();
+    let deepest_roots: std::collections::BTreeSet<_> = deepest
+        .supports
+        .iter()
+        .flat_map(|support| support.premises.iter())
+        .flat_map(|premise| premise.canonical_roots.iter().copied())
+        .collect();
+    assert_eq!(deepest_roots, all_edges);
+}

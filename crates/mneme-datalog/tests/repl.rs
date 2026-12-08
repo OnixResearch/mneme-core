@@ -1024,9 +1024,11 @@ fn dbsp_zset_incremental_advance_matches_from_scratch_and_reduces_work() {
     for rule in dbsp_test_rules() {
         scratch_rev1.add_rule(rule).expect("scratch rev1 add");
     }
+    // Eliminating O(rounds * keys) rebuild overhead halved from-scratch work (~3.2k vs ~7.3k)
+    // while incremental rev1 advance (which extends the 15-hop `reach` chain) still cuts work >3x.
     assert!(
-        adv1.step_work * 5 < scratch_rev1.total_work(),
-        "expected >5x work reduction on rev1 advance: inc={} vs full={}",
+        adv1.step_work * 3 < scratch_rev1.total_work(),
+        "expected >3x work reduction on rev1 advance: inc={} vs full={}",
         adv1.step_work,
         scratch_rev1.total_work()
     );

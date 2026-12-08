@@ -389,6 +389,24 @@ impl RuleState {
         Ok(delta_out)
     }
 
+    pub(crate) fn active_binding_count_for(&self, head_terms: &FactKey) -> usize {
+        if self.aggregate.is_some() {
+            return self
+                .agg_group_outputs
+                .iter()
+                .filter(|(_, (output_row, _))| output_row == head_terms)
+                .map(|(group_key, _)| {
+                    self.agg_groups.get(group_key).map_or(0, |bucket| {
+                        bucket.iter().filter(|(_, w)| w.is_active()).count()
+                    })
+                })
+                .sum();
+        }
+        self.head_binding_weights
+            .get(head_terms)
+            .map_or(0, |zset| zset.iter().filter(|(_, w)| w.is_active()).count())
+    }
+
     pub(crate) fn ordinary_bindings_for(&self, head_terms: &FactKey) -> Vec<Binding> {
         self.head_binding_weights
             .get(head_terms)
@@ -505,6 +523,9 @@ pub(crate) struct ComponentRoundState {
     pub(crate) rule_states: std::collections::BTreeMap<String, RuleState>,
     pub(crate) derived_multisets: EpistemicFactDeltaMap,
     pub(crate) derived_sets: EpistemicFactDeltaMap,
+    /// Keys that became active for the first time in this round (not active in the prior round).
+    pub(crate) newly_active:
+        std::collections::BTreeMap<String, std::collections::BTreeSet<FactKey>>,
 }
 
 /// One dependency-connected predicate component within a single stratum.
@@ -1641,9 +1662,9 @@ struct RebuildComponentTarget<'a> {
     key_ctx: RebuildKeyContext<'a>,
 }
 
-/// Rebuild `FactData` for the exact O(Delta) `keys_to_refresh` in a single pass
-/// over `component.rounds`, reading converged `EpistemicStatus` in O(1) from
-/// `relations` and interning every derived support into `justifications`.
+/// Rebuild `FactData` for the exact O(Delta) `keys_to_refresh` in derivation order
+/// using each round's `newly_active` index, reading converged `EpistemicStatus` in
+/// O(1) from `relations` and interning every derived support into `justifications`.
 fn rebuild_component_keys_once(
     target: RebuildComponentTarget<'_>,
     budget: &mut crate::engine::Budget<'_>,
@@ -1656,8 +1677,12 @@ fn rebuild_component_keys_once(
         relations,
         key_ctx,
     } = target;
+    let Some(last_round_idx) = component.rounds.len().checked_sub(1) else {
+        return false;
+    };
     let mut is_any_truncated = false;
-    for round in &component.rounds {
+    let mut pending_final_check: Vec<(&str, &FactKey, usize)> = Vec::new();
+    for (round_idx, round) in component.rounds.iter().enumerate() {
         if !budget.is_active() {
             return is_any_truncated;
         }
@@ -1668,17 +1693,25 @@ fn rebuild_component_keys_once(
             let Some(keys) = keys_to_refresh.get(pred) else {
                 continue;
             };
-            let Some(round_set) = round.derived_sets.get(pred) else {
+            let Some(newly_active) = round.newly_active.get(pred) else {
                 continue;
             };
-            for key in keys {
+            if keys.is_empty() || newly_active.is_empty() {
+                continue;
+            }
+            let (outer, inner) = if newly_active.len() <= keys.len() {
+                (newly_active, keys)
+            } else {
+                (keys, newly_active)
+            };
+            for key in outer {
                 if !budget.is_active() {
                     break;
                 }
-                if !round_set.epistemic_status(key).is_active() {
+                if !inner.contains(key) {
                     continue;
                 }
-                if rebuild_fact_key_from_round(
+                let (is_truncated, binding_count) = rebuild_fact_key_from_round(
                     RoundKeyTarget {
                         component,
                         round,
@@ -1688,9 +1721,57 @@ fn rebuild_component_keys_once(
                     key_ctx,
                     budget,
                     store_map,
-                ) {
+                );
+                if is_truncated {
                     is_any_truncated = true;
                 }
+                if round_idx < last_round_idx {
+                    pending_final_check.push((pred.as_str(), key, binding_count));
+                }
+            }
+        }
+    }
+    if last_round_idx > 0 && budget.is_active() {
+        let last_round = &component.rounds[last_round_idx];
+        let is_federated = key_ctx.context.vaults.len() > 1;
+        let always_validity = crate::FactValidity::always();
+        for (pred, key, initial_bindings) in pending_final_check {
+            if !budget.is_active() {
+                return is_any_truncated;
+            }
+            let final_bindings = active_binding_count_in_round(component, last_round, pred, key);
+            let last_epistemic = last_round
+                .derived_sets
+                .get(pred)
+                .map_or(crate::EpistemicStatus::Rejected, |set| {
+                    set.epistemic_status(key)
+                });
+            let needs_refresh = final_bindings != initial_bindings
+                || is_federated
+                || store_map
+                    .get(pred)
+                    .and_then(|store| store.rows.get(key))
+                    .is_none_or(|data| {
+                        data.epistemic != last_epistemic
+                            || data.validity != always_validity
+                            || data.vaults.len() > 1
+                    });
+            if !needs_refresh {
+                continue;
+            }
+            let (is_truncated, _) = rebuild_fact_key_from_round(
+                RoundKeyTarget {
+                    component,
+                    round: last_round,
+                    pred,
+                    key,
+                },
+                key_ctx,
+                budget,
+                store_map,
+            );
+            if is_truncated {
+                is_any_truncated = true;
             }
         }
     }
@@ -1721,6 +1802,25 @@ fn rebuild_component_keys_once(
     is_any_truncated
 }
 
+fn active_binding_count_in_round(
+    component: &ComponentState,
+    round: &ComponentRoundState,
+    pred: &str,
+    key: &FactKey,
+) -> usize {
+    let mut total = 0_usize;
+    for rule_id in &component.rule_ids {
+        let Some(rule_state) = round.rule_states.get(rule_id) else {
+            continue;
+        };
+        if rule_state.rule.head.predicate != pred {
+            continue;
+        }
+        total = total.saturating_add(rule_state.active_binding_count_for(key));
+    }
+    total
+}
+
 struct RoundKeyTarget<'a> {
     component: &'a ComponentState,
     round: &'a ComponentRoundState,
@@ -1733,7 +1833,7 @@ fn rebuild_fact_key_from_round(
     key_ctx: RebuildKeyContext<'_>,
     budget: &mut crate::engine::Budget<'_>,
     store_map: &mut std::collections::BTreeMap<String, crate::engine::FactStore>,
-) -> bool {
+) -> (bool, usize) {
     let RoundKeyTarget {
         component,
         round,
@@ -1742,13 +1842,18 @@ fn rebuild_fact_key_from_round(
     } = target;
     assert!(!pred.is_empty());
     if !budget.is_active() {
-        return false;
+        return (false, 0);
     }
     let mut is_any_truncated = false;
-    let mut target_store = store_map.get(pred).cloned().unwrap_or_default();
+    let mut total_bindings = 0_usize;
+    // Clone only the single row for `key` rather than the entire predicate store.
+    let mut single_store = crate::engine::FactStore::default();
+    if let Some(existing) = store_map.get(pred).and_then(|store| store.rows.get(key)) {
+        single_store.rows.insert(key.clone(), existing.clone());
+    }
     for rule_id in &component.rule_ids {
         if !budget.is_active() {
-            return is_any_truncated;
+            return (is_any_truncated, total_bindings);
         }
         let Some(rule_state) = round.rule_states.get(rule_id) else {
             continue;
@@ -1764,6 +1869,7 @@ fn rebuild_fact_key_from_round(
         if bindings.is_empty() {
             continue;
         }
+        total_bindings = total_bindings.saturating_add(bindings.len());
         let build_req = crate::engine::FactDataBuildRequest {
             rule: &rule_state.rule,
             context: key_ctx.context,
@@ -1777,13 +1883,13 @@ fn rebuild_fact_key_from_round(
             crate::engine::build_aggregate_fact_data_from_bindings(
                 build_req,
                 budget,
-                &mut target_store,
+                &mut single_store,
             )
         } else {
             crate::engine::build_ordinary_fact_data_from_bindings(
                 build_req,
                 budget,
-                &mut target_store,
+                &mut single_store,
             )
         };
         if is_truncated {
@@ -1791,10 +1897,16 @@ fn rebuild_fact_key_from_round(
         }
     }
     if !budget.is_active() {
-        return is_any_truncated;
+        return (is_any_truncated, total_bindings);
     }
-    store_map.insert(pred.to_owned(), target_store);
-    is_any_truncated
+    if let Some(updated) = single_store.rows.remove(key) {
+        let dest = store_map.entry(pred.to_owned()).or_default();
+        dest.rows.insert(key.clone(), updated);
+        if single_store.truncated {
+            dest.truncated = true;
+        }
+    }
+    (is_any_truncated, total_bindings)
 }
 
 type ComponentStepDelta = (EpistemicFactDeltaMap, EpistemicFactDeltaMap);
@@ -1827,6 +1939,12 @@ enum BuildPhase {
 enum ExternalDeltaPolicy {
     Apply,
     Skip,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoundTemplateOrigin {
+    Existing,
+    Fresh,
 }
 
 impl ComponentState {
@@ -1914,7 +2032,8 @@ impl ComponentState {
                 "budget exhausted during incremental fixpoint".to_owned(),
             ));
         }
-        let (mut round, ext_policy) = self.select_round_template(round_idx, phase, loop_state);
+        let (mut round, ext_policy, origin) =
+            self.select_round_template(round_idx, phase, loop_state);
         let round_input_deltas = build_round_inputs(
             &self.predicates,
             ext_policy,
@@ -1936,8 +2055,12 @@ impl ComponentState {
             &self.predicates,
             &mut round,
             &round_m_deltas,
-            phase,
-            &loop_state.prev_round_new_sets,
+            RoundDistinctUpdate {
+                phase,
+                origin,
+                prev_round_new_sets: &loop_state.prev_round_new_sets,
+                prev_round_delta_x: &loop_state.prev_round_delta_x,
+            },
         )?;
         let is_fixpoint = !self.is_recursive || round_new_sets == loop_state.prev_round_new_sets;
         loop_state.next_rounds.push(round);
@@ -1951,24 +2074,46 @@ impl ComponentState {
         round_idx: usize,
         phase: BuildPhase,
         loop_state: &ComponentLoopState<'_>,
-    ) -> (ComponentRoundState, ExternalDeltaPolicy) {
+    ) -> (
+        ComponentRoundState,
+        ExternalDeltaPolicy,
+        RoundTemplateOrigin,
+    ) {
         if round_idx < self.rounds.len() {
-            (self.rounds[round_idx].clone(), ExternalDeltaPolicy::Apply)
+            (
+                self.rounds[round_idx].clone(),
+                ExternalDeltaPolicy::Apply,
+                RoundTemplateOrigin::Existing,
+            )
         } else if phase == BuildPhase::Initial {
             if let Some(last_new) = loop_state.next_rounds.last() {
-                (last_new.clone(), ExternalDeltaPolicy::Skip)
+                let mut cloned = last_new.clone();
+                cloned.newly_active.clear();
+                (
+                    cloned,
+                    ExternalDeltaPolicy::Skip,
+                    RoundTemplateOrigin::Fresh,
+                )
             } else {
                 (
                     empty_round_for_component(loop_state.program, self),
                     ExternalDeltaPolicy::Apply,
+                    RoundTemplateOrigin::Fresh,
                 )
             }
         } else if let Some(last) = self.rounds.last() {
-            (last.clone(), ExternalDeltaPolicy::Apply)
+            let mut cloned = last.clone();
+            cloned.newly_active.clear();
+            (
+                cloned,
+                ExternalDeltaPolicy::Apply,
+                RoundTemplateOrigin::Fresh,
+            )
         } else {
             (
                 empty_round_for_component(loop_state.program, self),
                 ExternalDeltaPolicy::Apply,
+                RoundTemplateOrigin::Fresh,
             )
         }
     }
@@ -2135,14 +2280,26 @@ fn component_has_incomplete_non_monotonic(
         })
 }
 
+struct RoundDistinctUpdate<'a> {
+    phase: BuildPhase,
+    origin: RoundTemplateOrigin,
+    prev_round_new_sets: &'a EpistemicFactDeltaMap,
+    prev_round_delta_x: &'a EpistemicFactDeltaMap,
+}
+
 fn apply_round_distinct_deltas(
     predicates: &std::collections::BTreeSet<String>,
     round: &mut ComponentRoundState,
     round_m_deltas: &EpistemicFactDeltaMap,
-    phase: BuildPhase,
-    prev_round_new_sets: &EpistemicFactDeltaMap,
+    update: RoundDistinctUpdate<'_>,
 ) -> Result<ComponentStepDelta, crate::Error> {
     assert!(!predicates.is_empty());
+    let RoundDistinctUpdate {
+        phase,
+        origin,
+        prev_round_new_sets,
+        prev_round_delta_x,
+    } = update;
     let pairs = predicates
         .iter()
         .map(|pred| {
@@ -2156,12 +2313,52 @@ fn apply_round_distinct_deltas(
             } else {
                 crate::zset::EpistemicZSet::new()
             };
+            let prev_s = prev_round_new_sets.get(pred);
             let effective_delta = if phase == BuildPhase::Initial {
-                let prev_s = prev_round_new_sets.get(pred).cloned().unwrap_or_default();
-                x_prev.subtract(&prev_s)?
+                let prev_clone = prev_s.cloned().unwrap_or_default();
+                x_prev.subtract(&prev_clone)?
             } else {
-                x_delta
+                x_delta.clone()
             };
+            let newly_active = round.newly_active.entry(pred.clone()).or_default();
+            let is_active_in_prev =
+                |key: &FactKey| prev_s.is_some_and(|set| set.epistemic_status(key).is_active());
+            match (phase, origin) {
+                (BuildPhase::Initial, _) => {
+                    newly_active.clear();
+                    for (key, _) in effective_delta.iter() {
+                        if x_prev.epistemic_status(key).is_active() && !is_active_in_prev(key) {
+                            newly_active.insert(key.clone());
+                        }
+                    }
+                }
+                (BuildPhase::Incremental, RoundTemplateOrigin::Fresh) => {
+                    newly_active.clear();
+                    for (key, weight) in x_prev.iter() {
+                        if weight.is_active() && !is_active_in_prev(key) {
+                            newly_active.insert(key.clone());
+                        }
+                    }
+                }
+                (BuildPhase::Incremental, RoundTemplateOrigin::Existing) => {
+                    for (key, _) in x_delta.iter() {
+                        if x_prev.epistemic_status(key).is_active() && !is_active_in_prev(key) {
+                            newly_active.insert(key.clone());
+                        } else {
+                            newly_active.remove(key);
+                        }
+                    }
+                    if let Some(prev_dx) = prev_round_delta_x.get(pred) {
+                        for (key, _) in prev_dx.iter() {
+                            if x_prev.epistemic_status(key).is_active() && !is_active_in_prev(key) {
+                                newly_active.insert(key.clone());
+                            } else {
+                                newly_active.remove(key);
+                            }
+                        }
+                    }
+                }
+            }
             Ok((
                 (pred.clone(), effective_delta),
                 (pred.clone(), x_prev.clone()),
@@ -2340,6 +2537,7 @@ fn empty_round_for_component(
         rule_states,
         derived_multisets: std::collections::BTreeMap::new(),
         derived_sets: std::collections::BTreeMap::new(),
+        newly_active: std::collections::BTreeMap::new(),
     }
 }
 
