@@ -673,6 +673,7 @@ impl<'w> Service<'w> {
         })?;
         self.require_generation(generation)?;
         let mut fused = fuse(progress.candidates.clone(), &progress.ranking);
+        filter_fused_by_allowed_docs(&mut fused, index.as_ref(), allowed_docs.as_deref());
         apply_temporal_proximity(&mut fused, index.as_ref(), &temporal_plan);
         enrich_claims(&mut fused, &pinned.view, budget, &mut progress.reasons)?;
         let (filtered, conformal_omissions) =
@@ -745,6 +746,7 @@ impl<'w> Service<'w> {
             let needs_lexical_fallback = progress.add_semantic(SemanticModeContext {
                 index: index.as_mut(),
                 request,
+                query_plan,
                 served_revision,
                 generation,
                 budget: &mut *budget,
@@ -758,7 +760,7 @@ impl<'w> Service<'w> {
             }
         }
         if modes.use_graph_ppr {
-            progress.add_graph_ppr(index.as_ref(), &pinned.view, request, budget)?;
+            progress.add_graph_ppr(index.as_ref(), &pinned.view, request, query_plan, budget)?;
         }
         if is_structured_requested {
             self.add_structured_mode(request, served_revision, progress);
@@ -1331,13 +1333,34 @@ pub(crate) fn barrier_failure(
     }
 }
 
-struct QueryPlanContext<'a> {
-    effective_query: &'a str,
-    query_budget: &'a crate::budget::QueryBudgetMetadata,
-    temporal_plan: &'a crate::temporal::TemporalPlan,
-    allowed_docs: Option<&'a [usize]>,
-    lexical_version: crate::model::LexicalVersion,
-    language_hint: Option<&'a str>,
+pub(crate) struct QueryPlanContext<'a> {
+    pub(crate) effective_query: &'a str,
+    pub(crate) query_budget: &'a crate::budget::QueryBudgetMetadata,
+    pub(crate) temporal_plan: &'a crate::temporal::TemporalPlan,
+    pub(crate) allowed_docs: Option<&'a [usize]>,
+    pub(crate) lexical_version: crate::model::LexicalVersion,
+    pub(crate) language_hint: Option<&'a str>,
+}
+
+fn filter_fused_by_allowed_docs(
+    candidates: &mut Vec<crate::model::Candidate>,
+    index: Option<&crate::model::CachedIndex>,
+    allowed_docs: Option<&[usize]>,
+) {
+    let (Some(index), Some(allowed)) = (index, allowed_docs) else {
+        return;
+    };
+    let allowed_ids: std::collections::BTreeSet<&str> = allowed
+        .iter()
+        .filter_map(|doc_idx| index.documents.get(*doc_idx).map(|doc| doc.id.as_str()))
+        .collect();
+    candidates.retain(|candidate| {
+        if index.document(&candidate.id).is_some() {
+            allowed_ids.contains(candidate.id.as_str())
+        } else {
+            true
+        }
+    });
 }
 
 fn effective_query_budget(options: &crate::model::RecallOptions) -> u64 {
@@ -1467,6 +1490,7 @@ struct Progress {
 struct SemanticModeContext<'a, F> {
     index: Option<&'a mut crate::model::CachedIndex>,
     request: &'a crate::model::Request,
+    query_plan: &'a QueryPlanContext<'a>,
     served_revision: mneme_core::WorkspaceRevisionId,
     generation: u64,
     budget: &'a mut WorkBudget,
@@ -1614,6 +1638,7 @@ impl Progress {
         let SemanticModeContext {
             index,
             request,
+            query_plan,
             served_revision,
             generation,
             budget,
@@ -1638,6 +1663,8 @@ impl Progress {
         let run = crate::semantic::rank(crate::semantic::RankContext {
             index: &mut *index,
             request,
+            query_text: query_plan.effective_query,
+            allowed_docs: query_plan.allowed_docs,
             semantic,
             generation,
             budget: &mut *budget,
@@ -1709,6 +1736,7 @@ impl Progress {
         index: Option<&crate::model::CachedIndex>,
         view: &mneme_memory::View,
         request: &crate::model::Request,
+        query_plan: &QueryPlanContext<'_>,
         budget: &mut WorkBudget,
     ) -> AttemptResult<()> {
         let index = index.ok_or_else(|| {
@@ -1725,6 +1753,7 @@ impl Progress {
             index,
             view,
             request,
+            query_plan,
             config,
             lexical_ranking,
             budget,
@@ -2271,36 +2300,7 @@ fn stopped_mode(mode: crate::model::Mode, stop: Stop) -> crate::model::ModeRepor
     }
 }
 
-pub(crate) fn lexical_rank(
-    index: &crate::model::CachedIndex,
-    request: &crate::model::Request,
-    budget: &mut WorkBudget,
-) -> AttemptResult<Vec<(String, f64)>> {
-    let selected = crate::budget::select_query_budget_with_stats(
-        &request.query,
-        MAX_QUERY_BYTES,
-        Some(&index.lexical),
-        None,
-    );
-    let plan = crate::temporal::plan_temporal_query(
-        &selected.text,
-        request.at,
-        None,
-        crate::temporal::RelativeTemporalPolicy::SoftProximity,
-    );
-    let (allowed, _) = pushdown_temporal_filter(Some(index), plan.constraint.as_ref(), budget)?;
-    let query_plan = QueryPlanContext {
-        effective_query: plan.cleaned_query.as_str(),
-        query_budget: &selected.metadata,
-        temporal_plan: &plan,
-        allowed_docs: allowed.as_deref(),
-        lexical_version: crate::model::LexicalVersion::Bm25fV3,
-        language_hint: None,
-    };
-    lexical_rank_planned(index, &query_plan, budget)
-}
-
-fn lexical_rank_planned(
+pub(crate) fn lexical_rank_planned(
     index: &crate::model::CachedIndex,
     query_plan: &QueryPlanContext<'_>,
     budget: &mut WorkBudget,

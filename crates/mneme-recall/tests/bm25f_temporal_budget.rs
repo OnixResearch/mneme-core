@@ -227,11 +227,12 @@ impl WorkspaceHarness {
         predicate: &str,
         value: &str,
         valid_time: mneme_core::ValidTime,
+        rev_base: u16,
         key_prefix: &str,
     ) {
         let evidence = mneme_memory::build_evidence(
             evidence_id,
-            rev(501),
+            rev(rev_base),
             scope_id,
             mneme_memory::EvidenceOptions {
                 assertion: assertion_id,
@@ -244,7 +245,7 @@ impl WorkspaceHarness {
                 ancestry: &[],
             },
         );
-        let prop_rev = rev(502);
+        let prop_rev = rev(rev_base.wrapping_add(1));
         let proposed = mneme_memory::build_proposed_assertion(
             assertion_id,
             prop_rev,
@@ -280,7 +281,7 @@ impl WorkspaceHarness {
             .expect("current assertion");
         let decision = mneme_memory::build_decision(
             decision_id,
-            rev(503),
+            rev(rev_base.wrapping_add(2)),
             scope_id,
             mneme_memory::DecisionOptions {
                 kind: mneme_memory::DecisionKind::Acceptance,
@@ -296,7 +297,7 @@ impl WorkspaceHarness {
         );
         let accepted = mneme_memory::build_assertion_revision(
             &current,
-            rev(504),
+            rev(rev_base.wrapping_add(3)),
             mneme_core::Lifecycle::Accepted,
             mneme_core::Reference::local(decision_id, mneme_core::RecordKind::Decision),
             None,
@@ -683,6 +684,7 @@ fn bitemporal_index_planner_proximity_and_forgetting_barriers_on_historical_quer
         "Cluster failover drill scheduled in March",
         mneme_core::ValidTime::between(ts("2025-03-01T00:00:00Z"), ts("2025-03-31T23:59:59Z"))
             .expect("valid range"),
+        501,
         "march",
     );
 
@@ -928,4 +930,181 @@ fn long_16kib_obliq_prompt_succeeds_deterministically_with_disclosed_query_budge
         dos_result,
         Err(mneme_recall::QueryError::InvalidRequest(_))
     ));
+}
+
+fn logging_semantic_profile(log: &std::path::Path) -> mneme_recall::semantic::SemanticRequest {
+    let mut settings = mneme_recall::semantic::EmbeddingSettings::nomic_embed_text_v1_5();
+    settings.dimensions = 2;
+    settings.max_batch_items = 1;
+    settings.max_query_bytes = 4096;
+    settings.max_raw_float_values = settings.max_chunks * settings.dimensions;
+    let script = "request=''; while IFS= read -r line || [ -n \"$line\" ]; do request=\"$request$line\"; done; \
+                  printf '%s\\n' \"$request\" >> \"$1\"; \
+                  printf '{\"model\":\"fixture-nomic-embed\",\"data\":[{\"index\":0,\"embedding\":[0.6,0.8]}]}'";
+    mneme_recall::semantic::SemanticRequest::from_model(
+        mneme_recall::semantic::SemanticModelIdentity {
+            adapter_id: "fixture-runtime".to_owned(),
+            adapter_version: "fixture-runtime-v1".to_owned(),
+            model_id: "fixture-nomic-embed".to_owned(),
+            model_revision: "fixture-revision".to_owned(),
+            artifact_digest: format!("sha256:{}", "a".repeat(64)),
+            tokenizer_id: "fixture-tokenizer".to_owned(),
+            tokenizer_digest: format!("sha256:{}", "b".repeat(64)),
+        },
+        mneme_recall::inference::WorkerCommand {
+            executable: std::path::PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                script.into(),
+                "worker".into(),
+                log.as_os_str().to_owned(),
+            ],
+        },
+        mneme_recall::inference::InvocationLimits {
+            max_input_bytes: 65_536,
+            max_output_bytes: 4_096,
+            max_wall_time: std::time::Duration::from_secs(10),
+        },
+        settings,
+    )
+}
+
+#[test]
+fn semantic_and_graph_ppr_enforce_temporal_pushdown_and_budgeted_queries() {
+    let cedar = scope("cedar");
+    let now = ts("2025-07-01T12:00:00Z");
+    let mut h = WorkspaceHarness::new(now);
+
+    let ent = rid(400);
+    let src = rid(401);
+    let march_claim = rid(402);
+    let june_claim = rid(403);
+    h.add_entity_with_metadata(&cedar, ent, rev(400), "BeaconShard", &[], &[], "ent-400");
+    h.add_source(
+        &cedar,
+        src,
+        rev(401),
+        Some("ops/beacon.md"),
+        "text/markdown",
+        "BeaconShard failover schedule documentation.",
+        "src-401",
+    );
+    // Both claims attach to the exact same entity `ent` and source `src` in the graph,
+    // differing only in valid_time (March vs June).
+    h.add_accepted_claim(
+        &cedar,
+        ent,
+        src,
+        rev(401),
+        march_claim,
+        rid(404),
+        rid(405),
+        "failover-state",
+        "BeaconShard march failover window active",
+        mneme_core::ValidTime::between(ts("2025-03-01T00:00:00Z"), ts("2025-03-31T23:59:59Z"))
+            .expect("march"),
+        601,
+        "ppr-march",
+    );
+    h.add_accepted_claim(
+        &cedar,
+        ent,
+        src,
+        rev(401),
+        june_claim,
+        rid(406),
+        rid(407),
+        "failover-state",
+        "BeaconShard june failover window active",
+        mneme_core::ValidTime::between(ts("2025-06-01T00:00:00Z"), ts("2025-06-30T23:59:59Z"))
+            .expect("june"),
+        611,
+        "ppr-june",
+    );
+
+    let march_constraint = mneme_recall::TemporalConstraint::ValidBetween {
+        start: ts("2025-03-10T00:00:00Z"),
+        end: ts("2025-03-20T00:00:00Z"),
+    };
+
+    // 1. Standalone Mode::GraphPpr with explicit RecallOptions::temporal_constraint
+    // must NOT leak the graph-adjacent June claim or source.
+    let mut ppr_req = h.request(&cedar, now, "BeaconShard failover");
+    ppr_req.temporal = mneme_recall::TemporalMode::Historical;
+    ppr_req.modes = std::collections::BTreeSet::from([mneme_recall::Mode::GraphPpr]);
+    ppr_req.graph_ppr = Some(mneme_recall::ppr::Config::new());
+    let ppr_out = mneme_recall::Service::new(&mut h.workspace)
+        .recall_with_options(
+            ppr_req,
+            mneme_recall::RecallOptions::default().with_temporal_constraint(march_constraint),
+        )
+        .expect("graph-ppr temporal recall");
+    assert_eq!(ppr_out.response.status, mneme_recall::Execution::Complete);
+    assert_eq!(ppr_out.response.candidates.len(), 1);
+    assert_eq!(ppr_out.response.candidates[0].assertion, Some(march_claim));
+
+    // 2. Hybrid Mode::Lexical | Mode::Semantic | Mode::GraphPpr with inline directive
+    // inside a >4 KiB budgeted query:
+    // - semantic embedder receives cleaned, budgeted query (no raw `valid_between:` and <= 4096 bytes)
+    // - ONLY the March claim survives fusion across all three modes!
+    let log = h._temp.path().join("semantic_temporal.log");
+    let mut long_query =
+        String::from("valid_between:2025-03-10..2025-03-20 BeaconShard failover window\n");
+    for idx in 0..120 {
+        long_query.push_str(&format!(
+            "Repeated long-prompt boilerplate paragraph {idx} describing standard formatting guidance.\n"
+        ));
+    }
+    assert!(long_query.len() > 8_192);
+
+    let mut hybrid_req = h.request(&cedar, now, &long_query);
+    hybrid_req.temporal = mneme_recall::TemporalMode::Historical;
+    hybrid_req.modes = std::collections::BTreeSet::from([
+        mneme_recall::Mode::Lexical,
+        mneme_recall::Mode::Semantic,
+        mneme_recall::Mode::GraphPpr,
+    ]);
+    hybrid_req.semantic = Some(logging_semantic_profile(&log));
+    hybrid_req.graph_ppr = Some(mneme_recall::ppr::Config::new());
+    hybrid_req.allow_fallback = false;
+    let hybrid_out = mneme_recall::Service::new(&mut h.workspace)
+        .recall_with_options(hybrid_req, mneme_recall::RecallOptions::default())
+        .expect("hybrid semantic+ppr+lexical temporal recall");
+
+    assert_eq!(
+        hybrid_out.response.status,
+        mneme_recall::Execution::Complete
+    );
+    assert!(hybrid_out.diagnostics.query_budget.truncated);
+    assert_eq!(hybrid_out.response.candidates.len(), 1);
+    assert_eq!(
+        hybrid_out.response.candidates[0].assertion,
+        Some(march_claim)
+    );
+    assert!(
+        hybrid_out.response.candidates[0]
+            .origins
+            .contains(&mneme_recall::Mode::Semantic)
+    );
+    assert!(
+        hybrid_out.response.candidates[0]
+            .origins
+            .contains(&mneme_recall::Mode::GraphPpr)
+    );
+
+    let embed_log = std::fs::read_to_string(&log).expect("semantic log");
+    let query_line = embed_log.lines().last().expect("query embed request");
+    assert!(
+        !query_line.contains("valid_between:"),
+        "inline temporal directive must be stripped before semantic embedding: {query_line}"
+    );
+    assert!(
+        query_line.contains("BeaconShard"),
+        "high-signal query term must survive budgeting into semantic embedding"
+    );
+    assert!(
+        query_line.len() <= 5_000,
+        "embedded query payload must reflect budgeted query, got {} bytes",
+        query_line.len()
+    );
 }

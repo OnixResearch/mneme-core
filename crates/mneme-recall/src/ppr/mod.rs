@@ -246,6 +246,7 @@ pub(crate) struct RankInputs<'a> {
     pub index: &'a crate::model::CachedIndex,
     pub view: &'a mneme_memory::View,
     pub request: &'a crate::model::Request,
+    pub query_plan: &'a crate::engine::QueryPlanContext<'a>,
     pub config: &'a Config,
     pub lexical_ranking: Option<&'a [(String, f64)]>,
     pub budget: &'a mut crate::engine::WorkBudget,
@@ -258,6 +259,7 @@ pub(crate) fn rank(inputs: RankInputs<'_>) -> crate::engine::AttemptResult<RunOu
         index,
         view,
         request,
+        query_plan,
         config,
         lexical_ranking,
         budget,
@@ -273,7 +275,7 @@ pub(crate) fn rank(inputs: RankInputs<'_>) -> crate::engine::AttemptResult<RunOu
     let seeds = build_seed_vector(SeedInputs {
         graph: &graph,
         index,
-        request,
+        query_plan,
         config,
         lexical_ranking,
         budget,
@@ -289,7 +291,14 @@ pub(crate) fn rank(inputs: RankInputs<'_>) -> crate::engine::AttemptResult<RunOu
     } else {
         run_power_iteration(&graph, &seeds, config, budget)?
     };
-    let ranking = project_citable(&graph, &pi, config);
+    let mut ranking = project_citable(&graph, &pi, config);
+    if let Some(allowed) = query_plan.allowed_docs {
+        let allowed_ids: std::collections::BTreeSet<&str> = allowed
+            .iter()
+            .filter_map(|doc_idx| index.documents.get(*doc_idx).map(|doc| doc.id.as_str()))
+            .collect();
+        ranking.retain(|(id, _)| allowed_ids.contains(id.as_str()));
+    }
     Ok(RunOutput { ranking, work })
 }
 
@@ -472,7 +481,7 @@ fn connect_claim_evidence(
 struct SeedInputs<'a> {
     graph: &'a Graph,
     index: &'a crate::model::CachedIndex,
-    request: &'a crate::model::Request,
+    query_plan: &'a crate::engine::QueryPlanContext<'a>,
     config: &'a Config,
     lexical_ranking: Option<&'a [(String, f64)]>,
     budget: &'a mut crate::engine::WorkBudget,
@@ -484,7 +493,7 @@ fn build_seed_vector(
     let SeedInputs {
         graph,
         index,
-        request,
+        query_plan,
         config,
         lexical_ranking,
         budget,
@@ -502,7 +511,7 @@ fn build_seed_vector(
         let ranking: &[(String, f64)] = match lexical_ranking {
             Some(existing) => existing,
             None => {
-                computed = crate::engine::lexical_rank(index, request, budget)?;
+                computed = crate::engine::lexical_rank_planned(index, query_plan, budget)?;
                 &computed
             }
         };

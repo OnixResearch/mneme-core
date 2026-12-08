@@ -435,6 +435,8 @@ fn add_usage(
 pub(crate) struct RankContext<'a, F> {
     pub(crate) index: &'a mut crate::model::CachedIndex,
     pub(crate) request: &'a crate::model::Request,
+    pub(crate) query_text: &'a str,
+    pub(crate) allowed_docs: Option<&'a [usize]>,
     pub(crate) semantic: &'a SemanticRequest,
     pub(crate) generation: u64,
     pub(crate) budget: &'a mut crate::engine::WorkBudget,
@@ -448,6 +450,8 @@ where
     let RankContext {
         index,
         request,
+        query_text,
+        allowed_docs,
         semantic,
         generation,
         budget,
@@ -455,7 +459,7 @@ where
     } = context;
     let configuration_digest = semantic.configuration_digest();
     let index_version = format!("{SEMANTIC_INDEX_VERSION}:{configuration_digest}");
-    if let Some(failure) = preflight(index, request, semantic, &index_version) {
+    if let Some(failure) = preflight(index, query_text, semantic, &index_version) {
         return Ok(failure);
     }
     let context_digest = context_digest(request, generation);
@@ -479,6 +483,12 @@ where
     }
     let is_cache_hit = reused.is_cache_hit;
     let document_accumulator = reused.document_accumulator;
+    let allowed_ids: Option<std::collections::BTreeSet<&str>> = allowed_docs.map(|indices| {
+        indices
+            .iter()
+            .filter_map(|doc_idx| index.documents.get(*doc_idx).map(|doc| doc.id.as_str()))
+            .collect()
+    });
     let Some(semantic_index) = index.semantic.as_ref() else {
         return Ok(missing_index_run(
             index,
@@ -492,6 +502,8 @@ where
         semantic_index,
         CachedRankContext {
             request,
+            query_text,
+            allowed_ids: allowed_ids.as_ref(),
             semantic,
             index_version: &index_version,
             observed: observation(
@@ -595,7 +607,7 @@ where
 
 fn preflight(
     index: &crate::model::CachedIndex,
-    request: &crate::model::Request,
+    query_text: &str,
     semantic: &SemanticRequest,
     index_version: &str,
 ) -> Option<ModeRun> {
@@ -606,14 +618,14 @@ fn preflight(
             reason,
         ));
     }
-    if request.query.trim().is_empty() {
+    if query_text.trim().is_empty() {
         return Some(unavailable_before_invocation(
             index,
             index_version.to_owned(),
             "semantic query is empty".to_owned(),
         ));
     }
-    if request.query.len() > semantic.settings.max_query_bytes {
+    if query_text.len() > semantic.settings.max_query_bytes {
         let reason = format!(
             "query exceeds semantic profile's {}-byte bound",
             semantic.settings.max_query_bytes
@@ -840,6 +852,8 @@ where
 
 struct CachedRankContext<'a, F> {
     request: &'a crate::model::Request,
+    query_text: &'a str,
+    allowed_ids: Option<&'a std::collections::BTreeSet<&'a str>>,
     semantic: &'a SemanticRequest,
     index_version: &'a str,
     observed: crate::model::SemanticObservation,
@@ -849,6 +863,7 @@ struct CachedRankContext<'a, F> {
 
 struct QueryEmbeddingContext<'a, F> {
     request: &'a crate::model::Request,
+    query_text: &'a str,
     semantic: &'a SemanticRequest,
     index_version: &'a str,
     coverage: &'a crate::model::IndexCoverage,
@@ -873,6 +888,7 @@ where
 {
     let QueryEmbeddingContext {
         request,
+        query_text,
         semantic,
         index_version,
         coverage,
@@ -882,7 +898,7 @@ where
     } = context;
     let mut query_accumulator = InvocationAccumulator::default();
     let query = match embed_query(
-        &request.query,
+        query_text,
         EmbeddingContext {
             semantic,
             request,
@@ -944,6 +960,8 @@ where
 {
     let CachedRankContext {
         request,
+        query_text,
+        allowed_ids,
         semantic,
         index_version,
         observed,
@@ -955,6 +973,7 @@ where
     }
     let (query, observed) = match embed_rank_query(QueryEmbeddingContext {
         request,
+        query_text,
         semantic,
         index_version,
         coverage: &semantic_index.coverage,
@@ -975,7 +994,10 @@ where
         return Err(crate::engine::AttemptFailure::Stop(stop));
     }
     require_current_generation()?;
-    let ranking = rank_candidates(&semantic_index.chunks, &query);
+    let mut ranking = rank_candidates(&semantic_index.chunks, &query);
+    if let Some(allowed) = allowed_ids {
+        ranking.retain(|(id, _)| allowed.contains(id.as_str()));
+    }
     let status = if semantic_index.coverage.complete {
         crate::model::ModeStatus::Used
     } else {

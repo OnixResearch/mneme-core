@@ -19,8 +19,11 @@ const NANOS_PER_DAY: i64 = 86_400_i64 * 1_000_000_000_i64;
 /// Nanoseconds per UTC hour.
 const NANOS_PER_HOUR: i64 = 3_600_i64 * 1_000_000_000_i64;
 
-/// Maximum days accepted in a relative offset (covers > 400 years safely).
-const MAX_RELATIVE_DAYS: i64 = 150_000;
+/// Maximum days accepted in a relative offset (strictly below `i64::MAX / NANOS_PER_DAY = 106_751`).
+const MAX_RELATIVE_DAYS: i64 = 100_000;
+
+/// Maximum hours accepted in a relative offset (`MAX_RELATIVE_DAYS * 24`).
+const MAX_RELATIVE_HOURS: i64 = MAX_RELATIVE_DAYS * 24;
 
 /// Half-life in days for smooth temporal-proximity decay outside the anchor window.
 const PROXIMITY_HALF_LIFE_DAYS: f64 = 7.0;
@@ -782,58 +785,68 @@ fn match_numeric_ago(
         let Ok(amount) = tokens[idx].parse::<i64>() else {
             continue;
         };
-        if amount <= 0 || amount > MAX_RELATIVE_DAYS {
+        if amount <= 0 {
             continue;
         }
         let unit = tokens[idx + 1].as_str();
-        let window = match unit {
-            "day" | "days" => {
-                let target = shift_nanos(anchor, amount.saturating_mul(-NANOS_PER_DAY))?;
-                Some(utc_day_bounds(target))
-            }
-            "week" | "weeks" => {
-                let days = amount.saturating_mul(7).min(MAX_RELATIVE_DAYS);
-                let center = shift_nanos(anchor, days.saturating_mul(-NANOS_PER_DAY))?;
-                let half = 3_i64.saturating_mul(NANOS_PER_DAY);
-                Some((
-                    shift_nanos(center, -half).unwrap_or_else(mneme_core::Timestamp::min),
-                    shift_nanos(center, half).unwrap_or_else(mneme_core::Timestamp::max),
-                ))
-            }
-            "month" | "months" => {
-                let days = amount.saturating_mul(30).min(MAX_RELATIVE_DAYS);
-                let center = shift_nanos(anchor, days.saturating_mul(-NANOS_PER_DAY))?;
-                let half = 15_i64.saturating_mul(NANOS_PER_DAY);
-                Some((
-                    shift_nanos(center, -half).unwrap_or_else(mneme_core::Timestamp::min),
-                    shift_nanos(center, half).unwrap_or_else(mneme_core::Timestamp::max),
-                ))
-            }
-            "year" | "years" => {
-                let days = amount.saturating_mul(365).min(MAX_RELATIVE_DAYS);
-                let center = shift_nanos(anchor, days.saturating_mul(-NANOS_PER_DAY))?;
-                let half = 182_i64.saturating_mul(NANOS_PER_DAY);
-                Some((
-                    shift_nanos(center, -half).unwrap_or_else(mneme_core::Timestamp::min),
-                    shift_nanos(center, half).unwrap_or_else(mneme_core::Timestamp::max),
-                ))
-            }
-            "hour" | "hours" => {
-                let delta = amount.saturating_mul(-NANOS_PER_HOUR);
-                let center = shift_nanos(anchor, delta)?;
-                let half = NANOS_PER_HOUR / 2;
-                Some((
-                    shift_nanos(center, -half).unwrap_or_else(mneme_core::Timestamp::min),
-                    shift_nanos(center, half).unwrap_or_else(mneme_core::Timestamp::max),
-                ))
-            }
-            _ => None,
-        };
-        if let Some((start, end)) = window {
+        if let Some((start, end)) = resolve_numeric_ago_window(amount, unit, anchor) {
             return Some((start, end, format!("{amount}-{unit}-ago"), false));
         }
     }
     None
+}
+
+fn resolve_numeric_ago_window(
+    amount: i64,
+    unit: &str,
+    anchor: mneme_core::Timestamp,
+) -> Option<(mneme_core::Timestamp, mneme_core::Timestamp)> {
+    match unit {
+        "day" | "days" => {
+            if amount > MAX_RELATIVE_DAYS {
+                return None;
+            }
+            let delta = amount.checked_mul(-NANOS_PER_DAY)?;
+            let target = shift_nanos(anchor, delta)?;
+            Some(utc_day_bounds(target))
+        }
+        "week" | "weeks" => {
+            let days = amount.checked_mul(7)?;
+            centered_days_window(anchor, days, 3)
+        }
+        "month" | "months" => {
+            let days = amount.checked_mul(30)?;
+            centered_days_window(anchor, days, 15)
+        }
+        "year" | "years" => {
+            let days = amount.checked_mul(365)?;
+            centered_days_window(anchor, days, 182)
+        }
+        "hour" | "hours" => {
+            if amount > MAX_RELATIVE_HOURS {
+                return None;
+            }
+            let delta = amount.checked_mul(-NANOS_PER_HOUR)?;
+            let center = shift_nanos(anchor, delta)?;
+            let half = NANOS_PER_HOUR / 2;
+            Some((shift_nanos(center, -half)?, shift_nanos(center, half)?))
+        }
+        _ => None,
+    }
+}
+
+fn centered_days_window(
+    anchor: mneme_core::Timestamp,
+    days: i64,
+    half_days: i64,
+) -> Option<(mneme_core::Timestamp, mneme_core::Timestamp)> {
+    if days > MAX_RELATIVE_DAYS {
+        return None;
+    }
+    let delta = days.checked_mul(-NANOS_PER_DAY)?;
+    let center = shift_nanos(anchor, delta)?;
+    let half = half_days.checked_mul(NANOS_PER_DAY)?;
+    Some((shift_nanos(center, -half)?, shift_nanos(center, half)?))
 }
 
 fn match_named_relative(
@@ -858,7 +871,8 @@ fn match_named_relative(
                 _ => None,
             };
             if let Some((days, label)) = days {
-                let start = shift_nanos(anchor, days.saturating_mul(-NANOS_PER_DAY))?;
+                let delta = days.checked_mul(-NANOS_PER_DAY)?;
+                let start = shift_nanos(anchor, delta)?;
                 return Some((start, anchor, label.to_owned(), false));
             }
         }
@@ -1089,5 +1103,27 @@ mod tests {
             ),
             1.0
         );
+    }
+
+    #[test]
+    fn out_of_range_relative_offsets_are_rejected_without_saturation() {
+        let anchor = ts("2025-07-01T12:00:00Z");
+        for query in [
+            "outage 120000 days ago",
+            "event 20000 weeks ago",
+            "history 500 years ago",
+            "ancient 5000000 hours ago",
+        ] {
+            let plan = super::plan_temporal_query(
+                query,
+                anchor,
+                None,
+                super::RelativeTemporalPolicy::SoftProximity,
+            );
+            assert!(
+                !plan.is_active(),
+                "out-of-range offset {query:?} must not saturate into an active window: {plan:?}"
+            );
+        }
     }
 }
