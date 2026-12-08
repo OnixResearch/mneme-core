@@ -479,6 +479,36 @@ impl StandingViews {
         })
     }
 
+    /// Refresh the view `request` names, then resolve `entity` non-destructively
+    /// modulo admitted `same_entity` equivalences within `stratum`.
+    pub fn resolve_entity(
+        &mut self,
+        workspace: &mut mneme_store::Workspace,
+        request: &StandingViewRequest,
+        entity: mneme_core::RecordId,
+        stratum: crate::EpistemicStatus,
+    ) -> Result<(StandingViewOutcome, crate::EntityResolution), crate::Error> {
+        let (outcome, view) = self.take_refreshed(workspace, request)?;
+        let resolution = view.evaluated.view().0.resolve_entity(entity, stratum);
+        self.views = kept(std::mem::take(&mut self.views), view, &self.limits);
+        Ok((outcome, resolution))
+    }
+
+    /// Refresh the view `request` names, then resolve `entity`'s equivalence-aware
+    /// neighborhood within `stratum`.
+    pub fn entity_neighborhood(
+        &mut self,
+        workspace: &mut mneme_store::Workspace,
+        request: &StandingViewRequest,
+        entity: mneme_core::RecordId,
+        stratum: crate::EpistemicStatus,
+    ) -> Result<(StandingViewOutcome, crate::EntityNeighborhood), crate::Error> {
+        let (outcome, view) = self.take_refreshed(workspace, request)?;
+        let neighborhood = view.evaluated.view().0.entity_neighborhood(entity, stratum);
+        self.views = kept(std::mem::take(&mut self.views), view, &self.limits);
+        Ok((outcome, neighborhood))
+    }
+
     /// Remove the matching view from the cache and bring it to the request.
     ///
     /// A view whose custody changed, whose advance fails or that a refusal
