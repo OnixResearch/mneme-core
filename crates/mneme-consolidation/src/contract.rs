@@ -244,15 +244,10 @@ impl PreferencePolarity {
 #[serde(deny_unknown_fields)]
 pub struct ModelExtractionPayload {
     pub schema: String,
-    #[serde(default)]
     pub entities: Vec<WireEntity>,
-    #[serde(default)]
     pub relations: Vec<WireRelation>,
-    #[serde(default)]
     pub assertions: Vec<WireAssertion>,
-    #[serde(default)]
     pub preferences: Vec<WirePreference>,
-    #[serde(default)]
     pub procedures: Vec<WireProcedure>,
 }
 
@@ -429,7 +424,7 @@ pub fn build_gbnf_grammar(bounds: &ContractBounds) -> String {
          \"\\\"item_id\\\"\" ws \":\" ws id-string \
          ws \",\" ws \"\\\"subject_handle\\\"\" ws \":\" ws handle-string \
          ws \",\" ws \"\\\"predicate\\\"\" ws \":\" ws label-string \
-         ws \",\" ws \"\\\"object\\\"\" ws \":\" ws value-string \
+         ws \",\" ws \"\\\"object\\\"\" ws \":\" ws nonempty-value-string \
          ws \",\" ws \"\\\"stance\\\"\" ws \":\" ws stance \
          opt-valid-time? opt-uncertainty? \
          ws \",\" ws \"\\\"quote\\\"\" ws \":\" ws quote-string \
@@ -451,7 +446,7 @@ pub fn build_gbnf_grammar(bounds: &ContractBounds) -> String {
          \"\\\"item_id\\\"\" ws \":\" ws id-string \
          ws \",\" ws \"\\\"entity_handle\\\"\" ws \":\" ws handle-string \
          ws \",\" ws \"\\\"topic\\\"\" ws \":\" ws label-string \
-         ws \",\" ws \"\\\"preference\\\"\" ws \":\" ws value-string \
+         ws \",\" ws \"\\\"preference\\\"\" ws \":\" ws nonempty-value-string \
          ws \",\" ws \"\\\"polarity\\\"\" ws \":\" ws preference-polarity \
          ws \",\" ws \"\\\"stance\\\"\" ws \":\" ws stance \
          opt-valid-time? opt-uncertainty? \
@@ -510,6 +505,10 @@ pub fn build_gbnf_grammar(bounds: &ContractBounds) -> String {
     ));
     grammar.push_str(&format!(
         "value-string ::= \"\\\"\" json-char{{0,{}}} \"\\\"\"\n",
+        bounds.max_value_bytes
+    ));
+    grammar.push_str(&format!(
+        "nonempty-value-string ::= \"\\\"\" json-char{{1,{}}} \"\\\"\"\n",
         bounds.max_value_bytes
     ));
     grammar.push_str(&format!(
@@ -1010,5 +1009,50 @@ mod tests {
             "procedures": []
         });
         assert!(serde_json::from_value::<ModelExtractionPayload>(injected).is_err());
+    }
+
+    #[test]
+    fn wire_payload_requires_all_top_level_contract_arrays_and_gbnf_enforces_nonempty_relation_object()
+     {
+        let missing_arrays = serde_json::json!({
+            "schema": EXTRACTION_CONTRACT_VERSION,
+            "assertions": []
+        });
+        assert!(serde_json::from_value::<ModelExtractionPayload>(missing_arrays).is_err());
+
+        for omitted in [
+            "entities",
+            "relations",
+            "assertions",
+            "preferences",
+            "procedures",
+        ] {
+            let mut complete = serde_json::json!({
+                "schema": EXTRACTION_CONTRACT_VERSION,
+                "entities": [],
+                "relations": [],
+                "assertions": [],
+                "preferences": [],
+                "procedures": []
+            });
+            complete.as_object_mut().expect("object").remove(omitted);
+            assert!(serde_json::from_value::<ModelExtractionPayload>(complete).is_err());
+        }
+
+        let contract = ExtractionContract::v1();
+        assert!(
+            contract
+                .gbnf_grammar
+                .contains("\\\"object\\\"\" ws \":\" ws nonempty-value-string")
+        );
+        assert!(
+            contract
+                .gbnf_grammar
+                .contains("\\\"preference\\\"\" ws \":\" ws nonempty-value-string")
+        );
+        assert!(contract.gbnf_grammar.contains(&format!(
+            "nonempty-value-string ::= \"\\\"\" json-char{{1,{}}} \"\\\"\"",
+            DEFAULT_MAX_VALUE_BYTES
+        )));
     }
 }

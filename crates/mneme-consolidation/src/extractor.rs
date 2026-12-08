@@ -1313,17 +1313,17 @@ mod tests {
         let input = input();
         let entity = entity();
         let mut wrong_version = synthetic_response(&entity.handle);
-        wrong_version["choices"][0]["message"]["content"] =
-            serde_json::json!(r#"{"schema":"mneme.extraction-contract.v99","assertions":[]}"#);
-        assert!(
-            extractor
-                .parse_output(
-                    wrong_version.to_string().as_bytes(),
-                    &input,
-                    std::slice::from_ref(&entity)
-                )
-                .is_err()
+        wrong_version["choices"][0]["message"]["content"] = serde_json::json!(
+            r#"{"schema":"mneme.extraction-contract.v99","entities":[],"relations":[],"assertions":[],"preferences":[],"procedures":[]}"#
         );
+        let err = extractor
+            .parse_output(
+                wrong_version.to_string().as_bytes(),
+                &input,
+                std::slice::from_ref(&entity),
+            )
+            .expect_err("wrong schema version must be refused");
+        assert!(err.contains("schema version is unsupported"));
     }
 
     #[test]
@@ -1364,7 +1364,7 @@ mod tests {
         );
         let mut malformed = synthetic_response(&entity.handle);
         malformed["choices"][0]["message"]["content"] = serde_json::json!(
-            r#"{"schema":"mneme.extraction-contract.v1","extra":true,"assertions":[]}"#
+            r#"{"schema":"mneme.extraction-contract.v1","extra":true,"entities":[],"relations":[],"assertions":[],"preferences":[],"procedures":[]}"#
         );
         assert!(
             extractor
