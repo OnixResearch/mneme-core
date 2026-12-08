@@ -1436,3 +1436,419 @@ fn concurrent_non_assertion_entity_edit_refuses_under_both_merge_policies() {
             .is_merged()
     );
 }
+
+#[test]
+fn branch_source_bytes_refuses_foreign_scope_live_forgotten_and_punctured_digests() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut workspace, rev1) = setup_workspace(temp.path());
+    let scope_a = common::scope();
+    let scope_b =
+        mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "birch").expect("scope b");
+    let scope_c =
+        mneme_core::ScopeId::new(mneme_core::ScopeClass::User, "secret-c").expect("scope c");
+
+    // Commit a live source in Scope B.
+    let scope_b_source_id = mneme_core::RecordId::from_bytes([0xe0; 16]);
+    let scope_b_bytes = b"Scope B private document bytes";
+    let scope_b_digest = mneme_core::ContentDigest::of_source_bytes(scope_b_bytes);
+    let rev2 = workspace
+        .commit(common::record_command(
+            rev1,
+            &scope_b,
+            "scope-b-src",
+            vec![common::retained_source_record(
+                scope_b_source_id,
+                mneme_core::RevisionId::from_bytes([0xe1; 16]),
+                &scope_b,
+                scope_b_bytes,
+                Some("birch/note.adoc"),
+            )],
+            vec![common::source_blob(scope_b_bytes)],
+            Vec::new(),
+        ))
+        .expect("commit scope b source");
+
+    // Commit an encrypted source in Scope C.
+    workspace
+        .enable_scope_encryption(&scope_c)
+        .expect("enable scope c encryption");
+    let scope_c_source_id = mneme_core::RecordId::from_bytes([0xe2; 16]);
+    let scope_c_bytes = b"Scope C encrypted document bytes";
+    let scope_c_digest = mneme_core::ContentDigest::of_source_bytes(scope_c_bytes);
+    let rev3 = workspace
+        .commit(common::record_command(
+            rev2.revision,
+            &scope_c,
+            "scope-c-src",
+            vec![common::retained_source_record(
+                scope_c_source_id,
+                mneme_core::RevisionId::from_bytes([0xe3; 16]),
+                &scope_c,
+                scope_c_bytes,
+                Some("secret/note.adoc"),
+            )],
+            vec![common::source_blob(scope_c_bytes)],
+            Vec::new(),
+        ))
+        .expect("commit scope c source");
+
+    // Open a branch in Scope A at rev3.
+    let branch_a = workspace
+        .create_branch("scope-a-branch", scope_a, rev3.revision)
+        .expect("create scope a branch");
+
+    // Scope A branch can read its own Scope A source digest.
+    let scope_a_digest =
+        mneme_core::ContentDigest::of_source_bytes(mneme_core::fixtures::SOURCE_TEXT.as_bytes());
+    assert_eq!(
+        workspace
+            .branch_source_bytes(branch_a.branch_id, scope_a_digest)
+            .expect("own scope digest"),
+        mneme_core::fixtures::SOURCE_TEXT.as_bytes()
+    );
+
+    // Scope A branch MUST NOT read Scope B's live digest.
+    assert!(matches!(
+        workspace.branch_source_bytes(branch_a.branch_id, scope_b_digest),
+        Err(mneme_store::Failure::MissingSource { .. })
+    ));
+
+    // Scope B forgets its source (blob still on disk prior to purge); Scope A still MUST NOT read it.
+    let next_gen = workspace.eligibility_generation().expect("gen") + 1;
+    let retention =
+        common::forget_content_barrier(scope_b_source_id, scope_b_bytes, next_gen, "forget-b");
+    let mut forget_cmd = common::audit_barrier_command(rev3.revision, "forget-b-cmd", retention);
+    forget_cmd.scope = scope_b.clone();
+    workspace.commit(forget_cmd).expect("commit scope b forget");
+    assert!(matches!(
+        workspace.branch_source_bytes(branch_a.branch_id, scope_b_digest),
+        Err(mneme_store::Failure::MissingSource { .. })
+    ));
+
+    // Scope C punctures its source blob; Scope A MUST NOT read Scope C's digest either.
+    let key_slot = mneme_store::PuncturableTree::open_existing(temp.path(), &scope_c)
+        .expect("open tree")
+        .expect("tree")
+        .slot_for_digest(scope_c_digest)
+        .expect("slot lookup")
+        .expect("bound slot");
+    let cur_gen = workspace.eligibility_generation().expect("gen");
+    workspace
+        .apply_key_puncture_barrier(&mneme_store::KeyPunctureBarrier {
+            scope: scope_c.clone(),
+            key_slot,
+            generation: cur_gen,
+            digest: Some(scope_c_digest),
+            signer_key_id: None,
+            signature_hex: None,
+        })
+        .expect("puncture scope c");
+    assert!(
+        workspace
+            .branch_source_bytes(branch_a.branch_id, scope_c_digest)
+            .is_err()
+    );
+}
+
+#[test]
+fn merge_branch_is_atomic_across_fault_and_prevents_double_merge_or_post_merge_commit() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut workspace, base_rev) = setup_workspace(temp.path());
+    let branch = workspace
+        .create_branch("atomic-merge", common::scope(), base_rev)
+        .expect("create branch");
+    let entity_id = mneme_core::RecordId::from_bytes([0xe8; 16]);
+    workspace
+        .commit_on_branch(
+            branch.branch_id,
+            mneme_store::BranchCommitCommand {
+                actor: "merger".to_owned(),
+                idempotency_key: "atomic-1".to_owned(),
+                records: vec![entity_draft(
+                    entity_id,
+                    mneme_core::RevisionId::from_bytes([0xe9; 16]),
+                    None,
+                    "Atomic Entity",
+                )],
+                source_blobs: Vec::new(),
+            },
+        )
+        .expect("branch commit");
+    drop(workspace);
+
+    // Inject a fault right before the single atomic SQLite commit transaction.
+    let mut faulty = mneme_store::Workspace::open(
+        temp.path(),
+        mneme_store::WorkspaceConfig {
+            clock: Box::new(mneme_store::FixedClock::new(
+                mneme_core::Timestamp::from_nanos(2_000),
+            )),
+            faults: Box::new(mneme_store::FaultAt(
+                mneme_store::FaultPoint::BeforeCommitTransaction,
+            )),
+        },
+    )
+    .expect("open faulty workspace");
+    let failed = faulty.merge_branch(branch.branch_id, mneme_store::MergePolicy::FailOnConflict);
+    assert!(matches!(
+        failed,
+        Err(mneme_store::Failure::InjectedFault(
+            mneme_store::FaultPoint::BeforeCommitTransaction
+        ))
+    ));
+    assert_eq!(faulty.current_revision().expect("rev"), base_rev);
+    assert_eq!(
+        faulty
+            .branch(branch.branch_id)
+            .expect("branch")
+            .unwrap()
+            .state,
+        mneme_store::BranchState::Open
+    );
+    drop(faulty);
+
+    // Retry with FaultPoint::AfterCommit: the single IMMEDIATE transaction commits BOTH parent
+    // revision AND `state = merged` atomically, so crash/retry can never double-merge.
+    let mut after_commit_faulty = mneme_store::Workspace::open(
+        temp.path(),
+        mneme_store::WorkspaceConfig {
+            clock: Box::new(mneme_store::FixedClock::new(
+                mneme_core::Timestamp::from_nanos(3_000),
+            )),
+            faults: Box::new(mneme_store::FaultAt(mneme_store::FaultPoint::AfterCommit)),
+        },
+    )
+    .expect("open after-commit faulty workspace");
+    let after_fault = after_commit_faulty
+        .merge_branch(branch.branch_id, mneme_store::MergePolicy::FailOnConflict);
+    assert!(matches!(
+        after_fault,
+        Err(mneme_store::Failure::InjectedFault(
+            mneme_store::FaultPoint::AfterCommit
+        ))
+    ));
+    drop(after_commit_faulty);
+
+    // Reopen cleanly and recover staged orphan blobs from the simulated crash:
+    // parent head advanced AND `branches.state` is ALREADY `Merged` atomically!
+    let mut clean = common::open(temp.path(), 4_000);
+    clean.recover().expect("recover after simulated crash");
+    assert_ne!(clean.current_revision().expect("rev"), base_rev);
+    assert_eq!(
+        clean
+            .branch(branch.branch_id)
+            .expect("branch")
+            .unwrap()
+            .state,
+        mneme_store::BranchState::Merged
+    );
+
+    // Double-merge, post-merge branch commit, and post-merge rebase are all refused.
+    assert!(
+        clean
+            .merge_branch(branch.branch_id, mneme_store::MergePolicy::FailOnConflict)
+            .is_err()
+    );
+    assert!(
+        clean
+            .commit_on_branch(
+                branch.branch_id,
+                mneme_store::BranchCommitCommand {
+                    actor: "merger".to_owned(),
+                    idempotency_key: "post-merge".to_owned(),
+                    records: Vec::new(),
+                    source_blobs: Vec::new(),
+                },
+            )
+            .is_err()
+    );
+    assert!(clean.rebase_branch(branch.branch_id).is_err());
+
+    let verify = clean.verify().expect("verify");
+    assert!(verify.is_healthy(), "issues: {:?}", verify.issues);
+    assert!(verify.orphans.is_empty(), "orphans: {:?}", verify.orphans);
+}
+
+#[test]
+fn commit_on_branch_refuses_punctured_digest_with_cryptographically_erased() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let scope =
+        mneme_core::ScopeId::new(mneme_core::ScopeClass::User, "puncture-commit").expect("scope");
+    let mut workspace =
+        mneme_store::Workspace::create(temp.path(), common::config(1_000)).expect("create");
+    workspace
+        .enable_scope_encryption(&scope)
+        .expect("enable encryption");
+    let genesis = workspace.current_revision().expect("genesis");
+    let source_bytes = b"Punctured secret bytes that must never be staged on branch";
+    let source_digest = mneme_core::ContentDigest::of_source_bytes(source_bytes);
+    let committed = workspace
+        .commit(common::record_command(
+            genesis,
+            &scope,
+            "sealed-src",
+            vec![common::retained_source_record(
+                mneme_core::RecordId::from_bytes([0xee; 16]),
+                mneme_core::RevisionId::from_bytes([0xef; 16]),
+                &scope,
+                source_bytes,
+                Some("secret/punctured.adoc"),
+            )],
+            vec![common::source_blob(source_bytes)],
+            Vec::new(),
+        ))
+        .expect("commit sealed source");
+
+    let key_slot = mneme_store::PuncturableTree::open_existing(temp.path(), &scope)
+        .expect("open tree")
+        .expect("tree")
+        .slot_for_digest(source_digest)
+        .expect("slot lookup")
+        .expect("bound slot");
+    let generation = workspace.eligibility_generation().expect("gen");
+    workspace
+        .apply_key_puncture_barrier(&mneme_store::KeyPunctureBarrier {
+            scope: scope.clone(),
+            key_slot,
+            generation,
+            digest: Some(source_digest),
+            signer_key_id: None,
+            signature_hex: None,
+        })
+        .expect("puncture source digest");
+
+    // Branch anchored at genesis attempts to commit the punctured digest.
+    let branch = workspace
+        .create_branch("try-punctured", scope.clone(), genesis)
+        .expect("create branch");
+    let result = workspace.commit_on_branch(
+        branch.branch_id,
+        mneme_store::BranchCommitCommand {
+            actor: "attacker".to_owned(),
+            idempotency_key: "restage-punctured".to_owned(),
+            records: vec![common::retained_source_record(
+                mneme_core::RecordId::from_bytes([0xf0; 16]),
+                mneme_core::RevisionId::from_bytes([0xf1; 16]),
+                &scope,
+                source_bytes,
+                Some("secret/replay.adoc"),
+            )],
+            source_blobs: vec![common::source_blob(source_bytes)],
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(mneme_store::Failure::CryptographicallyErased { .. })
+    ));
+    let _ = committed;
+}
+
+#[test]
+fn mark_disputed_same_id_split_retargets_all_branch_record_kinds() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut workspace, base_rev) = setup_workspace(temp.path());
+    let assertion_id = mneme_core::fixtures::assertion_id();
+    let base_assertion_rev = mneme_core::fixtures::proposed_assertion().revision_id;
+
+    let branch = workspace
+        .create_branch("split-retarget", common::scope(), base_rev)
+        .expect("create branch");
+
+    // Parent concurrently updates assertion_id to RocksDB.
+    workspace
+        .commit(common::record_command(
+            base_rev,
+            &common::scope(),
+            "parent-rocksdb-split",
+            vec![assertion_draft(
+                assertion_id,
+                mneme_core::RevisionId::from_bytes([0xf2; 16]),
+                Some(base_assertion_rev),
+                mneme_core::fixtures::entity_id(),
+                "storage-engine",
+                "RocksDB",
+                mneme_core::Lifecycle::Accepted,
+                "parent-author",
+                mneme_core::ValidTime::always(),
+                &[mneme_core::fixtures::evidence_id()],
+            )],
+            Vec::new(),
+            Vec::new(),
+        ))
+        .expect("parent commit");
+
+    // Branch concurrently updates assertion_id to Postgres AND adds BOTH a branch Evidence
+    // and a branch Derivation referencing assertion_id.
+    let branch_evidence_id = mneme_core::RecordId::from_bytes([0xf3; 16]);
+    let branch_derivation_id = mneme_core::RecordId::from_bytes([0xf4; 16]);
+    workspace
+        .commit_on_branch(
+            branch.branch_id,
+            mneme_store::BranchCommitCommand {
+                actor: "branch-author".to_owned(),
+                idempotency_key: "split-retarget-1".to_owned(),
+                records: vec![
+                    assertion_draft(
+                        assertion_id,
+                        mneme_core::RevisionId::from_bytes([0xf5; 16]),
+                        Some(base_assertion_rev),
+                        mneme_core::fixtures::entity_id(),
+                        "storage-engine",
+                        "Postgres",
+                        mneme_core::Lifecycle::Proposed,
+                        "branch-author",
+                        mneme_core::ValidTime::always(),
+                        &[branch_evidence_id],
+                    ),
+                    evidence_draft(
+                        branch_evidence_id,
+                        mneme_core::RevisionId::from_bytes([0xf6; 16]),
+                        assertion_id,
+                        mneme_core::fixtures::source_revision_id(),
+                    ),
+                    derivation_draft(
+                        branch_derivation_id,
+                        mneme_core::RevisionId::from_bytes([0xf7; 16]),
+                        assertion_id,
+                        mneme_core::fixtures::entity_id(),
+                        base_rev,
+                    ),
+                ],
+                source_blobs: Vec::new(),
+            },
+        )
+        .expect("branch commit");
+
+    let merged = workspace
+        .merge_branch(branch.branch_id, mneme_store::MergePolicy::MarkDisputed)
+        .expect("merge mark-disputed")
+        .into_merged()
+        .expect("merged");
+    let split_id = merged.disputed_pairs[0].branch_record_id;
+    assert_ne!(split_id, assertion_id);
+
+    let snap = workspace.snapshot().expect("snapshot");
+    let expected_ref =
+        mneme_core::Reference::local(split_id, mneme_core::RecordKind::Assertion).to_value();
+
+    let ev = snap
+        .records
+        .iter()
+        .find(|r| r.record_id == branch_evidence_id)
+        .expect("branch evidence");
+    assert_eq!(ev.payload.get("assertion"), Some(&expected_ref));
+
+    let deriv = snap
+        .records
+        .iter()
+        .find(|r| r.record_id == branch_derivation_id)
+        .expect("branch derivation");
+    assert_eq!(
+        deriv.payload.get("premises"),
+        Some(&mneme_core::Value::set([expected_ref]))
+    );
+
+    let verify = workspace.verify().expect("verify");
+    assert!(verify.is_healthy(), "issues: {:?}", verify.issues);
+    assert!(verify.orphans.is_empty(), "orphans: {:?}", verify.orphans);
+}
