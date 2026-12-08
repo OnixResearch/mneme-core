@@ -287,7 +287,7 @@ impl TestHarness {
         scope_id: &mneme_core::ScopeId,
         source_id: mneme_core::RecordId,
         key: &str,
-    ) {
+    ) -> mneme_retention::Outcome {
         let request = mneme_retention::Request {
             actor: "w7-63-test".to_owned(),
             scope: scope_id.clone(),
@@ -300,7 +300,7 @@ impl TestHarness {
         };
         mneme_retention::Engine::new(&mut self.workspace)
             .execute(request)
-            .expect("forget source");
+            .expect("forget source")
     }
 
     fn lexical_request(
@@ -514,10 +514,27 @@ fn per_scope_shard_isolation_and_erasure_fence_purge_across_reopen() {
             .any(|candidate| candidate.source == Some(src_a_secret))
     );
 
-    // 4. Forget Scope A's secret source (advances erasure/eligibility generation),
-    //    reopen workspace, and query Scope A again: stale shard MUST be fenced
-    //    and purged fail-closed so forgotten content is NEVER scored or resurrected!
-    harness.forget_source(&scope_a, src_a_secret, "forget-secret-a");
+    // 4. Forget Scope A's secret source (advances erasure/eligibility generation):
+    //    B1 invariant: `mneme_retention::Engine::execute(Forget)` MUST eagerly purge
+    //    stale `.mvec` shards on disk AND verify physical cleanup cleanly WITHOUT
+    //    needing to re-query the scope first.
+    let forget_outcome = harness.forget_source(&scope_a, src_a_secret, "forget-secret-a");
+    assert!(
+        forget_outcome.physical_cleanup_complete,
+        "retention forget must verify vector-shard-projection cleanup cleanly: {forget_outcome:?}"
+    );
+    assert!(
+        std::fs::symlink_metadata(&path_a).is_err(),
+        "forgotten scope shard must be immediately purged from disk by retention"
+    );
+    assert!(
+        forget_outcome.locations.iter().any(|location| {
+            location.location_kind == "participant-store"
+                && location.locator == mneme_recall::VECTOR_SHARD_INVENTORY_LOCATOR
+                && location.state == mneme_store::RetentionLocationState::Absent
+        }),
+        "vector-shard-projection participant store must audit as Absent"
+    );
     std::fs::remove_file(&log_a).expect("reset log_a after forget");
     harness.reopen();
 
@@ -1423,4 +1440,203 @@ fn reranker_respects_temporal_pushdown_and_erasure_barriers() {
             assert!(!cand.text.contains("june source report"));
         }
     }
+}
+
+#[test]
+fn b1_m1_m2_m3_audit_regressions() {
+    let now = ts("2025-08-12T12:00:00Z");
+    let mut harness = TestHarness::new(now);
+    let scope_a = scope("audit-alpha");
+    let src_1 = rid(301);
+    let src_2 = rid(302);
+    harness.add_source(
+        &scope_a,
+        src_1,
+        rev(301),
+        Some("docs/first.md"),
+        "NEEDLE_ALPHA first confidential shard record.",
+        "audit-src-1",
+    );
+    harness.add_source(
+        &scope_a,
+        src_2,
+        rev(302),
+        Some("docs/second.md"),
+        "NEEDLE_GAMMA second retained shard record.",
+        "audit-src-2",
+    );
+
+    let log = harness._temp.path().join("audit_embed.log");
+    let semantic = batched_semantic_request(&log, 512, 2_048, 32);
+    let mut req = harness.lexical_request(&scope_a, "NEEDLE_ALPHA first");
+    req.modes = std::collections::BTreeSet::from([mneme_recall::Mode::Semantic]);
+    req.semantic = Some(semantic);
+    req.allow_fallback = false;
+    req.max_time_ms = 10_000;
+
+    let built = mneme_recall::Service::new(&mut harness.workspace)
+        .recall_with_options(req, mneme_recall::RecallOptions::default())
+        .expect("build shard");
+    assert_eq!(built.response.status, mneme_recall::Execution::Complete);
+    let shard_path = mneme_recall::scope_shard_path(&harness.root, &scope_a);
+    assert!(shard_path.is_file());
+
+    // B1 (positive): forget removes shard immediately and passes full retention verification.
+    let forget_clean = harness.forget_source(&scope_a, src_1, "audit-forget-1");
+    assert!(forget_clean.physical_cleanup_complete);
+    assert!(std::fs::symlink_metadata(&shard_path).is_err());
+
+    // B1 (negative / fail-closed): unknown rogue artifact inside projection/vector-shards
+    // causes retention verification to fail closed as Unavailable.
+    let shard_dir = harness
+        .root
+        .join(mneme_recall::VECTOR_SHARD_INVENTORY_LOCATOR);
+    std::fs::create_dir_all(&shard_dir).expect("shard dir");
+    let rogue_file = shard_dir.join("rogue-unknown.bin");
+    std::fs::write(&rogue_file, b"rogue").expect("write rogue");
+    let forget_rogue = harness.forget_source(&scope_a, src_2, "audit-forget-2");
+    assert!(!forget_rogue.physical_cleanup_complete);
+    assert!(forget_rogue.locations.iter().any(|location| {
+        location.location_kind == "participant-store"
+            && location.locator == mneme_recall::VECTOR_SHARD_INVENTORY_LOCATOR
+            && location.state == mneme_store::RetentionLocationState::Unavailable
+    }));
+    std::fs::remove_file(&rogue_file).expect("remove rogue");
+
+    // m2: broken/dangling symlink at shard path is detected and purged fail-closed by load_scope_shard.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/nonexistent/dangling/shard.mvec", &shard_path)
+            .expect("create broken symlink");
+        assert!(std::fs::symlink_metadata(&shard_path).is_ok());
+        assert!(!shard_path.exists());
+        let fence = mneme_recall::ShardFence {
+            scope: scope_a.clone(),
+            revision: harness.head(),
+            erasure_generation: harness
+                .workspace
+                .eligibility_generation()
+                .expect("generation"),
+            embedder_identity: "embed-test".to_owned(),
+            context_digest: "ctx-test".to_owned(),
+        };
+        let outcome =
+            mneme_recall::load_scope_shard(&harness.workspace, &fence).expect("load dangling");
+        assert!(matches!(
+            outcome,
+            mneme_recall::ShardLoadOutcome::Purged { .. }
+        ));
+        assert!(std::fs::symlink_metadata(&shard_path).is_err());
+    }
+
+    // m1: BinaryPrefilterInt8 with default binary_prefilter_candidates == 0 genuinely
+    // prefilters on large corpora instead of scanning 4 * chunk_count.
+    let fence = mneme_recall::ShardFence {
+        scope: scope_a.clone(),
+        revision: harness.head(),
+        erasure_generation: 0,
+        embedder_identity: "m1-embed".to_owned(),
+        context_digest: "m1-ctx".to_owned(),
+    };
+    let mut rng = XorShift64(0x1234_5678_9abc_def0);
+    let query = rng.vector(SYNTHETIC_DIM);
+    let mut inputs = Vec::with_capacity(600);
+    for idx in 0..600_u32 {
+        let mut vec = rng.vector(SYNTHETIC_DIM);
+        // Make all vectors positively correlated so exact scan would return all 600 records.
+        for (slot, &q_val) in vec.iter_mut().zip(&query) {
+            *slot = q_val.abs() * 0.5 + (*slot) * 0.1;
+        }
+        if idx == 450 {
+            vec = query.clone();
+        }
+        inputs.push(mneme_recall::VectorChunkInput {
+            record_id: format!("m1-rec:{idx:04}"),
+            parent_id: format!("m1-rec:{idx:04}"),
+            section_path: "Root".to_owned(),
+            source_binding: format!("b:{idx}"),
+            chunk_index: 0,
+            byte_start: 0,
+            byte_end: 16,
+            vector: vec,
+        });
+    }
+    let big_shard = mneme_recall::ScopeVectorShard::build(
+        &fence,
+        SYNTHETIC_DIM,
+        mneme_recall::Float32Retention::Retain,
+        inputs,
+    )
+    .expect("build m1 shard");
+    let ranked = big_shard
+        .rank_records(
+            &query,
+            mneme_recall::ShardSearchConfig::new(
+                mneme_recall::QuantizationMode::BinaryPrefilterInt8,
+            ),
+            None,
+        )
+        .expect("rank_records default binary prefilter");
+    assert!(!ranked.is_empty());
+    assert!(
+        ranked.len() <= 64,
+        "default BinaryPrefilterInt8 should prefilter bounded top-K, got {}",
+        ranked.len()
+    );
+    assert_eq!(ranked[0].0, "m1-rec:0450");
+
+    // m3: When RerankerConfig::min_score is set and filters out head candidates,
+    // unscored tail candidates beyond max_candidates must NEVER bypass min_score.
+    let scope_m3 = scope("audit-m3");
+    let ent = rid(320);
+    let src = rid(321);
+    harness.add_entity(&scope_m3, ent, rev(320), "GateRouter", "m3-ent");
+    harness.add_source(
+        &scope_m3,
+        src,
+        rev(321),
+        Some("ops/gate.md"),
+        "GateRouter threshold check.",
+        "m3-src",
+    );
+    for idx in 0..4_u16 {
+        harness.add_claim(
+            &scope_m3,
+            ent,
+            src,
+            rev(321),
+            rid(330 + idx),
+            rid(340 + idx),
+            rid(350 + idx),
+            "gate-policy",
+            &format!("GateRouter threshold low-priority item {idx}"),
+            mneme_core::ValidTime::since(ts("2025-01-01T00:00:00Z")),
+            360 + idx * 5,
+            &format!("m3-claim-{idx}"),
+        );
+    }
+    let reranker = std::sync::Arc::new(RecordingReranker::new("NEVER_PRESENT"));
+    let strict_cfg = mneme_recall::RerankerConfig::default()
+        .with_max_candidates(2)
+        .with_min_score(0.99);
+    let m3_req = harness.lexical_request(&scope_m3, "GateRouter threshold");
+    let m3_out = mneme_recall::Service::new(&mut harness.workspace)
+        .recall_with_options(
+            m3_req,
+            mneme_recall::RecallOptions::default().with_reranker(reranker, strict_cfg),
+        )
+        .expect("m3 recall");
+    assert_eq!(m3_out.response.status, mneme_recall::Execution::Complete);
+    assert!(
+        m3_out.response.candidates.is_empty(),
+        "unscored tail candidates must not bypass min_score when head is filtered empty: {:?}",
+        m3_out.response.candidates
+    );
+    assert!(
+        m3_out
+            .response
+            .omissions
+            .iter()
+            .any(|omission| omission.reason == mneme_recall::RERANKER_UNSCORED_TAIL_OMISSION)
+    );
 }

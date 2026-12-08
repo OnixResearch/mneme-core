@@ -39,9 +39,9 @@ pub use model::{
     RecallOptions, Request, Response, SemanticObservation, StructuredRequest, TemporalMode,
 };
 pub use rerank::{
-    BELOW_RERANKER_MIN_SCORE, RERANKER_CONTRACT_VERSION, RerankCandidate, RerankDiagnostics,
-    RerankError, RerankScore, RerankStatus, Reranker, RerankerBinding, RerankerConfig,
-    RerankerIdentity,
+    BELOW_RERANKER_MIN_SCORE, RERANKER_CONTRACT_VERSION, RERANKER_UNSCORED_TAIL_OMISSION,
+    RerankCandidate, RerankDiagnostics, RerankError, RerankScore, RerankStatus, Reranker,
+    RerankerBinding, RerankerConfig, RerankerIdentity,
 };
 pub use semantic::{
     DocumentAggregation, EmbeddingNormalization, EmbeddingPooling, EmbeddingSettings,

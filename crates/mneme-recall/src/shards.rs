@@ -950,8 +950,18 @@ impl ScopeVectorShard {
         config: ShardSearchConfig,
         allowed_record_ids: Option<&std::collections::BTreeSet<&str>>,
     ) -> Result<Vec<(String, f64)>, ShardError> {
-        let all_k = self.header.chunk_count.max(1);
-        let hits = self.search_chunks(query_raw, all_k, config, allowed_record_ids)?;
+        let top_k = match config.mode {
+            QuantizationMode::BinaryPrefilterInt8 if config.binary_prefilter_candidates == 0 => {
+                config
+                    .rescore_top_m
+                    .max(DEFAULT_RESCORE_TOP_M)
+                    .min(self.header.chunk_count.max(1))
+            }
+            QuantizationMode::Int8
+            | QuantizationMode::BinaryPrefilterInt8
+            | QuantizationMode::Float32 => self.header.chunk_count.max(1),
+        };
+        let hits = self.search_chunks(query_raw, top_k, config, allowed_record_ids)?;
         Ok(aggregate_chunk_hits_by_record(&hits))
     }
 
@@ -1226,7 +1236,8 @@ pub fn load_scope_shard(
 ) -> Result<ShardLoadOutcome, ShardError> {
     let projection_name = scope_projection_name(&fence.scope);
     let shard_path = scope_shard_path(workspace.root(), &fence.scope);
-    let file_exists = shard_path.exists();
+    // Use symlink_metadata so dangling/broken symlinks are also detected and purged fail-closed.
+    let file_exists = std::fs::symlink_metadata(&shard_path).is_ok();
 
     let resolution = workspace.resolve_projection_versions(
         &projection_name,
