@@ -1,9 +1,11 @@
 //! In-memory lexical and local token-vector index over one scoped snapshot.
 // Octet structural exception: domain-qualified names and macro-only imports are intentional
 
-/// Index schema, term and weighting version: English Snowball stems with
-/// camelCase/snake_case symbol sub-tokenization across four typed fields,
-/// weighted by pre-saturation BM25F over the request's own index.
+/// Legacy flat single-field BM25 index version (`b = 0.75`, uniform weights).
+pub const LEXICAL_INDEX_VERSION_V2: &str = "mneme-lexical-bm25-v2";
+/// Index schema, term and weighting version: script-aware tokenization with
+/// code-identifier/path splitting across eight typed fields, weighted by
+/// pre-saturation BM25F over the request's own scope-isolated index.
 pub const LEXICAL_INDEX_VERSION: &str = "mneme-lexical-bm25f-v3";
 /// Sparse character-trigram vector projection. This is not a learned model.
 pub const VECTOR_INDEX_VERSION: &str = "mneme-trigram-hash-v1";
@@ -29,6 +31,8 @@ struct BuildScope<'a> {
     /// Recognized texts not selected for their part of a capture: kept in
     /// history and in inspection recall, never searched as primary text.
     unselected_texts: &'a std::collections::BTreeSet<mneme_core::RecordId>,
+    /// Optional caller language hint controlling English Snowball stemming.
+    language_hint: Option<&'a str>,
 }
 
 /// Build a fresh index for the request's temporal selection.
@@ -37,6 +41,7 @@ pub(crate) fn build_index(
     view: &mneme_memory::View,
     request: &crate::model::Request,
     sources: &SourceStates,
+    language_hint: Option<&str>,
     budget: &mut crate::engine::WorkBudget,
 ) -> BuildResult<crate::model::CachedIndex> {
     budget.check()?;
@@ -62,6 +67,7 @@ pub(crate) fn build_index(
         entities: &entities,
         media_locations: &media_locations,
         unselected_texts: &unselected_texts,
+        language_hint,
     };
     let mut index = IndexBuild {
         skipped: skipped_locations,
@@ -236,6 +242,8 @@ impl IndexBuild {
             .get("entity-type")
             .map(mneme_core::text::render)
             .unwrap_or_default();
+        let aliases = extract_payload_text_field(&record.payload, &["aliases", "alias"]);
+        let tags = extract_payload_text_field(&record.payload, &["tags", "tag"]);
         let properties = record
             .payload
             .get("properties")
@@ -243,10 +251,14 @@ impl IndexBuild {
             .unwrap_or_default();
         let body = format!("{label} {entity_type} {properties}");
         let fields = build_field_terms(
-            &[label.as_str()],
-            &[],
-            &[],
-            &[entity_type.as_str(), properties.as_str()],
+            FieldInputs {
+                entity_label: &[label.as_str()],
+                alias: &[aliases.as_str()],
+                tag: &[tags.as_str()],
+                metadata: &[entity_type.as_str(), properties.as_str()],
+                ..FieldInputs::default()
+            },
+            scope.language_hint,
         );
         self.documents.push(document(IndexedDocumentInput {
             id: format!("entity:{}", record.record_id),
@@ -265,6 +277,10 @@ impl IndexBuild {
             evidence: Vec::new(),
             ancestry_roots: std::collections::BTreeSet::new(),
             media_locations: Vec::new(),
+            temporal: crate::temporal::DocumentTemporal::recorded_only(
+                record.recorded.at(),
+                record.recorded.revision_order(),
+            ),
         }));
     }
 
@@ -299,10 +315,12 @@ impl IndexBuild {
         let root = resolved.map_or((record.record_id, record.revision_id), |(_, root)| root);
         let source = resolved.map(|(key, _)| key);
         let fields = build_field_terms(
-            &[],
-            &[],
-            &[episode.summary.as_str()],
-            &[episode.actor.as_str(), episode_kind.as_str()],
+            FieldInputs {
+                body: &[episode.summary.as_str()],
+                metadata: &[episode.actor.as_str(), episode_kind.as_str()],
+                ..FieldInputs::default()
+            },
+            scope.language_hint,
         );
         self.documents.push(document(IndexedDocumentInput {
             id: format!("episode:{}", record.record_id),
@@ -321,6 +339,12 @@ impl IndexBuild {
             evidence: Vec::new(),
             ancestry_roots: std::collections::BTreeSet::from([root]),
             media_locations: Vec::new(),
+            temporal: crate::temporal::DocumentTemporal {
+                valid_time: episode.occurred,
+                recorded_at: record.recorded.at(),
+                recorded_order: record.recorded.revision_order(),
+                is_episode: true,
+            },
         }));
         Ok(())
     }
@@ -351,7 +375,13 @@ impl IndexBuild {
         let is_retained = facts.availability == mneme_memory::SourceAvailability::Retained;
         if let Some(reason) = facts.content_omission {
             if is_retained && let Some(path) = &facts.view.path_hint {
-                self.push_source_path_document(record, path, facts.view.entity, &roots);
+                self.push_source_path_document(
+                    record,
+                    path,
+                    facts.view.entity,
+                    &roots,
+                    scope.language_hint,
+                );
             }
             self.skipped = self.skipped.saturating_add(1);
             self.skip_reasons.insert(reason.to_owned());
@@ -364,7 +394,13 @@ impl IndexBuild {
                 }
                 Err(_) => {
                     if is_retained && let Some(path) = &facts.view.path_hint {
-                        self.push_source_path_document(record, path, facts.view.entity, &roots);
+                        self.push_source_path_document(
+                            record,
+                            path,
+                            facts.view.entity,
+                            &roots,
+                            scope.language_hint,
+                        );
                     }
                     self.skipped = self.skipped.saturating_add(1);
                     self.skip_reasons
@@ -393,7 +429,13 @@ impl IndexBuild {
         if body.is_empty()
             && let Some(path) = &source_view.path_hint
         {
-            self.push_source_path_document(record, path, source_view.entity, &roots);
+            self.push_source_path_document(
+                record,
+                path,
+                source_view.entity,
+                &roots,
+                scope.language_hint,
+            );
             return;
         }
         let fields = extract_source_fields(
@@ -403,6 +445,7 @@ impl IndexBuild {
                 .as_ref()
                 .map(mneme_core::Symbol::as_str),
             &body,
+            scope.language_hint,
         );
         let normalized = source_view
             .path_hint
@@ -426,6 +469,10 @@ impl IndexBuild {
             evidence: Vec::new(),
             ancestry_roots: roots,
             media_locations: scope.media_locations.get(&pin).cloned().unwrap_or_default(),
+            temporal: crate::temporal::DocumentTemporal::recorded_only(
+                record.recorded.at(),
+                record.recorded.revision_order(),
+            ),
         };
         self.documents.push(document(content));
     }
@@ -436,8 +483,15 @@ impl IndexBuild {
         path: &str,
         entity: Option<mneme_core::RecordId>,
         roots: &std::collections::BTreeSet<(mneme_core::RecordId, mneme_core::RevisionId)>,
+        language_hint: Option<&str>,
     ) {
-        let fields = build_field_terms(&[path], &[], &[], &[]);
+        let fields = build_field_terms(
+            FieldInputs {
+                identifier_path: &[path],
+                ..FieldInputs::default()
+            },
+            language_hint,
+        );
         self.documents.push(document(IndexedDocumentInput {
             id: format!("source-path:{}:{}", record.record_id, record.revision_id),
             kind: crate::model::ContentKind::TypedField,
@@ -455,6 +509,10 @@ impl IndexBuild {
             evidence: Vec::new(),
             ancestry_roots: roots.clone(),
             media_locations: Vec::new(),
+            temporal: crate::temporal::DocumentTemporal::recorded_only(
+                record.recorded.at(),
+                record.recorded.revision_order(),
+            ),
         }));
     }
 
@@ -480,10 +538,14 @@ impl IndexBuild {
             assertion.predicate, value_text, subject, assertion.asserted_by
         );
         let fields = build_field_terms(
-            &[subject.as_str()],
-            &[assertion.predicate.as_str()],
-            &[value_text.as_str()],
-            &[assertion.asserted_by.as_str()],
+            FieldInputs {
+                entity_label: &[subject.as_str()],
+                heading: &[assertion.predicate.as_str()],
+                body: &[value_text.as_str()],
+                metadata: &[assertion.asserted_by.as_str()],
+                ..FieldInputs::default()
+            },
+            scope.language_hint,
         );
         self.documents.push(document(IndexedDocumentInput {
             id: format!("assertion:{}", assertion.record.record_id),
@@ -504,6 +566,12 @@ impl IndexBuild {
             // over the ranked candidates, never from the whole index.
             ancestry_roots: std::collections::BTreeSet::new(),
             media_locations: Vec::new(),
+            temporal: crate::temporal::DocumentTemporal {
+                valid_time: assertion.valid_time,
+                recorded_at: assertion.record.recorded.at(),
+                recorded_order: assertion.record.recorded.revision_order(),
+                is_episode: false,
+            },
         }));
         Ok(())
     }
@@ -820,41 +888,116 @@ const CODE_SOURCE_EXTENSIONS: [&str; 22] = [
 /// `iOS` / `eBay` while matching `parseHttpRequest`, `getUserId`, etc.).
 const PROSE_LOWER_CAMEL_PREFIX: usize = 2;
 
+/// Maximum frontmatter lines scanned at the top of a Markdown/text document.
+const MAX_FRONTMATTER_LINES: usize = 64;
+/// Maximum CJK ideograph run length for emitting a whole-run token alongside bigrams.
+const MAX_CJK_WHOLE_RUN_CHARS: usize = 16;
+
+#[derive(Default)]
+struct FieldInputs<'a> {
+    title: &'a [&'a str],
+    alias: &'a [&'a str],
+    entity_label: &'a [&'a str],
+    heading: &'a [&'a str],
+    tag: &'a [&'a str],
+    identifier_path: &'a [&'a str],
+    body: &'a [&'a str],
+    metadata: &'a [&'a str],
+}
+
+struct TermAnalyzer {
+    stemmer: Option<rust_stemmers::Stemmer>,
+}
+
+impl TermAnalyzer {
+    fn new(language_hint: Option<&str>) -> Self {
+        let stemmer = is_english_stemming_enabled(language_hint)
+            .then(|| rust_stemmers::Stemmer::create(rust_stemmers::Algorithm::English));
+        TermAnalyzer { stemmer }
+    }
+
+    fn stem_ascii(&self, lowered: &str) -> String {
+        match &self.stemmer {
+            Some(stemmer) => stemmer.stem(lowered).into_owned(),
+            None => lowered.to_owned(),
+        }
+    }
+}
+
+fn is_english_stemming_enabled(language_hint: Option<&str>) -> bool {
+    let Some(hint) = language_hint else {
+        return true;
+    };
+    let trimmed = hint.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let primary = trimmed.split(['-', '_']).next().unwrap_or(trimmed);
+    primary.eq_ignore_ascii_case("en") || primary.eq_ignore_ascii_case("english")
+}
+
+fn extract_payload_text_field(payload: &mneme_core::Payload, keys: &[&str]) -> String {
+    let mut parts = Vec::new();
+    for key in keys {
+        if let Some(val) = payload.get(key) {
+            let rendered = mneme_core::text::render(val);
+            if !rendered.is_empty() {
+                parts.push(rendered);
+            }
+        }
+    }
+    if let Some(mneme_core::Value::Dictionary(props)) = payload.get("properties") {
+        for key in keys {
+            let sym = mneme_core::Value::symbol(*key);
+            let txt = mneme_core::Value::String((*key).to_owned());
+            if let Some(val) = props.get(&sym).or_else(|| props.get(&txt)) {
+                let rendered = mneme_core::text::render(val);
+                if !rendered.is_empty() {
+                    parts.push(rendered);
+                }
+            }
+        }
+    }
+    parts.join(" ")
+}
+
 fn build_field_terms(
-    title_or_label: &[&str],
-    heading_or_symbol: &[&str],
-    body_or_value: &[&str],
-    metadata: &[&str],
+    inputs: FieldInputs<'_>,
+    language_hint: Option<&str>,
 ) -> [crate::model::FieldTerms; crate::model::LEXICAL_FIELD_COUNT] {
-    let stemmer = rust_stemmers::Stemmer::create(rust_stemmers::Algorithm::English);
+    let analyzer = TermAnalyzer::new(language_hint);
     [
-        field_terms_from_segments(&stemmer, title_or_label),
-        field_terms_from_segments(&stemmer, heading_or_symbol),
-        field_terms_from_segments(&stemmer, body_or_value),
-        field_terms_from_segments(&stemmer, metadata),
+        field_terms_from_segments(&analyzer, inputs.title),
+        field_terms_from_segments(&analyzer, inputs.alias),
+        field_terms_from_segments(&analyzer, inputs.entity_label),
+        field_terms_from_segments(&analyzer, inputs.heading),
+        field_terms_from_segments(&analyzer, inputs.tag),
+        field_terms_from_segments(&analyzer, inputs.identifier_path),
+        field_terms_from_segments(&analyzer, inputs.body),
+        field_terms_from_segments(&analyzer, inputs.metadata),
     ]
 }
 
 fn field_terms_from_segments(
-    stemmer: &rust_stemmers::Stemmer,
+    analyzer: &TermAnalyzer,
     segments: &[&str],
 ) -> crate::model::FieldTerms {
     let mut field = crate::model::FieldTerms::default();
     let mut terms = Vec::new();
     for segment in segments {
-        add_segment_terms(stemmer, segment, &mut terms, &mut field);
+        add_segment_terms(analyzer, segment, &mut terms, &mut field);
     }
     field
 }
 
 fn add_segment_terms(
-    stemmer: &rust_stemmers::Stemmer,
+    analyzer: &TermAnalyzer,
     segment: &str,
     buffer: &mut Vec<String>,
     field: &mut crate::model::FieldTerms,
 ) {
     buffer.clear();
-    collect_terms_with(stemmer, segment, buffer);
+    collect_terms_with(analyzer, segment, buffer);
     for term in buffer.drain(..) {
         let entry = field.counts.entry(term).or_insert(0);
         *entry = entry.saturating_add(1);
@@ -864,28 +1007,35 @@ fn add_segment_terms(
 
 /// Extract typed BM25F fields from a retained UTF-8 source document.
 ///
-/// Merges `path_hint` into `TitleOrLabel` alongside Markdown H1 / AsciiDoc
-/// document titles, routes subheadings and code symbols into
-/// `HeadingOrSymbol`, and places remaining content in `BodyOrValue`.
+/// Routes `path_hint` and code symbols/paths into `IdentifierPath`, Markdown H1
+/// / AsciiDoc titles / frontmatter `title` into `Title`, frontmatter `aliases`
+/// into `Alias`, frontmatter/inline `#tags` into `Tag`, subheadings into
+/// `Heading`, and remaining prose into `Body`.
 fn extract_source_fields(
     path_hint: Option<&str>,
     media_type: Option<&str>,
     body: &str,
+    language_hint: Option<&str>,
 ) -> [crate::model::FieldTerms; crate::model::LEXICAL_FIELD_COUNT] {
-    let stemmer = rust_stemmers::Stemmer::create(rust_stemmers::Algorithm::English);
+    let analyzer = TermAnalyzer::new(language_hint);
     let mut fields: [crate::model::FieldTerms; crate::model::LEXICAL_FIELD_COUNT] =
         std::array::from_fn(|_| crate::model::FieldTerms::default());
     let mut term_buf = Vec::new();
-    let title_idx = crate::model::LexicalField::TitleOrLabel.index();
-    let heading_idx = crate::model::LexicalField::HeadingOrSymbol.index();
-    let body_idx = crate::model::LexicalField::BodyOrValue.index();
+    let title_idx = crate::model::LexicalField::Title.index();
+    let heading_idx = crate::model::LexicalField::Heading.index();
+    let tag_idx = crate::model::LexicalField::Tag.index();
+    let path_idx = crate::model::LexicalField::IdentifierPath.index();
+    let body_idx = crate::model::LexicalField::Body.index();
+
     if let Some(path) = path_hint {
-        add_segment_terms(&stemmer, path, &mut term_buf, &mut fields[title_idx]);
+        add_segment_terms(&analyzer, path, &mut term_buf, &mut fields[path_idx]);
     }
     let is_hash_heading_enabled = !is_hash_comment_source(media_type, path_hint);
     let is_code_file = is_code_source(media_type, path_hint);
+    let lines: Vec<&str> = body.lines().collect();
+    let start_line = extract_yaml_frontmatter(&lines, &analyzer, &mut term_buf, &mut fields);
     let mut fence = CodeBlockState::Outside;
-    for line in body.lines() {
+    for line in lines.iter().skip(start_line) {
         let trimmed = line.trim_start();
         if let Some(next_fence) = next_code_block_state(fence, trimmed) {
             fence = next_fence;
@@ -896,16 +1046,19 @@ fn extract_source_fields(
                 && let Some((level, heading)) = parse_heading_line(trimmed, '#')
             {
                 let target = if level == 1 { title_idx } else { heading_idx };
-                add_segment_terms(&stemmer, heading, &mut term_buf, &mut fields[target]);
+                add_segment_terms(&analyzer, heading, &mut term_buf, &mut fields[target]);
                 continue;
             }
             if let Some((level, heading)) = parse_heading_line(trimmed, '=') {
                 let target = if level == 1 { title_idx } else { heading_idx };
-                add_segment_terms(&stemmer, heading, &mut term_buf, &mut fields[target]);
+                add_segment_terms(&analyzer, heading, &mut term_buf, &mut fields[target]);
                 continue;
             }
+            if is_hash_heading_enabled {
+                extract_inline_tags(line, &analyzer, &mut term_buf, &mut fields[tag_idx]);
+            }
         }
-        add_segment_terms(&stemmer, line, &mut term_buf, &mut fields[body_idx]);
+        add_segment_terms(&analyzer, line, &mut term_buf, &mut fields[body_idx]);
         let context = if is_code_file || fence != CodeBlockState::Outside {
             SymbolContext::Code
         } else {
@@ -914,12 +1067,91 @@ fn extract_source_fields(
         extract_code_symbols(
             line,
             context,
-            &stemmer,
+            &analyzer,
             &mut term_buf,
-            &mut fields[heading_idx],
+            &mut fields[path_idx],
         );
     }
     fields
+}
+
+fn extract_yaml_frontmatter(
+    lines: &[&str],
+    analyzer: &TermAnalyzer,
+    term_buf: &mut Vec<String>,
+    fields: &mut [crate::model::FieldTerms; crate::model::LEXICAL_FIELD_COUNT],
+) -> usize {
+    if lines.first().map(|line| line.trim()) != Some("---") {
+        return 0;
+    }
+    let Some(close_rel) = lines
+        .iter()
+        .skip(1)
+        .take(MAX_FRONTMATTER_LINES)
+        .position(|line| line.trim() == "---")
+    else {
+        return 0;
+    };
+    let close_idx = close_rel.saturating_add(1);
+    let mut active_list_field: Option<usize> = None;
+    for line in &lines[1..close_idx] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(item) = trimmed.strip_prefix("- ") {
+            if let Some(field_idx) = active_list_field {
+                let cleaned = item.trim().trim_matches(|ch| ch == '"' || ch == '\'');
+                add_segment_terms(analyzer, cleaned, term_buf, &mut fields[field_idx]);
+            }
+            continue;
+        }
+        active_list_field = None;
+        let Some((key, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let target = match key.trim().to_ascii_lowercase().as_str() {
+            "title" => Some(crate::model::LexicalField::Title.index()),
+            "alias" | "aliases" => Some(crate::model::LexicalField::Alias.index()),
+            "tag" | "tags" => Some(crate::model::LexicalField::Tag.index()),
+            _ => None,
+        };
+        let Some(field_idx) = target else {
+            continue;
+        };
+        let cleaned = value
+            .trim()
+            .trim_matches(|ch| matches!(ch, '[' | ']' | '"' | '\''));
+        if cleaned.is_empty() {
+            active_list_field = Some(field_idx);
+        } else {
+            for item in cleaned.split(',') {
+                let piece = item.trim().trim_matches(|ch| ch == '"' || ch == '\'');
+                add_segment_terms(analyzer, piece, term_buf, &mut fields[field_idx]);
+            }
+        }
+    }
+    close_idx.saturating_add(1)
+}
+
+fn extract_inline_tags(
+    line: &str,
+    analyzer: &TermAnalyzer,
+    term_buf: &mut Vec<String>,
+    field: &mut crate::model::FieldTerms,
+) {
+    for raw in line.split_whitespace() {
+        let Some(tag_body) = raw.strip_prefix('#') else {
+            continue;
+        };
+        let cleaned = tag_body.trim_end_matches(|ch: char| {
+            !ch.is_alphanumeric() && ch != '_' && ch != '-' && ch != '/'
+        });
+        let is_valid_tag = cleaned.chars().next().is_some_and(char::is_alphabetic);
+        if is_valid_tag {
+            add_segment_terms(analyzer, cleaned, term_buf, field);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1028,22 +1260,23 @@ fn parse_heading_line(trimmed: &str, marker: char) -> Option<(usize, &str)> {
     Some((level, heading))
 }
 
-/// Extract code symbol identifiers into `HeadingOrSymbol`.
+/// Extract code symbol identifiers and qualified paths into `IdentifierPath`.
 ///
 /// Inside code files, fenced code blocks, or inline backticks, every compound
-/// camelCase/PascalCase/snake_case identifier (and every identifier after a
-/// declaration keyword) is indexed as a symbol. In plain prose, `snake_case`,
-/// `lowerCamelCase`, and declared identifiers are indexed without inflating
-/// proper nouns such as `SQLite` or `GitHub`.
+/// camelCase/PascalCase/snake_case/kebab-case/path identifier (and every
+/// identifier after a declaration keyword) is indexed as a symbol. In plain
+/// prose, `snake_case`, `lowerCamelCase`, `::`/`/` paths, and declared
+/// identifiers are indexed without inflating proper nouns such as `SQLite` or
+/// `GitHub`.
 fn extract_code_symbols(
     line: &str,
     context: SymbolContext,
-    stemmer: &rust_stemmers::Stemmer,
+    analyzer: &TermAnalyzer,
     term_buf: &mut Vec<String>,
     field: &mut crate::model::FieldTerms,
 ) {
     if context == SymbolContext::Code {
-        extract_symbols_from_segment(line, SymbolContext::Code, stemmer, term_buf, field);
+        extract_symbols_from_segment(line, SymbolContext::Code, analyzer, term_buf, field);
         return;
     }
     // Split on inline backticks so `` `PascalCaseSymbol` `` in prose gets full
@@ -1055,7 +1288,7 @@ fn extract_code_symbols(
         } else {
             SymbolContext::Prose
         };
-        extract_symbols_from_segment(segment, seg_ctx, stemmer, term_buf, field);
+        extract_symbols_from_segment(segment, seg_ctx, analyzer, term_buf, field);
         is_inline_code = !is_inline_code;
     }
 }
@@ -1063,24 +1296,28 @@ fn extract_code_symbols(
 fn extract_symbols_from_segment(
     segment: &str,
     context: SymbolContext,
-    stemmer: &rust_stemmers::Stemmer,
+    analyzer: &TermAnalyzer,
     term_buf: &mut Vec<String>,
     field: &mut crate::model::FieldTerms,
 ) {
     let mut is_after_decl = false;
-    for raw in raw_identifier_tokens(segment) {
+    for raw in raw_compound_tokens(segment) {
         let is_ident_start = raw
             .chars()
             .next()
             .is_some_and(|ch| ch.is_alphabetic() || ch == '_');
         let has_alpha = raw.chars().any(char::is_alphabetic);
         if is_ident_start && has_alpha {
+            let is_path_like = raw.contains("::")
+                || raw.contains('/')
+                || (context == SymbolContext::Code && raw.contains('.'));
             let subparts = split_identifier_subparts(raw);
             let is_symbol = is_after_decl
+                || is_path_like
                 || (subparts.len() > 1
                     && (context == SymbolContext::Code || is_prose_code_symbol(raw, &subparts)));
             if is_symbol {
-                add_segment_terms(stemmer, raw, term_buf, field);
+                add_segment_terms(analyzer, raw, term_buf, field);
             }
             is_after_decl = CODE_DECLARATION_KEYWORDS.contains(&raw);
         } else {
@@ -1118,6 +1355,7 @@ struct IndexedDocumentInput {
     evidence: Vec<crate::model::Evidence>,
     ancestry_roots: std::collections::BTreeSet<(mneme_core::RecordId, mneme_core::RevisionId)>,
     media_locations: Vec<crate::model::MediaCitation>,
+    temporal: crate::temporal::DocumentTemporal,
 }
 
 fn document(input: IndexedDocumentInput) -> crate::model::IndexedDocument {
@@ -1138,6 +1376,7 @@ fn document(input: IndexedDocumentInput) -> crate::model::IndexedDocument {
         evidence,
         ancestry_roots,
         media_locations,
+        temporal,
     } = input;
     let normalized = normalized.unwrap_or_else(|| text.to_lowercase());
     let trigrams = trigram_counts(&normalized);
@@ -1165,51 +1404,252 @@ fn document(input: IndexedDocumentInput) -> crate::model::IndexedDocument {
         evidence,
         ancestry_roots,
         media_locations,
+        temporal,
     }
 }
 
-/// The lexical terms of a text, in order and with repeats: each run of
-/// alphanumeric characters (and underscores), with deterministic camelCase and
-/// snake_case sub-tokenization, lowercased and reduced to English Snowball
-/// stems. Documents and queries are both read this way, so "joined" and "join"
-/// meet at "join", and `parseHttpRequest` / `parse_http_request` match both
-/// their full symbol form and their component words.
+/// The lexical terms of a text, in order and with repeats: deterministic
+/// script-aware tokenization with code-identifier and path splitting
+/// (`camelCase`, `PascalCase`, `snake_case`, `kebab-case`, `::`/`/`/`.`)
+/// preserving exact surface tokens while applying English Snowball stemming
+/// only to ASCII Latin words.
 pub fn lexical_terms(text: &str) -> Vec<String> {
-    let stemmer = rust_stemmers::Stemmer::create(rust_stemmers::Algorithm::English);
+    lexical_terms_with_language(text, None)
+}
+
+/// Script-aware lexical tokenization with an optional BCP-47 language hint.
+///
+/// Non-English language hints (e.g. `"de"`, `"fr"`, `"ja"`) and non-Latin
+/// scripts (CJK, Cyrillic, Greek, Arabic, etc.) deterministically bypass
+/// English Snowball stemming.
+pub fn lexical_terms_with_language(text: &str, language_hint: Option<&str>) -> Vec<String> {
+    let analyzer = TermAnalyzer::new(language_hint);
     let mut terms = Vec::new();
-    collect_terms_with(&stemmer, text, &mut terms);
+    collect_terms_with(&analyzer, text, &mut terms);
     terms
 }
 
-fn collect_terms_with(stemmer: &rust_stemmers::Stemmer, text: &str, out: &mut Vec<String>) {
-    for raw in raw_identifier_tokens(text) {
-        let subparts = split_identifier_subparts(raw);
-        if subparts.is_empty() {
-            continue;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenScript {
+    AsciiLatin,
+    ExtendedLatin,
+    CjkIdeograph,
+    Kana,
+    Hangul,
+    Cyrillic,
+    Greek,
+    Arabic,
+    OtherNonLatin,
+}
+
+fn char_script(ch: char) -> TokenScript {
+    if ch.is_ascii_alphabetic() || ch.is_ascii_digit() || ch == '_' {
+        return TokenScript::AsciiLatin;
+    }
+    let code = u32::from(ch);
+    match code {
+        0x00C0..=0x024F | 0x1E00..=0x1EFF => TokenScript::ExtendedLatin,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2A6DF => {
+            TokenScript::CjkIdeograph
         }
-        if subparts.len() == 1 {
-            let lowered = subparts[0].to_lowercase();
-            out.push(stemmer.stem(&lowered).into_owned());
-            continue;
+        0x3040..=0x309F | 0x30A0..=0x30FF | 0x31F0..=0x31FF => TokenScript::Kana,
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => TokenScript::Hangul,
+        0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => TokenScript::Cyrillic,
+        0x0370..=0x03FF | 0x1F00..=0x1FFF => TokenScript::Greek,
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF => TokenScript::Arabic,
+        _ => TokenScript::OtherNonLatin,
+    }
+}
+
+fn collect_terms_with(analyzer: &TermAnalyzer, text: &str, out: &mut Vec<String>) {
+    for raw in raw_compound_tokens(text) {
+        emit_compound_token(analyzer, raw, out);
+    }
+}
+
+fn raw_compound_tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|ch: char| !ch.is_alphanumeric() && !matches!(ch, '_' | '-' | '/' | '.' | ':'))
+        .map(|segment| segment.trim_matches(|ch: char| matches!(ch, '-' | '/' | '.' | ':')))
+        .filter(|segment| !segment.is_empty())
+}
+
+fn emit_compound_token(analyzer: &TermAnalyzer, raw: &str, out: &mut Vec<String>) {
+    let has_compound_sep =
+        raw.contains("::") || raw.contains('/') || raw.contains('.') || raw.contains('-');
+    if !has_compound_sep && !raw.contains(':') {
+        emit_atomic_token(analyzer, raw, out);
+        return;
+    }
+
+    // Split along `::` or `/` first so intermediate path segments like
+    // `mneme-cli` and `foo.rs` in `mneme-cli/src/foo.rs` also retain surface forms.
+    let mut path_segments = Vec::new();
+    let mut rest = raw;
+    while let Some(pos) = find_path_delimiter(rest) {
+        let (head, delim_len) = pos;
+        let part = &rest[..head];
+        if !part.is_empty() {
+            path_segments.push(part);
         }
-        for part in subparts {
-            let lowered = part.to_lowercase();
-            out.push(stemmer.stem(&lowered).into_owned());
+        rest = &rest[head + delim_len..];
+    }
+    if !rest.is_empty() {
+        path_segments.push(rest);
+    }
+
+    let is_multi_path = path_segments.len() > 1;
+    let mut has_any_alpha = false;
+    for seg in &path_segments {
+        if seg.chars().any(char::is_alphabetic) {
+            has_any_alpha = true;
         }
-        let whole = raw.trim_matches('_').to_lowercase();
-        if !whole.is_empty() {
-            if whole.contains('_') {
-                out.push(whole);
-            } else {
-                out.push(stemmer.stem(&whole).into_owned());
+        emit_hyphen_dot_token(analyzer, seg, out);
+    }
+
+    if is_multi_path && has_any_alpha && (raw.contains("::") || raw.contains('/')) {
+        let surface = raw.to_lowercase();
+        if !surface.is_empty() && out.last().map(String::as_str) != Some(surface.as_str()) {
+            out.push(surface);
+        }
+    }
+}
+
+fn find_path_delimiter(text: &str) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    for idx in 0..bytes.len() {
+        if bytes[idx] == b'/' {
+            return Some((idx, 1));
+        }
+        if bytes[idx] == b':' {
+            if bytes.get(idx + 1) == Some(&b':') {
+                return Some((idx, 2));
+            }
+            return Some((idx, 1));
+        }
+    }
+    None
+}
+
+fn emit_hyphen_dot_token(analyzer: &TermAnalyzer, token: &str, out: &mut Vec<String>) {
+    let trimmed = token.trim_matches(|ch: char| matches!(ch, '-' | '.' | ':'));
+    if trimmed.is_empty() {
+        return;
+    }
+    let parts: Vec<&str> = trimmed
+        .split(['-', '.'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() <= 1 {
+        emit_atomic_token(analyzer, trimmed, out);
+        return;
+    }
+    let mut has_alpha = false;
+    for part in &parts {
+        if part.chars().any(char::is_alphabetic) {
+            has_alpha = true;
+        }
+        emit_atomic_token(analyzer, part, out);
+    }
+    // Preserve kebab-case / dotted identifier surface forms when alphabetic
+    // (excludes pure numeric tokens like `2023-05` or `1.2.3`).
+    if has_alpha {
+        let surface = trimmed.to_lowercase();
+        if out.last().map(String::as_str) != Some(surface.as_str()) {
+            out.push(surface);
+        }
+    }
+}
+
+fn emit_atomic_token(analyzer: &TermAnalyzer, raw: &str, out: &mut Vec<String>) {
+    let script_runs = split_script_runs(raw);
+    for (script, run) in script_runs {
+        match script {
+            TokenScript::AsciiLatin => emit_ascii_identifier(analyzer, run, out),
+            TokenScript::CjkIdeograph => emit_cjk_ideograph_run(run, out),
+            TokenScript::ExtendedLatin
+            | TokenScript::Kana
+            | TokenScript::Hangul
+            | TokenScript::Cyrillic
+            | TokenScript::Greek
+            | TokenScript::Arabic
+            | TokenScript::OtherNonLatin => {
+                let lowered = run.to_lowercase();
+                if !lowered.is_empty() {
+                    out.push(lowered);
+                }
             }
         }
     }
 }
 
-fn raw_identifier_tokens(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|character: char| !character.is_alphanumeric() && character != '_')
-        .filter(|segment| !segment.is_empty())
+fn split_script_runs(raw: &str) -> Vec<(TokenScript, &str)> {
+    let mut runs = Vec::new();
+    let mut current_script: Option<TokenScript> = None;
+    let mut start = 0_usize;
+    for (idx, ch) in raw.char_indices() {
+        let script = char_script(ch);
+        match current_script {
+            None => {
+                current_script = Some(script);
+                start = idx;
+            }
+            Some(active) if active != script => {
+                let piece = &raw[start..idx];
+                if !piece.is_empty() {
+                    runs.push((active, piece));
+                }
+                current_script = Some(script);
+                start = idx;
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(active) = current_script
+        && start < raw.len()
+    {
+        runs.push((active, &raw[start..]));
+    }
+    runs
+}
+
+fn emit_ascii_identifier(analyzer: &TermAnalyzer, raw: &str, out: &mut Vec<String>) {
+    let subparts = split_identifier_subparts(raw);
+    if subparts.is_empty() {
+        return;
+    }
+    if subparts.len() == 1 {
+        let lowered = subparts[0].to_lowercase();
+        out.push(analyzer.stem_ascii(&lowered));
+        return;
+    }
+    for part in subparts {
+        let lowered = part.to_lowercase();
+        out.push(analyzer.stem_ascii(&lowered));
+    }
+    let whole = raw.trim_matches('_').to_lowercase();
+    if !whole.is_empty() {
+        out.push(whole);
+    }
+}
+
+fn emit_cjk_ideograph_run(run: &str, out: &mut Vec<String>) {
+    let chars: Vec<char> = run.chars().collect();
+    if chars.is_empty() {
+        return;
+    }
+    if chars.len() == 1 {
+        out.push(run.to_owned());
+        return;
+    }
+    for pair in chars.windows(2) {
+        let mut bigram = String::with_capacity(8);
+        bigram.push(pair[0]);
+        bigram.push(pair[1]);
+        out.push(bigram);
+    }
+    if chars.len() >= 3 && chars.len() <= MAX_CJK_WHOLE_RUN_CHARS {
+        out.push(run.to_owned());
+    }
 }
 
 fn split_identifier_subparts(raw: &str) -> Vec<&str> {
@@ -1409,8 +1849,8 @@ mod lexical_term_tests {
             super::lexical_terms("Joined the CHOIRS; joined again, 2023-05"),
             vec!["join", "the", "choir", "join", "again", "2023", "05"]
         );
-        let stemmer = rust_stemmers::Stemmer::create(rust_stemmers::Algorithm::English);
-        let terms = super::field_terms_from_segments(&stemmer, &["joined the choir joined"]);
+        let analyzer = super::TermAnalyzer::new(None);
+        let terms = super::field_terms_from_segments(&analyzer, &["joined the choir joined"]);
         assert_eq!(terms.counts.get("join"), Some(&2));
         assert_eq!(terms.total, 4);
     }
@@ -1436,19 +1876,69 @@ mod lexical_term_tests {
     }
 
     #[test]
-    fn source_field_extraction_separates_title_headings_symbols_and_body() {
-        let doc = "# Sparse Routing\n\n## Kernel Notes\n\nfn parseHttpRequest(x: u32) {}\nPlain body text.\n";
+    fn code_paths_kebab_case_and_module_qualifiers_retain_surface_tokens() {
+        let camel = super::lexical_terms("parseCapabilityToken");
+        assert!(camel.contains(&"capabl".to_owned()));
+        assert!(camel.contains(&"token".to_owned()));
+        assert!(camel.contains(&"parsecapabilitytoken".to_owned()));
+
+        let module = super::lexical_terms("sync_doctor::run");
+        assert!(module.contains(&"sync".to_owned()));
+        assert!(module.contains(&"doctor".to_owned()));
+        assert!(module.contains(&"sync_doctor".to_owned()));
+        assert!(module.contains(&"run".to_owned()));
+        assert!(module.contains(&"sync_doctor::run".to_owned()));
+
+        let path = super::lexical_terms("mneme-cli/src/foo.rs");
+        assert!(path.contains(&"mneme".to_owned()));
+        assert!(path.contains(&"cli".to_owned()));
+        assert!(path.contains(&"mneme-cli".to_owned()));
+        assert!(path.contains(&"foo.rs".to_owned()));
+        assert!(path.contains(&"mneme-cli/src/foo.rs".to_owned()));
+    }
+
+    #[test]
+    fn script_aware_tokenization_preserves_non_latin_and_non_english_hints() {
+        let cjk = super::lexical_terms("日本語検索");
+        assert!(cjk.contains(&"日本".to_owned()));
+        assert!(cjk.contains(&"検索".to_owned()));
+        assert!(cjk.contains(&"日本語検索".to_owned()));
+
+        assert_eq!(super::lexical_terms("программа"), vec!["программа"]);
+        assert_eq!(super::lexical_terms("αλγόριθμος"), vec!["αλγόριθμος"]);
+        assert_eq!(super::lexical_terms("الذاكرة"), vec!["الذاكرة"]);
+
+        // Explicit non-English language hint bypasses English Snowball stemming.
+        assert_eq!(
+            super::lexical_terms_with_language("running universities", Some("de")),
+            vec!["running", "universities"]
+        );
+        assert_eq!(
+            super::lexical_terms_with_language("running universities", Some("en-US")),
+            vec!["run", "univers"]
+        );
+    }
+
+    #[test]
+    fn source_field_extraction_separates_title_alias_tag_heading_path_and_body() {
+        let doc = "---\ntitle: Sparse Routing\naliases: [fast-route]\ntags: [kernel, indexing]\n---\n\n## Kernel Notes\n\nfn parseHttpRequest(x: u32) {}\nPlain body text #bitemporal.\n";
         let fields =
-            super::extract_source_fields(Some("docs/routing.md"), Some("text/markdown"), doc);
-        let title = &fields[crate::model::LexicalField::TitleOrLabel.index()].counts;
-        let heading = &fields[crate::model::LexicalField::HeadingOrSymbol.index()].counts;
-        let body = &fields[crate::model::LexicalField::BodyOrValue.index()].counts;
+            super::extract_source_fields(Some("docs/routing.md"), Some("text/markdown"), doc, None);
+        let title = &fields[crate::model::LexicalField::Title.index()].counts;
+        let alias = &fields[crate::model::LexicalField::Alias.index()].counts;
+        let tag = &fields[crate::model::LexicalField::Tag.index()].counts;
+        let heading = &fields[crate::model::LexicalField::Heading.index()].counts;
+        let path = &fields[crate::model::LexicalField::IdentifierPath.index()].counts;
+        let body = &fields[crate::model::LexicalField::Body.index()].counts;
         assert!(title.contains_key("spars"));
         assert!(title.contains_key("rout"));
-        assert!(title.contains_key("md"));
+        assert!(alias.contains_key("fast-route"));
+        assert!(tag.contains_key("kernel"));
+        assert!(tag.contains_key("bitempor"));
         assert!(heading.contains_key("kernel"));
-        assert!(heading.contains_key("parsehttprequest"));
-        assert!(heading.contains_key("http"));
+        assert!(path.contains_key("docs/routing.md"));
+        assert!(path.contains_key("parsehttprequest"));
+        assert!(path.contains_key("http"));
         assert!(body.contains_key("plain"));
         assert!(body.contains_key("text"));
     }

@@ -573,6 +573,102 @@ pub struct Response {
     pub boundary: DataBoundary,
 }
 
+/// Versioned lexical analyzer/scorer selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LexicalVersion {
+    /// Legacy flat single-field BM25 (`b = 0.75`, uniform field weight `1.0`).
+    Bm25V2,
+    /// Field-weighted BM25F with code-identifier splitting and script-aware
+    /// tokenization across eight typed fields.
+    #[default]
+    Bm25fV3,
+}
+
+impl LexicalVersion {
+    /// Stable version identifier reported in `ModeReport::index_version`.
+    pub const fn index_version(self) -> &'static str {
+        match self {
+            LexicalVersion::Bm25V2 => crate::lookup::LEXICAL_INDEX_VERSION_V2,
+            LexicalVersion::Bm25fV3 => crate::lookup::LEXICAL_INDEX_VERSION,
+        }
+    }
+}
+
+/// Optional planner, analyzer, and query-budget overrides for
+/// [`crate::Service::recall_with_options`].
+///
+/// Kept separate from [`Request`] so existing callers constructing `Request`
+/// literals remain 100% source-compatible while advanced callers can pass
+/// explicit bitemporal constraints, language hints, and lexical versions.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecallOptions {
+    /// Lexical scoring version (`Bm25fV3` by default; `Bm25V2` selectable).
+    pub lexical_version: LexicalVersion,
+    /// Optional BCP-47 language hint (e.g. `"en"`, `"de"`, `"ja"`). Non-English
+    /// hints bypass English Snowball stemming deterministically.
+    pub language_hint: Option<String>,
+    /// Explicit bitemporal constraint pushed down to [`crate::temporal::BitemporalIndex`]
+    /// before scoring.
+    pub temporal_constraint: Option<crate::temporal::TemporalConstraint>,
+    /// Whether natural-language relative temporal cues act as soft proximity
+    /// anchors or hard pre-scoring valid-time filters.
+    pub relative_temporal_policy: crate::temporal::RelativeTemporalPolicy,
+    /// Override for the active query byte budget (defaults to
+    /// [`crate::budget::DEFAULT_QUERY_BUDGET_BYTES`], clamped to
+    /// `[1, crate::budget::HARD_MAX_QUERY_BYTES]`).
+    pub query_budget_bytes: Option<u64>,
+}
+
+impl RecallOptions {
+    pub fn with_lexical_version(mut self, version: LexicalVersion) -> Self {
+        self.lexical_version = version;
+        self
+    }
+
+    pub fn with_language_hint(mut self, hint: impl Into<String>) -> Self {
+        self.language_hint = Some(hint.into());
+        self
+    }
+
+    pub fn with_temporal_constraint(
+        mut self,
+        constraint: crate::temporal::TemporalConstraint,
+    ) -> Self {
+        self.temporal_constraint = Some(constraint);
+        self
+    }
+
+    pub const fn with_relative_temporal_policy(
+        mut self,
+        policy: crate::temporal::RelativeTemporalPolicy,
+    ) -> Self {
+        self.relative_temporal_policy = policy;
+        self
+    }
+
+    pub const fn with_query_budget_bytes(mut self, bytes: u64) -> Self {
+        self.query_budget_bytes = Some(bytes);
+        self
+    }
+}
+
+/// Inspectable planner, analyzer, and query-budget diagnostics for one recall.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecallDiagnostics {
+    pub lexical_version: LexicalVersion,
+    pub query_budget: crate::budget::QueryBudgetMetadata,
+    pub temporal_plan: Option<crate::temporal::TemporalPlan>,
+    pub temporal_nodes_visited: Option<u64>,
+    pub temporal_filtered_docs: Option<u64>,
+}
+
+/// Recall response paired with structured planner and query-budget diagnostics.
+#[derive(Clone, Debug)]
+pub struct PlannedResponse {
+    pub response: Response,
+    pub diagnostics: RecallDiagnostics,
+}
+
 /// Indexing levels stored with a cached index.
 #[derive(Clone, Debug)]
 pub(crate) struct CachedIndex {
@@ -581,6 +677,8 @@ pub(crate) struct CachedIndex {
     pub(crate) documents: Vec<IndexedDocument>,
     /// Lexical weighting statistics over exactly `documents`.
     pub(crate) lexical: LexicalStatistics,
+    /// Scope-isolated, erasure-fenced bitemporal interval index over `documents`.
+    pub(crate) temporal_index: crate::temporal::BitemporalIndex,
     /// One model/configuration's vectors, held only for this in-memory index.
     pub(crate) semantic: Option<crate::semantic::Index>,
     /// Document position by candidate identity, so a ranking result never
@@ -602,11 +700,13 @@ impl CachedIndex {
             .map(|(position, document)| (document.id.clone(), position))
             .collect();
         let lexical = LexicalStatistics::of(&documents);
+        let temporal_index = crate::temporal::BitemporalIndex::build(&documents);
         CachedIndex {
             revision,
             coverage,
             documents,
             lexical,
+            temporal_index,
             semantic: None,
             positions,
         }
@@ -623,22 +723,38 @@ impl CachedIndex {
 /// Typed fields weighted independently before BM25F saturation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LexicalField {
-    /// Document titles, H1s, entity labels, merged source path hints, claim subjects.
-    TitleOrLabel = 0,
-    /// Section headings, code symbol identifiers, claim predicates.
-    HeadingOrSymbol = 1,
+    /// Document titles, H1s, frontmatter titles.
+    Title = 0,
+    /// Entity aliases and alternate names.
+    Alias = 1,
+    /// Entity canonical labels and claim subjects.
+    EntityLabel = 2,
+    /// Section headings (H2..H6) and claim predicates.
+    Heading = 3,
+    /// Frontmatter tags, inline `#tags`, and entity tags.
+    Tag = 4,
+    /// Source path hints, code symbol identifiers, module/file paths.
+    IdentifierPath = 5,
     /// Source prose, claim values, episode summaries.
-    BodyOrValue = 2,
+    Body = 6,
     /// Entity properties/types, claim authors, episode actors.
-    Metadata = 3,
+    Metadata = 7,
 }
 
-pub(crate) const LEXICAL_FIELD_COUNT: usize = 4;
+pub(crate) const LEXICAL_FIELD_COUNT: usize = 8;
 
-const TITLE_FIELD_WEIGHT: f64 = 2.5;
+const TITLE_FIELD_WEIGHT: f64 = 3.0;
 const TITLE_FIELD_B: f64 = 0.4;
+const ALIAS_FIELD_WEIGHT: f64 = 2.6;
+const ALIAS_FIELD_B: f64 = 0.35;
+const ENTITY_LABEL_FIELD_WEIGHT: f64 = 2.8;
+const ENTITY_LABEL_FIELD_B: f64 = 0.35;
 const HEADING_FIELD_WEIGHT: f64 = 2.0;
 const HEADING_FIELD_B: f64 = 0.5;
+const TAG_FIELD_WEIGHT: f64 = 2.2;
+const TAG_FIELD_B: f64 = 0.3;
+const IDENTIFIER_PATH_FIELD_WEIGHT: f64 = 2.4;
+const IDENTIFIER_PATH_FIELD_B: f64 = 0.45;
 const BODY_FIELD_WEIGHT: f64 = 1.0;
 const BODY_FIELD_B: f64 = 0.75;
 const METADATA_FIELD_WEIGHT: f64 = 0.4;
@@ -646,13 +762,21 @@ const METADATA_FIELD_B: f64 = 0.25;
 
 const FIELD_WEIGHTS: [f64; LEXICAL_FIELD_COUNT] = [
     TITLE_FIELD_WEIGHT,
+    ALIAS_FIELD_WEIGHT,
+    ENTITY_LABEL_FIELD_WEIGHT,
     HEADING_FIELD_WEIGHT,
+    TAG_FIELD_WEIGHT,
+    IDENTIFIER_PATH_FIELD_WEIGHT,
     BODY_FIELD_WEIGHT,
     METADATA_FIELD_WEIGHT,
 ];
 const FIELD_LENGTH_NORMS: [f64; LEXICAL_FIELD_COUNT] = [
     TITLE_FIELD_B,
+    ALIAS_FIELD_B,
+    ENTITY_LABEL_FIELD_B,
     HEADING_FIELD_B,
+    TAG_FIELD_B,
+    IDENTIFIER_PATH_FIELD_B,
     BODY_FIELD_B,
     METADATA_FIELD_B,
 ];
@@ -660,9 +784,13 @@ const FIELD_LENGTH_NORMS: [f64; LEXICAL_FIELD_COUNT] = [
 impl LexicalField {
     /// All fields in canonical index order.
     pub const ALL: [Self; LEXICAL_FIELD_COUNT] = [
-        Self::TitleOrLabel,
-        Self::HeadingOrSymbol,
-        Self::BodyOrValue,
+        Self::Title,
+        Self::Alias,
+        Self::EntityLabel,
+        Self::Heading,
+        Self::Tag,
+        Self::IdentifierPath,
+        Self::Body,
         Self::Metadata,
     ];
 
@@ -704,6 +832,8 @@ pub(crate) struct LexicalStatistics {
     frequencies: std::collections::BTreeMap<String, usize>,
     /// Mean number of stems per non-empty document for each typed field.
     average_field_lengths: [f64; LEXICAL_FIELD_COUNT],
+    /// Mean total stems per non-empty document (for flat `mneme-lexical-bm25-v2`).
+    average_total_length: f64,
 }
 
 impl LexicalStatistics {
@@ -712,14 +842,22 @@ impl LexicalStatistics {
         // multi-field occurrences never inflate document frequency.
         let mut field_totals = [0_usize; LEXICAL_FIELD_COUNT];
         let mut field_non_empty = [0_usize; LEXICAL_FIELD_COUNT];
+        let mut doc_total_terms = 0_usize;
+        let mut doc_non_empty = 0_usize;
         for document in documents {
+            let mut this_doc_total = 0_usize;
             for field in LexicalField::ALL {
                 let idx = field.index();
                 let terms = &document.fields[idx];
                 if terms.total > 0 {
                     field_totals[idx] = field_totals[idx].saturating_add(terms.total);
                     field_non_empty[idx] = field_non_empty[idx].saturating_add(1);
+                    this_doc_total = this_doc_total.saturating_add(terms.total);
                 }
+            }
+            if this_doc_total > 0 {
+                doc_total_terms = doc_total_terms.saturating_add(this_doc_total);
+                doc_non_empty = doc_non_empty.saturating_add(1);
             }
         }
         let mut stems: Vec<&str> = documents
@@ -746,10 +884,16 @@ impl LexicalStatistics {
                 count(field_totals[idx]) / count(field_non_empty[idx])
             }
         });
+        let average_total_length = if doc_non_empty == 0 {
+            0.0
+        } else {
+            count(doc_total_terms) / count(doc_non_empty)
+        };
         LexicalStatistics {
             documents: documents.len(),
             frequencies,
             average_field_lengths,
+            average_total_length,
         }
     }
 
@@ -772,6 +916,16 @@ impl LexicalStatistics {
         let average = self.average_field_lengths[field.index()];
         if average > 0.0 {
             count(document.field_term_total(field)) / average
+        } else {
+            1.0
+        }
+    }
+
+    /// A document's combined length across all fields relative to the mean
+    /// across non-empty documents (used by flat `mneme-lexical-bm25-v2`).
+    pub(crate) fn relative_total_length(&self, document: &IndexedDocument) -> f64 {
+        if self.average_total_length > 0.0 {
+            count(document.total_term_count_all()) / self.average_total_length
         } else {
             1.0
         }
@@ -806,6 +960,7 @@ pub(crate) struct IndexedDocument {
     pub evidence: Vec<Evidence>,
     pub ancestry_roots: std::collections::BTreeSet<(mneme_core::RecordId, mneme_core::RevisionId)>,
     pub media_locations: Vec<MediaCitation>,
+    pub temporal: crate::temporal::DocumentTemporal,
 }
 
 impl IndexedDocument {
@@ -819,6 +974,20 @@ impl IndexedDocument {
 
     pub(crate) fn field_term_total(&self, field: LexicalField) -> usize {
         self.fields[field.index()].total
+    }
+
+    pub(crate) fn total_term_count(&self, term: &str) -> u32 {
+        LexicalField::ALL
+            .iter()
+            .map(|field| self.field_term_count(*field, term))
+            .fold(0_u32, u32::saturating_add)
+    }
+
+    pub(crate) fn total_term_count_all(&self) -> usize {
+        LexicalField::ALL
+            .iter()
+            .map(|field| self.field_term_total(*field))
+            .fold(0_usize, usize::saturating_add)
     }
 }
 
@@ -835,6 +1004,7 @@ mod idf_tests {
                 .map(|(term, containing)| ((*term).to_owned(), *containing))
                 .collect(),
             average_field_lengths: [4.0; super::LEXICAL_FIELD_COUNT],
+            average_total_length: 8.0,
         }
     }
 
