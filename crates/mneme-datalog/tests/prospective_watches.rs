@@ -626,11 +626,21 @@ fn strict_cross_scope_isolation_holds_under_multi_scope_and_operator_access() {
             .is_empty()
     );
 
-    // Scope B caller cannot explicitly advance Scope A's watch.
-    let unauth_adv = registry.advance_subscription(&mut vault.workspace, &only_b, "watch-a", None);
+    // Scope B caller cannot explicitly advance Scope A's watch, and gets the exact
+    // same UnknownSubscription error as for a non-existent watch ID (no oracle).
+    let unauth_adv = registry
+        .advance_subscription(&mut vault.workspace, &only_b, "watch-a", None)
+        .expect_err("wrong-scope advance must fail");
+    let missing_adv = registry
+        .advance_subscription(&mut vault.workspace, &only_b, "watch-missing", None)
+        .expect_err("missing advance must fail");
     assert!(matches!(
         unauth_adv,
-        Err(mneme_datalog::WatchError::UnauthorizedScope { .. })
+        mneme_datalog::WatchError::UnknownSubscription { .. }
+    ));
+    assert!(matches!(
+        missing_adv,
+        mneme_datalog::WatchError::UnknownSubscription { .. }
     ));
 
     // Commit in Scope A DOES fire Scope A's watch.
@@ -945,4 +955,138 @@ fn hard_resource_bounds_enforced_for_subscriptions_program_fuel_and_deltas() {
             mneme_datalog::Error::LimitExceeded(_)
         ))
     ));
+}
+
+#[test]
+fn temporal_watch_enforces_fuel_and_row_bounds_and_does_not_falsely_set_erasure_fenced() {
+    let mut vault = Vault::new();
+    let scope = scope_a();
+    let access = mneme_memory::Access::scopes([scope.clone()]);
+
+    let entities: Vec<_> = (0..10)
+        .map(|i| entity_draft(&scope, rid(0x80, i), rev(0x81, i), None, "event", "evt"))
+        .collect();
+    vault.commit_memory(&scope, entities, Vec::new());
+
+    let temporal_bundle = |id: &str| {
+        mneme_datalog::RuleBundle::new(mneme_datalog::RuleBundleOptions {
+            id: id.to_owned(),
+            version: "1".to_owned(),
+            schema_version: 3,
+            base_predicates: std::collections::BTreeMap::from([("entity".to_owned(), 3)]),
+            complete_predicates: std::collections::BTreeSet::from(["entity".to_owned()]),
+            rules: vec![mneme_datalog::Rule::new(
+                "recent_event",
+                mneme_datalog::Atom::new(
+                    "recent_event",
+                    vec![mneme_datalog::Term::var("e"), mneme_datalog::Term::var("l")],
+                ),
+                vec![mneme_datalog::Literal::DiamondMinus {
+                    atom: mneme_datalog::Atom::new(
+                        "entity",
+                        vec![
+                            mneme_datalog::Term::var("e"),
+                            mneme_datalog::Term::constant(mneme_core::Value::symbol("event")),
+                            mneme_datalog::Term::var("l"),
+                        ],
+                    ),
+                    lower_ns: 0,
+                    upper_ns: 1_000_000,
+                }],
+            )],
+        })
+    };
+
+    let mut registry =
+        mneme_datalog::WatchRegistry::new(mneme_datalog::WatchRegistryLimits::default());
+
+    // M2 (fuel): Temporal bundle exceeding max_fuel must fail closed with LimitExceeded.
+    let fuel_err = registry.register(
+        &mut vault.workspace,
+        &access,
+        mneme_datalog::WatchSubscription {
+            id: "temp-low-fuel".to_owned(),
+            scope: scope.clone(),
+            name: "Temporal low fuel".to_owned(),
+            bundle: temporal_bundle("temp-fuel"),
+            target_relation: "recent_event".to_owned(),
+            max_rows: 1_000,
+            max_fuel: 1,
+            max_delta_tuples: 64,
+        },
+    );
+    assert!(matches!(
+        fuel_err,
+        Err(mneme_datalog::WatchError::Datalog(
+            mneme_datalog::Error::LimitExceeded(_)
+        ))
+    ));
+
+    // M2 (rows): Temporal bundle exceeding max_rows must fail closed with LimitExceeded.
+    let rows_err = registry.register(
+        &mut vault.workspace,
+        &access,
+        mneme_datalog::WatchSubscription {
+            id: "temp-low-rows".to_owned(),
+            scope: scope.clone(),
+            name: "Temporal low rows".to_owned(),
+            bundle: temporal_bundle("temp-rows"),
+            target_relation: "recent_event".to_owned(),
+            max_rows: 2,
+            max_fuel: 50_000,
+            max_delta_tuples: 64,
+        },
+    );
+    assert!(matches!(
+        rows_err,
+        Err(mneme_datalog::WatchError::Datalog(
+            mneme_datalog::Error::LimitExceeded(_)
+        ))
+    ));
+
+    // m6: Routine temporal rebuild without erasure/custody change must keep erasure_fenced = false.
+    registry
+        .register(
+            &mut vault.workspace,
+            &access,
+            mneme_datalog::WatchSubscription {
+                id: "temp-ok".to_owned(),
+                scope: scope.clone(),
+                name: "Temporal ok".to_owned(),
+                bundle: temporal_bundle("temp-ok"),
+                target_relation: "recent_event".to_owned(),
+                max_rows: 1_000,
+                max_fuel: 50_000,
+                max_delta_tuples: 64,
+            },
+        )
+        .expect("register temporal watch");
+
+    // Update one existing event's label so old digest disappears during routine non-custody rebuild.
+    vault.commit_memory(
+        &scope,
+        vec![entity_draft(
+            &scope,
+            rid(0x80, 0),
+            rev(0x82, 0),
+            Some(rev(0x81, 0)),
+            "event",
+            "evt-updated",
+        )],
+        Vec::new(),
+    );
+    let notifs = registry
+        .poll_deltas(&mut vault.workspace, &access)
+        .expect("poll temporal advance");
+    assert_eq!(notifs.len(), 1);
+    assert_eq!(
+        notifs[0].refresh,
+        mneme_datalog::StandingViewRefresh::Rebuilt
+    );
+    assert!(
+        !notifs[0].delta.erasure_fenced,
+        "routine non-custody temporal rebuild must not set erasure_fenced"
+    );
+    assert_eq!(notifs[0].delta.added.len(), 1);
+    assert_eq!(notifs[0].delta.fenced_retractions, 1);
 }

@@ -339,8 +339,9 @@ impl WatchRegistry {
 
     /// Advance one named watch subscription to `revision` (or head when `None`).
     ///
-    /// Fails closed with [`WatchError::UnauthorizedScope`] if `access` does not
-    /// authorize the subscription's scope.
+    /// Fails closed with [`WatchError::UnknownSubscription`] if the subscription
+    /// does not exist or `access` does not authorize its scope, preventing
+    /// cross-tenant existence and scope-name oracles on a shared registry.
     pub fn advance_subscription(
         &mut self,
         workspace: &mut mneme_store::Workspace,
@@ -348,14 +349,11 @@ impl WatchRegistry {
         id: &str,
         revision: Option<mneme_core::WorkspaceRevisionId>,
     ) -> Result<Option<WatchNotification>, WatchError> {
-        let entry = self
-            .watches
-            .get_mut(id)
-            .ok_or_else(|| WatchError::UnknownSubscription { id: id.to_owned() })?;
+        let Some(entry) = self.watches.get_mut(id) else {
+            return Err(WatchError::UnknownSubscription { id: id.to_owned() });
+        };
         if !access.allows(&entry.subscription.scope) {
-            return Err(WatchError::UnauthorizedScope {
-                scope: entry.subscription.scope.clone(),
-            });
+            return Err(WatchError::UnknownSubscription { id: id.to_owned() });
         }
         advance_registered_watch(entry, workspace, revision)
     }
@@ -728,14 +726,16 @@ fn advance_registered_watch(
             })?;
             entry.seen_digests = new_digests;
             newly_added.sort();
-            let fence = if generation_advanced || custody_changed || fenced_count > 0 {
+            let fence = if generation_advanced || custody_changed {
                 ErasureFence::Fenced {
                     retractions: fenced_count,
                 }
             } else {
-                ErasureFence::None
+                ErasureFence::NonErasureRebuild {
+                    retractions: fenced_count,
+                }
             };
-            // Across a custody/erasure rebuild, never emit pre-erasure removed values.
+            // Across a snapshot rebuild, never emit raw removed tuples from memory.
             bound_delta_tuples(
                 newly_added,
                 Vec::new(),
@@ -768,6 +768,7 @@ fn advance_registered_watch(
 enum ErasureFence {
     None,
     Fenced { retractions: u64 },
+    NonErasureRebuild { retractions: u64 },
 }
 
 fn bound_delta_tuples(
@@ -801,6 +802,7 @@ fn bound_delta_tuples(
     let (erasure_fenced, fenced_retractions) = match fence {
         ErasureFence::None => (false, 0),
         ErasureFence::Fenced { retractions } => (true, retractions),
+        ErasureFence::NonErasureRebuild { retractions } => (false, retractions),
     };
     Ok(WatchDelta {
         added,

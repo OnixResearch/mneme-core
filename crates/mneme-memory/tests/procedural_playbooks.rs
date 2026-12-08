@@ -110,6 +110,17 @@ impl Harness {
         target_kind: &str,
         mode: mneme_store::SuppressionMode,
     ) {
+        self.suppress_record_revision(scope, target, None, target_kind, mode);
+    }
+
+    fn suppress_record_revision(
+        &mut self,
+        scope: mneme_core::ScopeId,
+        target: mneme_core::RecordId,
+        revision: Option<mneme_core::RevisionId>,
+        target_kind: &str,
+        mode: mneme_store::SuppressionMode,
+    ) {
         let key = self.next_key(mode.as_str());
         let base = self.workspace.current_revision().expect("base");
         let generation = self
@@ -135,7 +146,7 @@ impl Harness {
                     suppressions: vec![mneme_store::RetentionSuppression {
                         operation_id: key,
                         target,
-                        revision: None,
+                        revision,
                         target_kind: target_kind.to_owned(),
                         mode,
                         content_digest: None,
@@ -831,4 +842,366 @@ fn withdrawn_dependency_triggers_dependency_retracted_and_version_must_increase(
             reasons: vec![mneme_memory::InvalidationReason::DependencyRetracted { record_id: dep }],
         }
     );
+}
+
+#[test]
+fn cross_scope_and_absent_reference_errors_are_byte_identical() {
+    let mut harness = Harness::new();
+    let sa = scope_a();
+    let sb = scope_b();
+    let foreign_dep = rid(0x90);
+    let absent_dep = rid(0x91);
+    let forgotten_dep = rid(0x92);
+    let access_a = mneme_memory::Access::scopes([sa.clone()]);
+
+    harness
+        .commit_records(
+            sb.clone(),
+            mneme_memory::Access::Operator,
+            vec![entity_draft(sb, foreign_dep, rev(0x90), None, "foreign")],
+        )
+        .expect("seed foreign");
+    harness
+        .commit_records(
+            sa.clone(),
+            access_a.clone(),
+            vec![entity_draft(
+                sa.clone(),
+                forgotten_dep,
+                rev(0x92),
+                None,
+                "forgotten",
+            )],
+        )
+        .expect("seed forgotten");
+    harness.suppress_record(
+        sa.clone(),
+        forgotten_dep,
+        "entity",
+        mneme_store::SuppressionMode::Forgotten,
+    );
+
+    let make_draft = |pb_id, pb_rev, dep_id, dep_rev| {
+        mneme_memory::build_playbook(mneme_memory::PlaybookOptions {
+            playbook_id: pb_id,
+            revision_id: pb_rev,
+            predecessor: None,
+            scope: sa.clone(),
+            version: 1,
+            title: "Oracle Probe".to_owned(),
+            trigger_pattern: mneme_memory::TriggerPattern::default(),
+            preconditions: Vec::new(),
+            steps: vec![mneme_memory::PlaybookStep {
+                instruction: "Probe".to_owned(),
+                verification: None,
+            }],
+            pinned_dependencies: vec![mneme_memory::PinnedDependency {
+                record_id: dep_id,
+                expected_revision: Some(dep_rev),
+                expected_digest: None,
+            }],
+            outcome_evidence: Vec::new(),
+            lifecycle: mneme_memory::PlaybookLifecycle::Active,
+            superseded_by: None,
+        })
+        .expect("draft")
+    };
+
+    let err_absent = harness
+        .commit_records(
+            sa.clone(),
+            access_a.clone(),
+            vec![make_draft(rid(0x93), rev(0x93), absent_dep, rev(0x91))],
+        )
+        .expect_err("absent must fail");
+    let err_foreign = harness
+        .commit_records(
+            sa.clone(),
+            access_a.clone(),
+            vec![make_draft(rid(0x94), rev(0x94), foreign_dep, rev(0x90))],
+        )
+        .expect_err("foreign must fail");
+    let err_forgotten = harness
+        .commit_records(
+            sa.clone(),
+            access_a,
+            vec![make_draft(rid(0x95), rev(0x95), forgotten_dep, rev(0x92))],
+        )
+        .expect_err("forgotten must fail");
+
+    assert_eq!(err_absent.to_string(), err_foreign.to_string());
+    assert_eq!(err_absent.to_string(), err_forgotten.to_string());
+}
+
+#[test]
+fn revision_scoped_suppression_keeps_live_successor_active_and_hides_foreign_withdrawal() {
+    let mut harness = Harness::new();
+    let sa = scope_a();
+    let sb = scope_b();
+    let access_a = mneme_memory::Access::scopes([sa.clone()]);
+
+    // (a) dep rev1 -> rev2; suppress ONLY rev1. Playbook pinning rev2 must remain Active.
+    let dep = rid(0xa0);
+    let outcome = rid(0xa1);
+    let pb_id = rid(0xa2);
+    harness
+        .commit_records(
+            sa.clone(),
+            access_a.clone(),
+            vec![
+                entity_draft(sa.clone(), dep, rev(0xa0), None, "dep-rev1"),
+                episode_draft(sa.clone(), outcome, rev(0xa1), "outcome-rev1"),
+            ],
+        )
+        .expect("seed rev1");
+    let mut outcome_v2 = episode_draft(sa.clone(), outcome, rev(0xa4), "outcome-rev2");
+    outcome_v2.predecessor = Some(rev(0xa1));
+    harness
+        .commit_records(
+            sa.clone(),
+            access_a.clone(),
+            vec![
+                entity_draft(sa.clone(), dep, rev(0xa3), Some(rev(0xa0)), "dep-rev2"),
+                outcome_v2,
+            ],
+        )
+        .expect("advance to rev2");
+
+    harness.suppress_record_revision(
+        sa.clone(),
+        dep,
+        Some(rev(0xa0)),
+        "entity",
+        mneme_store::SuppressionMode::Forgotten,
+    );
+    harness.suppress_record_revision(
+        sa.clone(),
+        outcome,
+        Some(rev(0xa1)),
+        "episode",
+        mneme_store::SuppressionMode::Withdrawn,
+    );
+
+    let pb_draft = mneme_memory::build_playbook(mneme_memory::PlaybookOptions {
+        playbook_id: pb_id,
+        revision_id: rev(0xa5),
+        predecessor: None,
+        scope: sa.clone(),
+        version: 1,
+        title: "Live Successor Pin".to_owned(),
+        trigger_pattern: mneme_memory::TriggerPattern::default(),
+        preconditions: Vec::new(),
+        steps: vec![mneme_memory::PlaybookStep {
+            instruction: "Run with rev2".to_owned(),
+            verification: None,
+        }],
+        pinned_dependencies: vec![mneme_memory::PinnedDependency {
+            record_id: dep,
+            expected_revision: Some(rev(0xa3)),
+            expected_digest: None,
+        }],
+        outcome_evidence: vec![outcome],
+        lifecycle: mneme_memory::PlaybookLifecycle::Active,
+        superseded_by: None,
+    })
+    .expect("draft");
+    harness
+        .commit_records(sa.clone(), access_a.clone(), vec![pb_draft])
+        .expect("commit rev2 playbook");
+    let live = mneme_memory::Engine::new(&mut harness.workspace, access_a.clone())
+        .playbook(&sa, pb_id)
+        .expect("get playbook")
+        .expect("exists");
+    assert_eq!(live.eligibility, mneme_memory::PlaybookEligibility::Active);
+
+    // (b) Foreign-scope withdrawn record must NOT leak DependencyRetracted to Scope A.
+    let foreign_withdrawn = rid(0xa6);
+    harness
+        .commit_records(
+            sb.clone(),
+            mneme_memory::Access::Operator,
+            vec![entity_draft(
+                sb.clone(),
+                foreign_withdrawn,
+                rev(0xa6),
+                None,
+                "foreign-secret",
+            )],
+        )
+        .expect("seed foreign");
+    harness.suppress_record(
+        sb,
+        foreign_withdrawn,
+        "entity",
+        mneme_store::SuppressionMode::Withdrawn,
+    );
+    let uncommitted_foreign_draft = mneme_memory::build_playbook(mneme_memory::PlaybookOptions {
+        playbook_id: rid(0xa7),
+        revision_id: rev(0xa7),
+        predecessor: None,
+        scope: sa.clone(),
+        version: 1,
+        title: "Probe Foreign Withdrawal".to_owned(),
+        trigger_pattern: mneme_memory::TriggerPattern::default(),
+        preconditions: Vec::new(),
+        steps: vec![mneme_memory::PlaybookStep {
+            instruction: "Check".to_owned(),
+            verification: None,
+        }],
+        pinned_dependencies: vec![mneme_memory::PinnedDependency {
+            record_id: foreign_withdrawn,
+            expected_revision: Some(rev(0xa6)),
+            expected_digest: None,
+        }],
+        outcome_evidence: Vec::new(),
+        lifecycle: mneme_memory::PlaybookLifecycle::Active,
+        superseded_by: None,
+    })
+    .expect("probe draft");
+    let probe_playbook =
+        mneme_memory::ProceduralPlaybook::parse(uncommitted_foreign_draft.into_envelope(
+            mneme_core::RecordedTime::new(mneme_core::Timestamp::from_nanos(10_000), 0),
+        ))
+        .expect("parse probe");
+    let snapshot = harness.workspace.snapshot().expect("snapshot");
+    let suppressions = harness
+        .workspace
+        .active_suppressions()
+        .expect("suppressions");
+    let eval = mneme_memory::evaluate_playbook_eligibility(
+        &probe_playbook,
+        &sa,
+        &snapshot,
+        &suppressions,
+        &access_a,
+    )
+    .expect("evaluate");
+    assert_eq!(
+        eval,
+        mneme_memory::PlaybookEligibility::NeedsReverification {
+            reasons: vec![mneme_memory::InvalidationReason::DependencyErased {
+                record_id: foreign_withdrawn,
+            }],
+        }
+    );
+}
+
+#[test]
+fn playbook_history_maps_cryptographic_erasure_to_empty_and_rejects_bad_superseded_by() {
+    let mut harness = Harness::new();
+    let confidential =
+        mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "confidential").expect("scope");
+    let other_scope = scope_a();
+    let dep = rid(0xb0);
+    let pb_id = rid(0xb1);
+
+    // m4: Active and Retracted playbooks must reject superseded_by: Some(...).
+    for lifecycle in [
+        mneme_memory::PlaybookLifecycle::Active,
+        mneme_memory::PlaybookLifecycle::Retracted,
+    ] {
+        let bad = mneme_memory::build_playbook(mneme_memory::PlaybookOptions {
+            playbook_id: pb_id,
+            revision_id: rev(0xb1),
+            predecessor: None,
+            scope: confidential.clone(),
+            version: 1,
+            title: "Invalid SupersededBy".to_owned(),
+            trigger_pattern: mneme_memory::TriggerPattern::default(),
+            preconditions: Vec::new(),
+            steps: vec![mneme_memory::PlaybookStep {
+                instruction: "Step".to_owned(),
+                verification: None,
+            }],
+            pinned_dependencies: Vec::new(),
+            outcome_evidence: Vec::new(),
+            lifecycle,
+            superseded_by: Some(dep),
+        });
+        assert!(matches!(
+            bad,
+            Err(mneme_memory::EvidenceError::InvalidRecord { .. })
+        ));
+    }
+
+    // M3: Cryptographic key-slot puncture maps to Ok(Vec::new()) in playbook_history
+    // for both same-scope and foreign-scope callers (no error distinction leak).
+    let access_conf = mneme_memory::Access::scopes([confidential.clone()]);
+    harness
+        .commit_records(
+            confidential.clone(),
+            access_conf.clone(),
+            vec![entity_draft(
+                confidential.clone(),
+                dep,
+                rev(0xb0),
+                None,
+                "secret-dep",
+            )],
+        )
+        .expect("seed conf dep");
+    let pb = mneme_memory::build_playbook(mneme_memory::PlaybookOptions {
+        playbook_id: pb_id,
+        revision_id: rev(0xb1),
+        predecessor: None,
+        scope: confidential.clone(),
+        version: 1,
+        title: "Confidential Runbook".to_owned(),
+        trigger_pattern: mneme_memory::TriggerPattern::default(),
+        preconditions: Vec::new(),
+        steps: vec![mneme_memory::PlaybookStep {
+            instruction: "Run securely".to_owned(),
+            verification: None,
+        }],
+        pinned_dependencies: vec![mneme_memory::PinnedDependency {
+            record_id: dep,
+            expected_revision: Some(rev(0xb0)),
+            expected_digest: None,
+        }],
+        outcome_evidence: Vec::new(),
+        lifecycle: mneme_memory::PlaybookLifecycle::Active,
+        superseded_by: None,
+    })
+    .expect("build conf playbook");
+    harness
+        .commit_records(confidential.clone(), access_conf.clone(), vec![pb])
+        .expect("commit conf playbook");
+
+    let generation = harness
+        .workspace
+        .eligibility_generation()
+        .expect("generation");
+    let slots =
+        mneme_store::PuncturableTree::open_existing(harness.workspace.root(), &confidential)
+            .expect("open tree")
+            .expect("encrypted scope has key tree")
+            .slots_for_record(pb_id, None)
+            .expect("slots");
+    assert!(!slots.is_empty());
+    for (key_slot, _) in slots {
+        let _report = harness
+            .workspace
+            .apply_key_puncture_barrier(&mneme_store::KeyPunctureBarrier {
+                scope: confidential.clone(),
+                key_slot,
+                generation,
+                digest: None,
+                signer_key_id: None,
+                signature_hex: None,
+            })
+            .expect("puncture");
+    }
+
+    let same_scope_hist = mneme_memory::Engine::new(&mut harness.workspace, access_conf)
+        .playbook_history(&confidential, pb_id)
+        .expect("cryptographically erased same-scope history must return empty");
+    assert!(same_scope_hist.is_empty());
+
+    let foreign_scope_hist = mneme_memory::Engine::new(
+        &mut harness.workspace,
+        mneme_memory::Access::scopes([other_scope.clone()]),
+    )
+    .playbook_history(&other_scope, pb_id)
+    .expect("cryptographically erased foreign-scope history must return empty");
+    assert!(foreign_scope_hist.is_empty());
 }

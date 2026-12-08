@@ -63,6 +63,8 @@ const PROP_RECORD_ID: &str = "record-id";
 const PROP_EXPECTED_REVISION: &str = "expected-revision";
 const PROP_EXPECTED_DIGEST: &str = "expected-digest";
 const PROP_OUTCOME_EVIDENCE: &str = "outcome-evidence";
+const UNAVAILABLE_PLAYBOOK_REFERENCE: &str =
+    "referenced record is missing or unavailable in the playbook scope";
 
 /// Structured bounded pattern describing when a procedural playbook applies.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -742,19 +744,16 @@ fn validate_same_scope_reference(
 ) -> crate::failure::Result<()> {
     let Some(target) = combined.get(&target_id) else {
         return Err(crate::failure::EvidenceError::policy(
-            "referenced record does not exist in the playbook scope",
+            UNAVAILABLE_PLAYBOOK_REFERENCE,
         ));
     };
-    if target.scope != *playbook_scope || !access.allows(&target.scope) {
-        return Err(crate::failure::EvidenceError::policy(
-            "cross-scope playbook reference refused",
-        ));
-    }
-    if is_record_forgotten(suppressions, target.record_id, target.revision_id)
+    if target.scope != *playbook_scope
+        || !access.allows(&target.scope)
+        || is_record_forgotten(suppressions, target.record_id, target.revision_id)
         || is_record_withdrawn(suppressions, target.record_id, target.revision_id)
     {
         return Err(crate::failure::EvidenceError::policy(
-            "playbook cannot pin a withdrawn or forgotten record",
+            UNAVAILABLE_PLAYBOOK_REFERENCE,
         ));
     }
     Ok(())
@@ -771,17 +770,10 @@ fn check_pinned_dependency(
         &std::collections::BTreeMap<mneme_core::RecordId, crate::model::SourceAvailability>,
     >,
 ) -> Option<InvalidationReason> {
-    if has_any_forgotten(suppressions, dep.record_id) {
-        return Some(InvalidationReason::DependencyErased {
-            record_id: dep.record_id,
-        });
-    }
     let Some(record) = same_scope_records.get(&dep.record_id).copied() else {
-        if has_any_withdrawn(suppressions, dep.record_id) {
-            return Some(InvalidationReason::DependencyRetracted {
-                record_id: dep.record_id,
-            });
-        }
+        // Same-scope withdrawn records remain metadata-visible in `same_scope_records`.
+        // An absent record is either forgotten/erased from this scope or belongs to a
+        // foreign scope; never consult workspace-wide suppressions for absent IDs.
         return Some(InvalidationReason::DependencyErased {
             record_id: dep.record_id,
         });
@@ -836,9 +828,6 @@ fn outcome_evidence_is_lost(
         &std::collections::BTreeMap<mneme_core::RecordId, crate::model::SourceAvailability>,
     >,
 ) -> bool {
-    if has_any_forgotten(suppressions, outcome_id) || has_any_withdrawn(suppressions, outcome_id) {
-        return true;
-    }
     let Some(record) = same_scope_records.get(&outcome_id).copied() else {
         return true;
     };
@@ -947,26 +936,6 @@ fn is_record_withdrawn(
     })
 }
 
-fn has_any_forgotten(
-    suppressions: &[mneme_store::RetentionSuppression],
-    record_id: mneme_core::RecordId,
-) -> bool {
-    suppressions.iter().any(|suppression| {
-        suppression.target == record_id
-            && suppression.mode == mneme_store::SuppressionMode::Forgotten
-    })
-}
-
-fn has_any_withdrawn(
-    suppressions: &[mneme_store::RetentionSuppression],
-    record_id: mneme_core::RecordId,
-) -> bool {
-    suppressions.iter().any(|suppression| {
-        suppression.target == record_id
-            && suppression.mode == mneme_store::SuppressionMode::Withdrawn
-    })
-}
-
 fn validate_playbook_fields(
     record_id: mneme_core::RecordId,
     fields: &PlaybookFieldSlice<'_>,
@@ -1009,6 +978,13 @@ fn validate_playbook_fields(
             record_id,
             PLAYBOOK_ENTITY_TYPE,
             "superseded playbook must declare superseded_by",
+        ));
+    }
+    if fields.lifecycle != PlaybookLifecycle::Superseded && fields.superseded_by.is_some() {
+        return Err(crate::failure::EvidenceError::invalid(
+            record_id,
+            PLAYBOOK_ENTITY_TYPE,
+            "only a superseded playbook may declare superseded_by",
         ));
     }
     Ok(())
