@@ -174,7 +174,11 @@ pub struct WorkspaceReceipt {
     /// The workspace revision when the job finished.
     pub revision: mneme_core::WorkspaceRevisionId,
     pub committed: Vec<CommittedProposal>,
+    /// Grounded non-executable procedural proposals blocked pending dedicated validation.
+    pub procedures: Vec<crate::Proposal>,
     pub skipped: Vec<SkippedUnit>,
+    /// Content-free deterministic diagnostics for rejected quote citations.
+    pub diagnostics: Vec<crate::spanpin::ExtractionDiagnostic>,
     /// The configured generation mode and any content-free model attempt receipts.
     pub generation: GenerationMode,
     /// Declared deterministic work, distinct from host-measured model elapsed time.
@@ -191,6 +195,8 @@ pub struct InvocationReceipt {
     pub input: crate::InputKey,
     pub input_digest: String,
     pub configuration_digest: String,
+    pub contract_version: Option<String>,
+    pub grammar_digest: Option<String>,
     pub status: Option<mneme_recall::inference::InvocationStatus>,
     /// Pinned runtime/model/tokenizer/prompt/schema/decoding identities.
     pub model: mneme_recall::inference::ModelDescriptor,
@@ -202,6 +208,7 @@ pub struct InvocationReceipt {
     pub observed_output_digest: Option<String>,
     pub reserved_output_bytes: usize,
     pub reserved_wall_ms: u64,
+    pub rejected_citations: u32,
 }
 
 /// Whether the receipt used the deterministic default or an actual model run.
@@ -300,7 +307,9 @@ pub fn consolidate_workspace(
         base_revision: prepared.base,
         revision: committed.revision,
         committed: committed.proposals,
+        procedures: Vec::new(),
         skipped: dedupe_skips(prepared.skipped),
+        diagnostics: Vec::new(),
         generation,
         declared_work_ms: executor.progress().declared_work_ms,
         observed_elapsed_ns: executor.progress().observed_elapsed_ns,
@@ -503,7 +512,10 @@ struct PreparedModelCall<'a> {
 
 enum ModelInputOutcome {
     Stop,
-    Drafts(Vec<ProposalDrafts>),
+    Drafts {
+        drafts: Vec<ProposalDrafts>,
+        procedures: Vec<crate::Proposal>,
+    },
 }
 
 struct ModelWorkspaceExecution<'a> {
@@ -514,6 +526,8 @@ struct ModelWorkspaceExecution<'a> {
     control: &'a mneme_recall::inference::InvocationControl,
     prepared: WorkspacePreparation,
     executor: crate::runner::Executor,
+    diagnostics: Vec<crate::spanpin::ExtractionDiagnostic>,
+    procedures: Vec<crate::Proposal>,
 }
 
 impl<'a> ModelWorkspaceExecution<'a> {
@@ -549,14 +563,19 @@ impl<'a> ModelWorkspaceExecution<'a> {
                     &context,
                     &mut execution.executor,
                     &mut execution.prepared.skipped,
+                    &mut execution.diagnostics,
                     index,
                 )? {
                     ModelInputOutcome::Stop => {
                         should_stop = true;
                         break;
                     }
-                    ModelInputOutcome::Drafts(input_drafts) => {
+                    ModelInputOutcome::Drafts {
+                        drafts: input_drafts,
+                        procedures: input_procedures,
+                    } => {
                         drafts.extend(input_drafts);
+                        execution.procedures.extend(input_procedures);
                         committed_inputs.push(key);
                     }
                 }
@@ -570,7 +589,7 @@ impl<'a> ModelWorkspaceExecution<'a> {
     }
 
     fn unfinished(&mut self) -> Result<WorkspaceReceipt, Failure> {
-        unfinished_model_receipt(
+        let mut receipt = unfinished_model_receipt(
             ModelReceiptContext {
                 workspace: self.workspace,
                 request: self.request,
@@ -579,7 +598,10 @@ impl<'a> ModelWorkspaceExecution<'a> {
             self.prepared.base,
             std::mem::take(&mut self.prepared.skipped),
             &self.executor,
-        )
+        )?;
+        receipt.diagnostics = std::mem::take(&mut self.diagnostics);
+        receipt.procedures = std::mem::take(&mut self.procedures);
+        Ok(receipt)
     }
 
     fn commit_model_run(
@@ -629,7 +651,9 @@ impl<'a> ModelWorkspaceExecution<'a> {
             base_revision: self.prepared.base,
             revision: committed.revision,
             committed: committed.proposals,
+            procedures: self.procedures,
             skipped: dedupe_skips(self.prepared.skipped),
+            diagnostics: self.diagnostics,
             generation: model_generation(self.extractor, self.executor.progress())?,
             declared_work_ms: self.executor.progress().declared_work_ms,
             observed_elapsed_ns: self.executor.progress().observed_elapsed_ns,
@@ -689,6 +713,7 @@ fn process_model_input(
     context: &ModelInputContext<'_>,
     executor: &mut crate::runner::Executor,
     skipped: &mut Vec<SkippedUnit>,
+    diagnostics: &mut Vec<crate::spanpin::ExtractionDiagnostic>,
     index: usize,
 ) -> Result<ModelInputOutcome, Failure> {
     let input = &context.inputs[index];
@@ -705,7 +730,7 @@ fn process_model_input(
     let Some(call) = prepare_model_call(context, executor, skipped, index)? else {
         return Ok(ModelInputOutcome::Stop);
     };
-    dispatch_model_call(context, executor, skipped, call)
+    dispatch_model_call(context, executor, skipped, diagnostics, call)
 }
 
 fn prepare_model_call<'a>(
@@ -754,6 +779,7 @@ fn dispatch_model_call(
     context: &ModelInputContext<'_>,
     executor: &mut crate::runner::Executor,
     skipped: &mut Vec<SkippedUnit>,
+    diagnostics: &mut Vec<crate::spanpin::ExtractionDiagnostic>,
     call: PreparedModelCall<'_>,
 ) -> Result<ModelInputOutcome, Failure> {
     if !reserve_model_call(context, executor, skipped, &call)? {
@@ -765,6 +791,7 @@ fn dispatch_model_call(
         &call.entities,
         context.control,
     );
+    diagnostics.extend(attempt.diagnostics.iter().cloned());
     if let Err(reason) = executor.record_model_invocation(call.input.key, &attempt) {
         context
             .progress_store
@@ -809,7 +836,16 @@ fn dispatch_model_call(
             return Ok(ModelInputOutcome::Stop);
         }
     };
-    let input_drafts = commit_drafts(context.view, context.request, &proposals, skipped);
+    let mut assertion_proposals = Vec::with_capacity(proposals.len());
+    let mut procedure_proposals = Vec::new();
+    for proposal in proposals {
+        if matches!(proposal.operation, crate::ProposalOperation::Procedure(_)) {
+            procedure_proposals.push(proposal);
+        } else {
+            assertion_proposals.push(proposal);
+        }
+    }
+    let input_drafts = commit_drafts(context.view, context.request, &assertion_proposals, skipped);
     let proposal_ids = input_drafts
         .iter()
         .map(|draft| draft.committed.proposal_id.clone())
@@ -821,7 +857,10 @@ fn dispatch_model_call(
         .progress_store
         .save(executor.progress())
         .map_err(Failure::Store)?;
-    Ok(ModelInputOutcome::Drafts(input_drafts))
+    Ok(ModelInputOutcome::Drafts {
+        drafts: input_drafts,
+        procedures: procedure_proposals,
+    })
 }
 
 fn reserve_model_call(
@@ -1023,6 +1062,8 @@ pub fn consolidate_workspace_with_model(
         control,
         prepared,
         executor,
+        diagnostics: Vec::new(),
+        procedures: Vec::new(),
     }
     .execute()
 }
@@ -1150,6 +1191,8 @@ fn model_generation(
                 input: attempt.input,
                 input_digest: attempt.input_digest.clone(),
                 configuration_digest: attempt.configuration_digest.clone(),
+                contract_version: attempt.contract_version.clone(),
+                grammar_digest: attempt.grammar_digest.clone(),
                 status: attempt.status,
                 model: extractor.model_descriptor().clone(),
                 reported_model: attempt.reported_model.clone(),
@@ -1160,6 +1203,7 @@ fn model_generation(
                 observed_output_digest: attempt.observed_output_digest.clone(),
                 reserved_output_bytes,
                 reserved_wall_ms: attempt.reserved_wall_ms,
+                rejected_citations: attempt.rejected_citations,
             })
         })
         .collect::<Result<Vec<_>, Failure>>()?;
@@ -1209,7 +1253,9 @@ fn model_progress_receipt(
             .current_revision()
             .map_err(|error| Failure::Store(error.to_string()))?,
         committed: recover_committed_proposals(context.workspace, context.request, state.progress)?,
+        procedures: Vec::new(),
         skipped: dedupe_skips(state.skipped),
+        diagnostics: Vec::new(),
         generation: model_generation(context.extractor, state.progress)?,
         declared_work_ms: state.progress.declared_work_ms,
         observed_elapsed_ns: state.progress.observed_elapsed_ns,
@@ -1769,6 +1815,8 @@ fn model_provenance_value(
             mneme_core::Value::string(extractor.identity.clone()),
             mneme_core::Value::string(extractor.revision.clone()),
             mneme_core::Value::string(extractor.prompt_digest.clone()),
+            mneme_core::Value::string(provenance.contract_version),
+            mneme_core::Value::string(provenance.grammar_digest),
             mneme_core::Value::string(provenance.input_digest),
             mneme_core::Value::string(provenance.configuration_digest),
             provenance.reported_model.map_or_else(
@@ -1833,7 +1881,7 @@ fn proposed_claim(
                 },
                 valid_time: assertion.valid_time,
                 uncertainty: assertion.uncertainty.clone(),
-                model_provenance: assertion.extraction.clone(),
+                model_provenance: assertion.extraction.as_deref().cloned(),
             })
         }
         crate::ProposalOperation::Dispute(_)
