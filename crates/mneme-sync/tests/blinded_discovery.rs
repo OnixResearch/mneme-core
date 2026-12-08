@@ -876,11 +876,15 @@ async fn private_rendezvous_single_rtt_discovery_gossip_bootstrap_and_vault_conv
 async fn private_rendezvous_unreachable_server_fails_closed_without_public_dht_fallback() {
     let clock = MutableTestClock::new(BASE_TIME_SECS);
     // Bind and immediately shut down a server to obtain an unreachable loopback address.
-    let dead_server = mneme_sync::RendezvousServer::bind(mneme_sync::RendezvousServerConfig::new(
-        deterministic_secret_key(SEED_SERVER_DEAD),
-        clock.as_arc(),
-        vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))],
-    ))
+    let dead_server = mneme_sync::RendezvousServer::bind(
+        mneme_sync::RendezvousServerConfig::new(
+            deterministic_secret_key(SEED_SERVER_DEAD),
+            clock.as_arc(),
+            vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))],
+        )
+        .with_allowed_topic_keys([TEST_TOPIC_KEY])
+        .expect("topic key"),
+    )
     .await
     .expect("bind temporary server");
     let dead_addr = dead_server.addr();
@@ -1081,12 +1085,16 @@ async fn private_rendezvous_rejects_wrong_topic_key_untrusted_peer_replay_and_ex
         "expected expiry rejection, got {expired_resp:?}"
     );
 
-    // 5. Multi-tenant server (no allowed_topic_keys) still isolates topics & verifies topic_proof client-side.
-    let multi_server = mneme_sync::RendezvousServer::bind(mneme_sync::RendezvousServerConfig::new(
-        deterministic_secret_key(SEED_SERVER_MULTI),
-        clock.as_arc(),
-        vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))],
-    ))
+    // 5. Multi-topic server (explicitly authenticated for two topics) isolates topics & verifies topic_proof client-side.
+    let multi_server = mneme_sync::RendezvousServer::bind(
+        mneme_sync::RendezvousServerConfig::new(
+            deterministic_secret_key(SEED_SERVER_MULTI),
+            clock.as_arc(),
+            vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))],
+        )
+        .with_allowed_topic_keys([TEST_TOPIC_KEY, WRONG_TOPIC_KEY])
+        .expect("multi topic keys"),
+    )
     .await
     .expect("bind multi server");
     let multi_rv_wrong =
@@ -1302,4 +1310,466 @@ async fn blinded_and_private_rendezvous_confine_lookup_under_private_only_and_de
     blinded_private.shutdown().await.expect("shutdown 1");
     blinded_default.shutdown().await.expect("shutdown 2");
     rv_private.shutdown().await.expect("shutdown 3");
+}
+
+#[tokio::test]
+async fn audit_m4_open_unauthenticated_rendezvous_server_fails_closed() {
+    let clock = MutableTestClock::new(BASE_TIME_SECS);
+    let open_cfg = mneme_sync::RendezvousServerConfig::new(
+        deterministic_secret_key(SEED_SERVER),
+        clock.as_arc(),
+        vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))],
+    );
+    assert!(matches!(
+        open_cfg.validate(),
+        Err(mneme_sync::SyncError::InvalidConfig(_))
+    ));
+    let bind_res = mneme_sync::RendezvousServer::bind(open_cfg).await;
+    assert!(matches!(
+        bind_res,
+        Err(mneme_sync::SyncError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn audit_b3_replay_guard_bounds_peers_and_prevents_cross_peer_eviction() {
+    const FLOOD_EXTRA_PEERS: u64 = 64;
+    let mut prng = mneme_sync::sim::Prng::new(SEED_SIM_BASE.saturating_add(1));
+    let mut guard = mneme_sync::RendezvousReplayGuard::new();
+
+    let victim_id = prng.next_secret_key().public();
+    let victim_nonce = prng.next_bytes_16();
+    let victim_peer = mneme_sync::VerifiedRendezvousPeer {
+        peer_id: victim_id,
+        addr: iroh::EndpointAddr::new(victim_id)
+            .with_ip_addr(std::net::SocketAddr::from(([127, 0, 0, 1], TEST_PORT))),
+        published_at_secs: BASE_TIME_SECS,
+        expires_at_secs: BASE_TIME_SECS.saturating_add(TEST_TTL_SECS),
+        nonce: victim_nonce,
+    };
+    guard
+        .check_and_record(&victim_peer)
+        .expect("victim initial");
+
+    // One peer flooding same-second nonces past MAX_REPLAY_NONCES_PER_PEER cannot evict
+    // the victim AND triggers same-second replay rejection after saturating its own ring.
+    let attacker_id = prng.next_secret_key().public();
+    let attacker_addr = iroh::EndpointAddr::new(attacker_id)
+        .with_ip_addr(std::net::SocketAddr::from(([127, 0, 0, 1], TEST_PORT)));
+    let mut attacker_first_nonce = [0_u8; 16];
+    for step in 0..mneme_sync::MAX_REPLAY_NONCES_PER_PEER {
+        let nonce = prng.next_bytes_16();
+        if step == 0 {
+            attacker_first_nonce = nonce;
+        }
+        let peer = mneme_sync::VerifiedRendezvousPeer {
+            peer_id: attacker_id,
+            addr: attacker_addr.clone(),
+            published_at_secs: BASE_TIME_SECS,
+            expires_at_secs: BASE_TIME_SECS.saturating_add(TEST_TTL_SECS),
+            nonce,
+        };
+        guard.check_and_record(&peer).expect("within per-peer ring");
+    }
+    // One more same-second nonce saturates the ring and sets `evicted_at_latest`; subsequent
+    // same-second announcements (including replaying `attacker_first_nonce`) MUST fail closed!
+    let trigger_eviction = mneme_sync::VerifiedRendezvousPeer {
+        peer_id: attacker_id,
+        addr: attacker_addr.clone(),
+        published_at_secs: BASE_TIME_SECS,
+        expires_at_secs: BASE_TIME_SECS.saturating_add(TEST_TTL_SECS),
+        nonce: prng.next_bytes_16(),
+    };
+    guard
+        .check_and_record(&trigger_eviction)
+        .expect("eviction trigger");
+    let same_sec_replay = mneme_sync::VerifiedRendezvousPeer {
+        peer_id: attacker_id,
+        addr: attacker_addr.clone(),
+        published_at_secs: BASE_TIME_SECS,
+        expires_at_secs: BASE_TIME_SECS.saturating_add(TEST_TTL_SECS),
+        nonce: attacker_first_nonce,
+    };
+    assert!(matches!(
+        guard.check_and_record(&same_sec_replay),
+        Err(mneme_sync::SyncError::VerificationFailed(_))
+    ));
+    // Advancing timestamp by 1 second resets same-second saturation cleanly.
+    let next_sec = mneme_sync::VerifiedRendezvousPeer {
+        peer_id: attacker_id,
+        addr: attacker_addr,
+        published_at_secs: BASE_TIME_SECS.saturating_add(1),
+        expires_at_secs: BASE_TIME_SECS.saturating_add(TEST_TTL_SECS),
+        nonce: prng.next_bytes_16(),
+    };
+    guard.check_and_record(&next_sec).expect("next sec ok");
+
+    // Victim's replay protection is completely unaffected by attacker's nonce flood.
+    assert!(matches!(
+        guard.check_and_record(&victim_peer),
+        Err(mneme_sync::SyncError::VerificationFailed(_))
+    ));
+
+    // Ephemeral identity flood is hard-bounded by MAX_RENDEZVOUS_REPLAY_NONCES peers (no OOM).
+    let total_ephemeral =
+        mneme_sync::MAX_RENDEZVOUS_REPLAY_NONCES.saturating_add(FLOOD_EXTRA_PEERS);
+    for _ in 0..total_ephemeral {
+        let ephemeral_id = prng.next_secret_key().public();
+        let entry = mneme_sync::VerifiedRendezvousPeer {
+            peer_id: ephemeral_id,
+            addr: iroh::EndpointAddr::new(ephemeral_id)
+                .with_ip_addr(std::net::SocketAddr::from(([127, 0, 0, 1], TEST_PORT))),
+            published_at_secs: BASE_TIME_SECS,
+            expires_at_secs: BASE_TIME_SECS.saturating_add(TEST_TTL_SECS),
+            nonce: prng.next_bytes_16(),
+        };
+        guard.check_and_record(&entry).expect("ephemeral entry");
+    }
+    assert!(guard.peer_count_u64() <= mneme_sync::MAX_RENDEZVOUS_REPLAY_NONCES);
+}
+
+#[test]
+fn audit_b4_oversized_rendezvous_announcement_rejected_fail_closed() {
+    const LONG_PATH_LEN: usize = 2_400;
+    let clock = MutableTestClock::new(BASE_TIME_SECS);
+    let server_key = deterministic_secret_key(SEED_SERVER);
+    let peer_key = deterministic_secret_key(SEED_PEER_A);
+    let server_addr = iroh::EndpointAddr::new(server_key.public())
+        .with_ip_addr(std::net::SocketAddr::from(([127, 0, 0, 1], TEST_PORT)));
+    let rv_cfg = mneme_sync::PrivateRendezvousConfig::new(TEST_TOPIC_KEY, vec![server_addr])
+        .expect("rv cfg");
+
+    let long_path = "a".repeat(LONG_PATH_LEN);
+    let bloated_relay: iroh::RelayUrl = format!("https://relay.private.invalid/{long_path}/")
+        .parse()
+        .expect("relay url");
+    let bloated_addr =
+        iroh::EndpointAddr::new(peer_key.public()).with_relay_url(bloated_relay.clone());
+
+    // Local creation refuses oversized announcement fail-closed.
+    assert!(matches!(
+        mneme_sync::RendezvousAnnouncement::create(
+            &rv_cfg,
+            &peer_key,
+            &bloated_addr,
+            BASE_TIME_SECS
+        ),
+        Err(mneme_sync::SyncError::SizeLimitExceeded { .. })
+    ));
+
+    // Server handler also refuses a hand-crafted oversized announcement before storing it.
+    let small_addr = iroh::EndpointAddr::new(peer_key.public())
+        .with_ip_addr(std::net::SocketAddr::from(([127, 0, 0, 1], TEST_PORT)));
+    let mut inflated =
+        mneme_sync::RendezvousAnnouncement::create(&rv_cfg, &peer_key, &small_addr, BASE_TIME_SECS)
+            .expect("small ann");
+    inflated.relay_urls.push(bloated_relay);
+    assert!(matches!(
+        inflated.verify_structural(BASE_TIME_SECS, TEST_TTL_SECS, TEST_SKEW_SECS),
+        Err(mneme_sync::SyncError::SizeLimitExceeded { .. })
+    ));
+
+    let server_cfg =
+        mneme_sync::RendezvousServerConfig::new(server_key, clock.as_arc(), Vec::new())
+            .with_allowed_topic_keys([TEST_TOPIC_KEY])
+            .expect("server cfg");
+    let handler = mneme_sync::RendezvousProtocolHandler::from_config(&server_cfg).expect("handler");
+    let resp = handler.handle_request(
+        peer_key.public(),
+        &mneme_sync::RendezvousRequest::AnnounceAndQuery {
+            announcement: Box::new(inflated),
+            max_peers: mneme_sync::DEFAULT_RENDEZVOUS_MAX_PEERS,
+        },
+    );
+    assert!(matches!(
+        resp,
+        mneme_sync::RendezvousResponse::Rejected { .. }
+    ));
+}
+
+#[tokio::test]
+async fn audit_m5_m7_m9_poisoned_slot_falls_back_hex_case_replay_and_ttl_ratio_bounded() {
+    // m9: oversized ttl/epoch ratio fails closed.
+    let base_cfg = mneme_sync::BlindedDhtConfig::new(TEST_NAMESPACE_KEY).expect("base");
+    assert!(matches!(
+        base_cfg.with_epoch_and_ttl(
+            mneme_sync::MIN_BLINDED_EPOCH_SECS,
+            mneme_sync::MAX_BLINDED_TTL_SECS
+        ),
+        Err(mneme_sync::SyncError::InvalidConfig(_))
+    ));
+
+    // m7: store replay rejection normalizes hex casing and whitespace.
+    let secret_a = deterministic_secret_key(SEED_PEER_A);
+    let cfg = mneme_sync::BlindedDhtConfig::new(TEST_NAMESPACE_KEY)
+        .expect("cfg")
+        .with_epoch_and_ttl(TEST_EPOCH_SECS, TEST_EPOCH_SECS)
+        .expect("epoch+ttl")
+        .with_max_clock_skew_secs(TEST_SKEW_SECS)
+        .expect("skew");
+    let addr_a = iroh::EndpointAddr::new(secret_a.public())
+        .with_ip_addr(std::net::SocketAddr::from(([127, 0, 0, 1], TEST_PORT)));
+    let ann_e1 = mneme_sync::BlindedAnnouncement::seal(&cfg, &secret_a, &addr_a, BASE_TIME_SECS)
+        .expect("seal e1");
+    let store = mneme_sync::InMemoryBlindedStore::new();
+    mneme_sync::BlindedDiscoveryStore::put(&store, ann_e1.clone(), BASE_TIME_SECS)
+        .expect("put initial");
+    let mut re_cased = ann_e1.clone();
+    re_cased.aead_nonce = format!("  {}  ", ann_e1.aead_nonce.to_ascii_uppercase());
+    assert!(matches!(
+        mneme_sync::BlindedDiscoveryStore::put(&store, re_cased, BASE_TIME_SECS),
+        Err(mneme_sync::SyncError::VerificationFailed(_))
+    ));
+
+    // M5: poisoned current-epoch slot for Peer A does NOT abort discovery; falls back to
+    // Peer A's valid unexpired `epoch - 1` slot AND still discovers healthy Peer C!
+    let now_e2 = BASE_TIME_SECS.saturating_add(TEST_EPOCH_SECS);
+    let clock = MutableTestClock::new(now_e2);
+    let mut poisoned_e2 =
+        mneme_sync::BlindedAnnouncement::seal(&cfg, &secret_a, &addr_a, now_e2).expect("seal e2");
+    let flipped = if poisoned_e2.auth_tag.starts_with('0') {
+        '1'
+    } else {
+        '0'
+    };
+    poisoned_e2
+        .auth_tag
+        .replace_range(0..1, &flipped.to_string());
+    mneme_sync::BlindedDiscoveryStore::put(&store, poisoned_e2, now_e2).expect("put poisoned");
+
+    let secret_c = deterministic_secret_key(SEED_PEER_C);
+    let addr_c = iroh::EndpointAddr::new(secret_c.public())
+        .with_ip_addr(std::net::SocketAddr::from(([127, 0, 0, 1], 5_099)));
+    let ann_c =
+        mneme_sync::BlindedAnnouncement::seal(&cfg, &secret_c, &addr_c, now_e2).expect("seal c");
+    mneme_sync::BlindedDiscoveryStore::put(&store, ann_c, now_e2).expect("put c");
+
+    let allow_b = mneme_sync::SharedAllowlist::new(mneme_sync::PeerAllowlist::new());
+    allow_b
+        .allow(mneme_sync::AllowedPeer {
+            node_id: secret_a.public(),
+            label: Some("peer-a".to_owned()),
+            allowance: mneme_sync::ScopeAllowance::Any,
+        })
+        .expect("allow a");
+    allow_b
+        .allow(mneme_sync::AllowedPeer {
+            node_id: secret_c.public(),
+            label: Some("peer-c".to_owned()),
+            allowance: mneme_sync::ScopeAllowance::Any,
+        })
+        .expect("allow c");
+    let node_b = bind_node(
+        SEED_PEER_B,
+        allow_b,
+        clock.as_arc(),
+        mneme_sync::DiscoveryMode::BlindedDht(cfg),
+        mneme_sync::RelayPreference::Disabled,
+    )
+    .await
+    .expect("bind b");
+
+    let discovered = node_b
+        .discover_blinded_peers(&store)
+        .expect("sweep must survive poisoned slot");
+    assert_eq!(discovered.len(), 2);
+    assert!(
+        discovered
+            .iter()
+            .any(|item| item.peer_id == secret_a.public() && item.epoch == ann_e1.epoch)
+    );
+    assert!(
+        discovered
+            .iter()
+            .any(|item| item.peer_id == secret_c.public() && item.epoch == ann_e1.epoch + 1)
+    );
+    node_b.shutdown().await.expect("shutdown b");
+}
+
+#[derive(Clone, Debug)]
+struct ScriptedRendezvousHandler {
+    responses: std::sync::Arc<
+        std::sync::Mutex<std::collections::VecDeque<mneme_sync::RendezvousResponse>>,
+    >,
+}
+
+impl iroh::protocol::ProtocolHandler for ScriptedRendezvousHandler {
+    async fn accept(
+        &self,
+        connection: iroh::endpoint::Connection,
+    ) -> std::result::Result<(), iroh::protocol::AcceptError> {
+        let (mut send, mut recv) = connection
+            .accept_bi()
+            .await
+            .map_err(iroh::protocol::AcceptError::from_err)?;
+        let _ = recv
+            .read_to_end(usize::try_from(mneme_sync::MAX_RENDEZVOUS_MESSAGE_BYTES).expect("fits"))
+            .await
+            .map_err(iroh::protocol::AcceptError::from_err)?;
+        let response = self
+            .responses
+            .lock()
+            .expect("lock")
+            .pop_front()
+            .unwrap_or_else(|| mneme_sync::RendezvousResponse::Peers {
+                peers: Vec::new(),
+                server_time_secs: BASE_TIME_SECS,
+            });
+        let encoded =
+            serde_json::to_vec(&response).map_err(iroh::protocol::AcceptError::from_err)?;
+        send.write_all(&encoded)
+            .await
+            .map_err(iroh::protocol::AcceptError::from_err)?;
+        send.finish()
+            .map_err(iroh::protocol::AcceptError::from_err)?;
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), send.stopped()).await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn audit_m5_m6_rendezvous_client_skips_poisoned_peer_and_rejects_rollback() {
+    const PORT_OLD: u16 = 5_101;
+    const PORT_NEW: u16 = 5_102;
+    const PORT_HEALTHY: u16 = 5_103;
+    const NEWER_OFFSET_SECS: u64 = 15;
+
+    let clock = MutableTestClock::new(BASE_TIME_SECS.saturating_add(NEWER_OFFSET_SECS));
+    let secret_a = deterministic_secret_key(SEED_PEER_A);
+    let secret_c = deterministic_secret_key(SEED_PEER_C);
+    let server_key = deterministic_secret_key(SEED_SERVER);
+
+    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(server_key)
+        .relay_mode(iroh::RelayMode::Disabled)
+        .bind_addr(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("bind addr")
+        .bind()
+        .await
+        .expect("bind scripted server");
+    let server_addr = endpoint.addr();
+
+    let rv_cfg = mneme_sync::PrivateRendezvousConfig::new(TEST_TOPIC_KEY, vec![server_addr])
+        .expect("rv cfg")
+        .with_announcement_ttl_secs(TEST_TTL_SECS)
+        .expect("ttl")
+        .with_max_clock_skew_secs(TEST_SKEW_SECS)
+        .expect("skew");
+
+    let addr_a_old = iroh::EndpointAddr::new(secret_a.public())
+        .with_ip_addr(std::net::SocketAddr::from(([127, 0, 0, 1], PORT_OLD)));
+    let addr_a_new = iroh::EndpointAddr::new(secret_a.public())
+        .with_ip_addr(std::net::SocketAddr::from(([127, 0, 0, 1], PORT_NEW)));
+    let addr_c = iroh::EndpointAddr::new(secret_c.public())
+        .with_ip_addr(std::net::SocketAddr::from(([127, 0, 0, 1], PORT_HEALTHY)));
+
+    let ann_a_old =
+        mneme_sync::RendezvousAnnouncement::create(&rv_cfg, &secret_a, &addr_a_old, BASE_TIME_SECS)
+            .expect("ann a old");
+    let ann_a_new = mneme_sync::RendezvousAnnouncement::create(
+        &rv_cfg,
+        &secret_a,
+        &addr_a_new,
+        BASE_TIME_SECS.saturating_add(NEWER_OFFSET_SECS),
+    )
+    .expect("ann a new");
+    let ann_c_good = mneme_sync::RendezvousAnnouncement::create(
+        &rv_cfg,
+        &secret_c,
+        &addr_c,
+        BASE_TIME_SECS.saturating_add(NEWER_OFFSET_SECS),
+    )
+    .expect("ann c good");
+    let mut ann_a_tampered = ann_a_new.clone();
+    let flip = if ann_a_tampered.topic_proof.starts_with('0') {
+        '1'
+    } else {
+        '0'
+    };
+    ann_a_tampered
+        .topic_proof
+        .replace_range(0..1, &flip.to_string());
+
+    // Response 1 (M5): tampered Peer A + healthy Peer C -> Peer C is still discovered!
+    // Response 2 (M6 setup): valid newer Peer A (PORT_NEW at T+15).
+    // Response 3 (M6 attack): rolled-back older unexpired Peer A (PORT_OLD at T) -> MUST be rejected!
+    let scripted = ScriptedRendezvousHandler {
+        responses: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+            mneme_sync::RendezvousResponse::Peers {
+                peers: vec![ann_a_tampered, ann_c_good],
+                server_time_secs: BASE_TIME_SECS.saturating_add(NEWER_OFFSET_SECS),
+            },
+            mneme_sync::RendezvousResponse::Peers {
+                peers: vec![ann_a_new],
+                server_time_secs: BASE_TIME_SECS.saturating_add(NEWER_OFFSET_SECS),
+            },
+            mneme_sync::RendezvousResponse::Peers {
+                peers: vec![ann_a_old],
+                server_time_secs: BASE_TIME_SECS.saturating_add(NEWER_OFFSET_SECS),
+            },
+        ]))),
+    };
+    let router = iroh::protocol::Router::builder(endpoint)
+        .accept(mneme_sync::RENDEZVOUS_ALPN, scripted)
+        .spawn();
+
+    let allow_b = mneme_sync::SharedAllowlist::new(mneme_sync::PeerAllowlist::new());
+    allow_b
+        .allow(mneme_sync::AllowedPeer {
+            node_id: secret_a.public(),
+            label: Some("peer-a".to_owned()),
+            allowance: mneme_sync::ScopeAllowance::Any,
+        })
+        .expect("allow a");
+    allow_b
+        .allow(mneme_sync::AllowedPeer {
+            node_id: secret_c.public(),
+            label: Some("peer-c".to_owned()),
+            allowance: mneme_sync::ScopeAllowance::Any,
+        })
+        .expect("allow c");
+    let node_b = bind_node(
+        SEED_PEER_B,
+        allow_b,
+        clock.as_arc(),
+        mneme_sync::DiscoveryMode::PrivateRendezvous(rv_cfg),
+        mneme_sync::RelayPreference::Disabled,
+    )
+    .await
+    .expect("bind b");
+
+    // Step 1 (M5): tampered Peer A skipped, healthy Peer C admitted.
+    let pass_1 = node_b
+        .discover_rendezvous_peers()
+        .await
+        .expect("pass 1 succeeds despite poisoned peer");
+    assert_eq!(pass_1.len(), 1);
+    assert_eq!(pass_1[0].peer_id, secret_c.public());
+    assert!(node_b.registered_peer_addr(secret_a.public()).is_none());
+
+    // Step 2 (M6): newer Peer A (PORT_NEW) admitted.
+    let pass_2 = node_b
+        .discover_rendezvous_peers()
+        .await
+        .expect("pass 2 admits newer peer a");
+    assert_eq!(pass_2.len(), 1);
+    assert_eq!(pass_2[0].addr, addr_a_new);
+    assert_eq!(
+        node_b.registered_peer_addr(secret_a.public()),
+        Some(addr_a_new.clone())
+    );
+
+    // Step 3 (M6): rolled-back older Peer A (PORT_OLD) rejected; PORT_NEW preserved!
+    let pass_3 = node_b
+        .discover_rendezvous_peers()
+        .await
+        .expect("pass 3 skips rolled-back peer");
+    assert!(pass_3.is_empty());
+    assert_eq!(
+        node_b.registered_peer_addr(secret_a.public()),
+        Some(addr_a_new)
+    );
+
+    node_b.shutdown().await.expect("shutdown b");
+    router.shutdown().await.expect("shutdown scripted server");
 }

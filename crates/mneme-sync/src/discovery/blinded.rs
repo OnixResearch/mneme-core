@@ -7,9 +7,9 @@
 //! are ever emitted in plaintext into the lookup slot.
 
 use super::{
-    BoundedReplayGuard, append_canonical_addrs, canonical_endpoint_addrs, decode_hex_exact,
-    decode_hex_vec, encode_hex, generate_random_bytes, is_all_zero_key,
-    validate_and_build_endpoint_addr,
+    BoundedReplayGuard, ReplayCheckMode, append_canonical_addrs, canonical_endpoint_addrs,
+    decode_hex_exact, decode_hex_vec, encode_hex, generate_random_bytes, is_all_zero_key,
+    validate_and_build_endpoint_addr, wipe_key_bytes,
 };
 
 /// Wire format version for [`BlindedAnnouncement`].
@@ -26,6 +26,8 @@ pub const DEFAULT_BLINDED_TTL_SECS: u64 = 900;
 pub const MIN_BLINDED_TTL_SECS: u64 = 30;
 /// Maximum permitted blinded announcement TTL in seconds (24 hours).
 pub const MAX_BLINDED_TTL_SECS: u64 = 86_400;
+/// Maximum permitted ratio `announcement_ttl_secs / epoch_secs` (bounds lookup epoch fanout).
+pub const MAX_BLINDED_TTL_TO_EPOCH_RATIO: u64 = 8;
 /// Default tolerated clock skew for blinded announcements in seconds.
 pub const DEFAULT_BLINDED_CLOCK_SKEW_SECS: u64 = 120;
 /// Maximum permitted clock skew for blinded announcements in seconds.
@@ -134,6 +136,12 @@ pub struct BlindedDhtConfig {
     pub max_peers_per_query: u64,
 }
 
+impl Drop for BlindedDhtConfig {
+    fn drop(&mut self) {
+        wipe_key_bytes(&mut self.namespace_key);
+    }
+}
+
 impl std::fmt::Debug for BlindedDhtConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BlindedDhtConfig")
@@ -172,6 +180,18 @@ impl BlindedDhtConfig {
         mut self,
         announcement_ttl_secs: u64,
     ) -> crate::error::Result<Self> {
+        self.announcement_ttl_secs = announcement_ttl_secs;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Override both epoch duration and announcement TTL atomically and validate fail-closed.
+    pub fn with_epoch_and_ttl(
+        mut self,
+        epoch_secs: u64,
+        announcement_ttl_secs: u64,
+    ) -> crate::error::Result<Self> {
+        self.epoch_secs = epoch_secs;
         self.announcement_ttl_secs = announcement_ttl_secs;
         self.validate()?;
         Ok(self)
@@ -216,6 +236,15 @@ impl BlindedDhtConfig {
             return Err(crate::error::Failure::InvalidConfig(format!(
                 "blinded DHT announcement_ttl_secs {} must be in {}..={}",
                 self.announcement_ttl_secs, MIN_BLINDED_TTL_SECS, MAX_BLINDED_TTL_SECS
+            )));
+        }
+        let max_ttl_for_epoch = self
+            .epoch_secs
+            .saturating_mul(MAX_BLINDED_TTL_TO_EPOCH_RATIO);
+        if self.announcement_ttl_secs > max_ttl_for_epoch {
+            return Err(crate::error::Failure::InvalidConfig(format!(
+                "blinded DHT announcement_ttl_secs {} exceeds {}x epoch_secs ({max_ttl_for_epoch})",
+                self.announcement_ttl_secs, MAX_BLINDED_TTL_TO_EPOCH_RATIO
             )));
         }
         if self.max_clock_skew_secs > MAX_BLINDED_CLOCK_SKEW_SECS {
@@ -337,8 +366,8 @@ impl BlindedAnnouncement {
         )
     }
 
-    /// Deterministic sealing variant for tests and simulation using explicit nonces.
-    pub fn seal_with_nonces(
+    /// Deterministic sealing variant for crate-internal tests using explicit nonces.
+    pub(crate) fn seal_with_nonces(
         config: &BlindedDhtConfig,
         secret_key: &iroh::SecretKey,
         addr: &iroh::EndpointAddr,
@@ -392,9 +421,10 @@ impl BlindedAnnouncement {
             crate::error::Failure::Protocol(format!("encode blinded payload: {error}"))
         })?;
 
-        let epoch_key = derive_blinded_epoch_key(&config.namespace_key, slot_key, epoch);
+        let mut epoch_key = derive_blinded_epoch_key(&config.namespace_key, slot_key, epoch);
         let aad = blinded_aead_aad(BLINDED_ANNOUNCEMENT_VERSION, slot_key, epoch);
         let (ciphertext, tag) = aead_seal(&epoch_key, &aead_nonce, &aad, &plaintext);
+        wipe_key_bytes(&mut epoch_key);
 
         let announcement = Self {
             version: BLINDED_ANNOUNCEMENT_VERSION,
@@ -462,9 +492,11 @@ impl BlindedAnnouncement {
         let ciphertext =
             decode_hex_vec(&self.ciphertext, MAX_BLINDED_ENVELOPE_BYTES, "ciphertext")?;
 
-        let epoch_key = derive_blinded_epoch_key(&config.namespace_key, slot_key, self.epoch);
+        let mut epoch_key = derive_blinded_epoch_key(&config.namespace_key, slot_key, self.epoch);
         let aad = blinded_aead_aad(self.version, slot_key, self.epoch);
-        let plaintext = aead_open(&epoch_key, &aead_nonce, &aad, &ciphertext, &auth_tag)?;
+        let plaintext = aead_open(&epoch_key, &aead_nonce, &aad, &ciphertext, &auth_tag);
+        wipe_key_bytes(&mut epoch_key);
+        let plaintext = plaintext?;
 
         let payload: BlindedPayload = serde_json::from_slice(&plaintext).map_err(|error| {
             crate::error::Failure::VerificationFailed(format!(
@@ -662,6 +694,20 @@ impl BlindedReplayGuard {
             .check_and_record(verified.peer_id, verified.nonce, verified.published_at_secs)
     }
 
+    /// Atomically accept a fresh announcement or idempotent poll of the latest nonce,
+    /// rejecting older nonces and timestamp rollbacks.
+    pub(crate) fn check_and_record_poll(
+        &mut self,
+        verified: &VerifiedBlindedAnnouncement,
+    ) -> crate::error::Result<()> {
+        self.inner.check_and_record_with_mode(
+            verified.peer_id,
+            verified.nonce,
+            verified.published_at_secs,
+            ReplayCheckMode::AllowIdempotentLatest,
+        )
+    }
+
     /// Return whether `(peer_id, nonce)` was already accepted.
     pub fn has_seen(&self, peer_id: iroh::EndpointId, nonce: [u8; PAYLOAD_NONCE_BYTES]) -> bool {
         self.inner.contains_nonce(peer_id, nonce)
@@ -670,6 +716,11 @@ impl BlindedReplayGuard {
     /// Return the count of tracked nonces.
     pub fn len_u64(&self) -> u64 {
         self.inner.len_u64()
+    }
+
+    /// Return the count of tracked peers (bounded by cache capacity).
+    pub fn peer_count_u64(&self) -> u64 {
+        self.inner.peer_count_u64()
     }
 }
 
@@ -696,6 +747,17 @@ impl SharedBlindedReplayGuard {
             crate::error::Failure::Protocol("blinded replay guard lock poisoned".to_owned())
         })?;
         guard.check_and_record(verified)
+    }
+
+    /// Atomically check and record a polled announcement under a single lock acquisition.
+    pub(crate) fn check_and_record_poll(
+        &self,
+        verified: &VerifiedBlindedAnnouncement,
+    ) -> crate::error::Result<()> {
+        let mut guard = self.inner.lock().map_err(|_| {
+            crate::error::Failure::Protocol("blinded replay guard lock poisoned".to_owned())
+        })?;
+        guard.check_and_record_poll(verified)
     }
 
     /// Check whether `(peer_id, nonce)` was already accepted.
@@ -734,8 +796,8 @@ struct StoredBlindedEntry {
 struct BlindedStoreInner {
     max_entries: usize,
     entries: std::collections::BTreeMap<BlindedSlotKey, StoredBlindedEntry>,
-    seen_nonces: std::collections::BTreeSet<(BlindedSlotKey, String)>,
-    nonce_order: std::collections::VecDeque<(BlindedSlotKey, String)>,
+    seen_nonces: std::collections::BTreeSet<(BlindedSlotKey, [u8; AEAD_NONCE_BYTES])>,
+    nonce_order: std::collections::VecDeque<(BlindedSlotKey, [u8; AEAD_NONCE_BYTES])>,
 }
 
 /// Thread-safe, bounded, replay-checked in-memory [`BlindedDiscoveryStore`].
@@ -790,13 +852,14 @@ impl BlindedDiscoveryStore for InMemoryBlindedStore {
             });
         }
         let slot_key = announcement.parsed_slot_key()?;
-        let _ = decode_hex_exact::<AEAD_NONCE_BYTES>(&announcement.aead_nonce, "aeadNonce")?;
+        let aead_nonce =
+            decode_hex_exact::<AEAD_NONCE_BYTES>(&announcement.aead_nonce, "aeadNonce")?;
         let _ = decode_hex_exact::<AUTH_TAG_BYTES>(&announcement.auth_tag, "authTag")?;
 
         let mut guard = self.inner.write().map_err(|_| {
             crate::error::Failure::Protocol("blinded store lock poisoned".to_owned())
         })?;
-        let replay_key = (slot_key, announcement.aead_nonce.clone());
+        let replay_key = (slot_key, aead_nonce);
         if guard.seen_nonces.contains(&replay_key) {
             return Err(crate::error::Failure::VerificationFailed(
                 "replayed blinded announcement envelope rejected by store".to_owned(),
@@ -817,7 +880,7 @@ impl BlindedDiscoveryStore for InMemoryBlindedStore {
         {
             guard.seen_nonces.remove(&evicted);
         }
-        guard.seen_nonces.insert(replay_key.clone());
+        guard.seen_nonces.insert(replay_key);
         guard.nonce_order.push_back(replay_key);
         guard.entries.insert(
             slot_key,
@@ -958,9 +1021,11 @@ fn aead_seal(
     aad: &[u8],
     plaintext: &[u8],
 ) -> (Vec<u8>, [u8; AUTH_TAG_BYTES]) {
-    let (enc_key, mac_key) = derive_aead_subkeys(epoch_key, nonce);
+    let (mut enc_key, mut mac_key) = derive_aead_subkeys(epoch_key, nonce);
     let ciphertext = apply_keystream(&enc_key, nonce, plaintext);
     let tag = compute_aead_tag(&mac_key, aad, nonce, &ciphertext);
+    wipe_key_bytes(&mut enc_key);
+    wipe_key_bytes(&mut mac_key);
     (ciphertext, *tag.as_bytes())
 }
 
@@ -972,12 +1037,16 @@ fn aead_open(
     ciphertext: &[u8],
     tag: &[u8; AUTH_TAG_BYTES],
 ) -> crate::error::Result<Vec<u8>> {
-    let (enc_key, mac_key) = derive_aead_subkeys(epoch_key, nonce);
+    let (mut enc_key, mut mac_key) = derive_aead_subkeys(epoch_key, nonce);
     let expected = compute_aead_tag(&mac_key, aad, nonce, ciphertext);
+    wipe_key_bytes(&mut mac_key);
     if expected != blake3::Hash::from(*tag) {
+        wipe_key_bytes(&mut enc_key);
         return Err(crate::error::Failure::VerificationFailed(
             "blinded announcement AEAD authentication failed".to_owned(),
         ));
     }
-    Ok(apply_keystream(&enc_key, nonce, ciphertext))
+    let plaintext = apply_keystream(&enc_key, nonce, ciphertext);
+    wipe_key_bytes(&mut enc_key);
+    Ok(plaintext)
 }

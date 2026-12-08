@@ -11,14 +11,17 @@
 //! strictly filter returned peers against [`crate::trust::PeerAllowlist`].
 
 use super::{
-    BoundedReplayGuard, append_canonical_addrs, canonical_endpoint_addrs, decode_hex_exact,
-    encode_hex, generate_random_bytes, is_all_zero_key, validate_and_build_endpoint_addr,
+    BoundedReplayGuard, ReplayCheckMode, append_canonical_addrs, canonical_endpoint_addrs,
+    decode_hex_exact, encode_hex, generate_random_bytes, is_all_zero_key,
+    validate_and_build_endpoint_addr, wipe_key_bytes,
 };
 
 /// Dedicated Iroh ALPN for Mneme private topic rendezvous.
 pub const RENDEZVOUS_ALPN: &[u8] = b"/mneme/rendezvous/1";
 /// Wire version for [`RendezvousAnnouncement`].
 pub const RENDEZVOUS_ANNOUNCEMENT_VERSION: u8 = 1;
+/// Maximum byte length of one serialized [`RendezvousAnnouncement`] (2 KiB).
+pub const MAX_RENDEZVOUS_ANNOUNCEMENT_BYTES: u64 = 2_048;
 /// Maximum byte length of one rendezvous request or response frame (64 KiB).
 pub const MAX_RENDEZVOUS_MESSAGE_BYTES: u64 = 64 * 1024;
 /// Maximum peers returned in a single rendezvous response (prevents amplification DoS).
@@ -57,7 +60,11 @@ const RENDEZVOUS_SIG_DOMAIN: &[u8] = b"mneme.sync.rendezvous.sig.v1\0";
 const TOPIC_TAG_BYTES: usize = 32;
 const TOPIC_PROOF_BYTES: usize = 32;
 const NONCE_BYTES: usize = 16;
+const MAX_RENDEZVOUS_ANNOUNCEMENT_USIZE: usize = 2_048;
 const MAX_RENDEZVOUS_MESSAGE_USIZE: usize = 64 * 1024;
+const MAX_RENDEZVOUS_RESPONSE_BUDGET_USIZE: usize = 60 * 1024;
+const RENDEZVOUS_RESPONSE_ENVELOPE_OVERHEAD: usize = 128;
+const RENDEZVOUS_RESPONSE_ITEM_SEPARATOR_BYTES: usize = 1;
 const MAX_CONCURRENT_RENDEZVOUS_CONNS: usize = 64;
 const MAX_RENDEZVOUS_TOPICS_USIZE: usize = 256;
 const MAX_RENDEZVOUS_PEERS_PER_TOPIC_USIZE: usize = 128;
@@ -91,6 +98,12 @@ pub struct PrivateRendezvousConfig {
     pub max_peers_per_query: u64,
     /// Timeout for a single `AnnounceAndQuery` round trip in seconds.
     pub request_timeout_secs: u64,
+}
+
+impl Drop for PrivateRendezvousConfig {
+    fn drop(&mut self) {
+        wipe_key_bytes(&mut self.topic_key);
+    }
 }
 
 impl std::fmt::Debug for PrivateRendezvousConfig {
@@ -318,7 +331,7 @@ impl RendezvousAnnouncement {
         );
         let signature =
             crate::capability::CapabilitySignature::from_iroh(secret_key.sign(&signing_bytes));
-        Ok(Self {
+        let announcement = Self {
             version: RENDEZVOUS_ANNOUNCEMENT_VERSION,
             topic_tag: encode_hex(&topic_tag),
             peer_id,
@@ -329,7 +342,24 @@ impl RendezvousAnnouncement {
             nonce: encode_hex(&nonce),
             topic_proof: encode_hex(&topic_proof),
             signature,
-        })
+        };
+        let _ = announcement.serialized_byte_len()?;
+        Ok(announcement)
+    }
+
+    /// Return the serialized JSON byte length of this announcement, failing closed if it
+    /// exceeds [`MAX_RENDEZVOUS_ANNOUNCEMENT_BYTES`].
+    pub(crate) fn serialized_byte_len(&self) -> crate::error::Result<usize> {
+        let encoded = serde_json::to_vec(self).map_err(|error| {
+            crate::error::Failure::Protocol(format!("encode rendezvous announcement: {error}"))
+        })?;
+        if encoded.len() > MAX_RENDEZVOUS_ANNOUNCEMENT_USIZE {
+            return Err(crate::error::Failure::SizeLimitExceeded {
+                actual_bytes: encoded.len() as u64,
+                limit_bytes: MAX_RENDEZVOUS_ANNOUNCEMENT_BYTES,
+            });
+        }
+        Ok(encoded.len())
     }
 
     /// Verify Ed25519 signature, structure, address bounds, and timestamp/TTL bounds
@@ -340,6 +370,7 @@ impl RendezvousAnnouncement {
         max_ttl_secs: u64,
         max_clock_skew_secs: u64,
     ) -> crate::error::Result<VerifiedRendezvousPeer> {
+        let _ = self.serialized_byte_len()?;
         if self.version != RENDEZVOUS_ANNOUNCEMENT_VERSION {
             return Err(crate::error::Failure::VerificationFailed(format!(
                 "unsupported rendezvous announcement version {}",
@@ -532,6 +563,20 @@ impl RendezvousReplayGuard {
             .check_and_record(verified.peer_id, verified.nonce, verified.published_at_secs)
     }
 
+    /// Atomically accept a fresh announcement or idempotent poll of the latest nonce,
+    /// rejecting older nonces and timestamp rollbacks.
+    pub(crate) fn check_and_record_poll(
+        &mut self,
+        verified: &VerifiedRendezvousPeer,
+    ) -> crate::error::Result<()> {
+        self.inner.check_and_record_with_mode(
+            verified.peer_id,
+            verified.nonce,
+            verified.published_at_secs,
+            ReplayCheckMode::AllowIdempotentLatest,
+        )
+    }
+
     /// Return whether `(peer_id, nonce)` was already accepted.
     pub fn has_seen(&self, peer_id: iroh::EndpointId, nonce: [u8; NONCE_BYTES]) -> bool {
         self.inner.contains_nonce(peer_id, nonce)
@@ -540,6 +585,11 @@ impl RendezvousReplayGuard {
     /// Return the count of tracked nonces.
     pub fn len_u64(&self) -> u64 {
         self.inner.len_u64()
+    }
+
+    /// Return the count of tracked peers (bounded by cache capacity).
+    pub fn peer_count_u64(&self) -> u64 {
+        self.inner.peer_count_u64()
     }
 }
 
@@ -563,6 +613,17 @@ impl SharedRendezvousReplayGuard {
             crate::error::Failure::Protocol("rendezvous replay guard lock poisoned".to_owned())
         })?;
         guard.check_and_record(verified)
+    }
+
+    /// Atomically check and record a polled peer announcement under a single lock acquisition.
+    pub(crate) fn check_and_record_poll(
+        &self,
+        verified: &VerifiedRendezvousPeer,
+    ) -> crate::error::Result<()> {
+        let mut guard = self.inner.lock().map_err(|_| {
+            crate::error::Failure::Protocol("rendezvous replay guard lock poisoned".to_owned())
+        })?;
+        guard.check_and_record_poll(verified)
     }
 
     /// Return whether `(peer_id, nonce)` was already seen.
@@ -591,6 +652,14 @@ pub struct RendezvousServerConfig {
     pub max_clock_skew_secs: u64,
     pub max_ttl_secs: u64,
     pub max_peers_per_response: u64,
+}
+
+impl Drop for RendezvousServerConfig {
+    fn drop(&mut self) {
+        for key in &mut self.allowed_topic_keys {
+            wipe_key_bytes(key);
+        }
+    }
 }
 
 impl std::fmt::Debug for RendezvousServerConfig {
@@ -678,7 +747,16 @@ impl RendezvousServerConfig {
     }
 
     /// Validate server configuration fail-closed.
+    ///
+    /// Requires at least one explicit authentication boundary (`allowed_topic_keys` or
+    /// `allowlist`) so a rendezvous server never runs open and unauthenticated by default.
     pub fn validate(&self) -> crate::error::Result<()> {
+        if self.allowed_topic_keys.is_empty() && self.allowlist.is_none() {
+            return Err(crate::error::Failure::InvalidConfig(
+                "rendezvous server requires at least one allowed_topic_key or an explicit allowlist"
+                    .to_owned(),
+            ));
+        }
         if (self.allowed_topic_keys.len() as u64) > MAX_RENDEZVOUS_TOPICS {
             return Err(crate::error::Failure::InvalidConfig(format!(
                 "allowed_topic_keys count {} exceeds maximum {}",
@@ -722,6 +800,7 @@ impl RendezvousServerConfig {
 #[derive(Clone, Debug)]
 struct StoredRendezvousPeer {
     announcement: RendezvousAnnouncement,
+    encoded_bytes: usize,
     expires_at_secs: u64,
 }
 
@@ -764,6 +843,14 @@ pub struct RendezvousProtocolHandler {
     max_peers_per_response: u64,
     directory: std::sync::Arc<std::sync::Mutex<RendezvousDirectory>>,
     connection_limit: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl Drop for RendezvousProtocolHandler {
+    fn drop(&mut self) {
+        for key in self.allowed_topics.values_mut() {
+            wipe_key_bytes(key);
+        }
+    }
 }
 
 impl std::fmt::Debug for RendezvousProtocolHandler {
@@ -861,6 +948,14 @@ impl RendezvousProtocolHandler {
                 };
             }
         };
+        let encoded_bytes = match announcement.serialized_byte_len() {
+            Ok(len) => len,
+            Err(error) => {
+                return RendezvousResponse::Rejected {
+                    reason: error.to_string(),
+                };
+            }
+        };
         let verified = if self.allowed_topics.is_empty() {
             announcement.verify_structural(now_secs, self.max_ttl_secs, self.max_clock_skew_secs)
         } else {
@@ -900,16 +995,18 @@ impl RendezvousProtocolHandler {
             };
         };
         guard.prune_expired(now_secs, self.max_clock_skew_secs);
-        if let Err(error) = guard.replay.check_and_record(&verified) {
-            return RendezvousResponse::Rejected {
-                reason: error.to_string(),
-            };
-        }
+        // Check admission/topic capacity BEFORE mutating the replay cache so rejected
+        // requests cannot pollute replay tracking or evict active peers' state.
         if !guard.topics.contains_key(&topic_tag)
             && guard.topics.len() >= MAX_RENDEZVOUS_TOPICS_USIZE
         {
             return RendezvousResponse::Rejected {
                 reason: "rendezvous server topic capacity reached".to_owned(),
+            };
+        }
+        if let Err(error) = guard.replay.check_and_record(&verified) {
+            return RendezvousResponse::Rejected {
+                reason: error.to_string(),
             };
         }
         let bucket = guard.topics.entry(topic_tag).or_default();
@@ -926,15 +1023,28 @@ impl RendezvousProtocolHandler {
             remote,
             StoredRendezvousPeer {
                 announcement: announcement.clone(),
+                encoded_bytes,
                 expires_at_secs: verified.expires_at_secs,
             },
         );
-        let peers: Vec<RendezvousAnnouncement> = bucket
-            .iter()
-            .filter(|(peer_id, _)| **peer_id != remote)
-            .take(effective_limit)
-            .map(|(_, entry)| entry.announcement.clone())
-            .collect();
+        let mut peers = Vec::with_capacity(effective_limit.min(bucket.len()));
+        let mut budget_used = RENDEZVOUS_RESPONSE_ENVELOPE_OVERHEAD;
+        for (peer_id, entry) in bucket.iter() {
+            if *peer_id == remote {
+                continue;
+            }
+            if peers.len() >= effective_limit {
+                break;
+            }
+            let item_cost = entry
+                .encoded_bytes
+                .saturating_add(RENDEZVOUS_RESPONSE_ITEM_SEPARATOR_BYTES);
+            if budget_used.saturating_add(item_cost) > MAX_RENDEZVOUS_RESPONSE_BUDGET_USIZE {
+                break;
+            }
+            budget_used = budget_used.saturating_add(item_cost);
+            peers.push(entry.announcement.clone());
+        }
         RendezvousResponse::Peers {
             peers,
             server_time_secs: now_secs,
@@ -1191,6 +1301,29 @@ impl RendezvousClient {
         allowlist: &crate::trust::PeerAllowlist,
         now_secs: u64,
     ) -> crate::error::Result<Vec<VerifiedRendezvousPeer>> {
+        Self::announce_and_query_with_replay_on_endpoint(
+            endpoint,
+            server,
+            config,
+            announcement,
+            allowlist,
+            None,
+            now_secs,
+        )
+        .await
+    }
+
+    /// Perform one authenticated `AnnounceAndQuery` round trip enforcing optional
+    /// client-side replay/timestamp-rollback protection via `replay_guard`.
+    pub(crate) async fn announce_and_query_with_replay_on_endpoint(
+        endpoint: &iroh::Endpoint,
+        server: &iroh::EndpointAddr,
+        config: &PrivateRendezvousConfig,
+        announcement: RendezvousAnnouncement,
+        allowlist: &crate::trust::PeerAllowlist,
+        replay_guard: Option<&SharedRendezvousReplayGuard>,
+        now_secs: u64,
+    ) -> crate::error::Result<Vec<VerifiedRendezvousPeer>> {
         config.validate()?;
         let local_id = announcement.peer_id;
         let timeout = std::time::Duration::from_secs(config.request_timeout_secs);
@@ -1200,15 +1333,26 @@ impl RendezvousClient {
         };
         let response =
             Self::send_raw_request_on_endpoint(endpoint, server, &request, timeout).await?;
-        filter_verified_response(local_id, config, allowlist, now_secs, response)
+        filter_verified_response(
+            local_id,
+            config,
+            allowlist,
+            replay_guard,
+            now_secs,
+            response,
+        )
     }
 }
 
-/// Verify and allowlist-filter peers returned in a [`RendezvousResponse`].
+/// Verify, allowlist-filter, and replay/rollback-check peers returned in a [`RendezvousResponse`].
+///
+/// Invalid, forged, expired, or rolled-back per-peer announcements are skipped and logged
+/// so a single poisoned entry cannot abort discovery of healthy allowlisted peers.
 pub(crate) fn filter_verified_response(
     local_id: iroh::EndpointId,
     config: &PrivateRendezvousConfig,
     allowlist: &crate::trust::PeerAllowlist,
+    replay_guard: Option<&SharedRendezvousReplayGuard>,
     now_secs: u64,
     response: RendezvousResponse,
 ) -> crate::error::Result<Vec<VerifiedRendezvousPeer>> {
@@ -1242,12 +1386,32 @@ pub(crate) fn filter_verified_response(
             );
             continue;
         }
-        let verified = peer_ann.verify_with_topic_key(
+        let verified = match peer_ann.verify_with_topic_key(
             &config.topic_key,
             now_secs,
             MAX_RENDEZVOUS_TTL_SECS,
             config.max_clock_skew_secs,
-        )?;
+        ) {
+            Ok(verified) => verified,
+            Err(error) => {
+                tracing::warn!(
+                    peer = %peer_ann.peer_id,
+                    %error,
+                    "ignoring invalid rendezvous peer announcement"
+                );
+                continue;
+            }
+        };
+        if let Some(guard) = replay_guard
+            && let Err(error) = guard.check_and_record_poll(&verified)
+        {
+            tracing::warn!(
+                peer = %verified.peer_id,
+                %error,
+                "ignoring replayed or rolled-back rendezvous peer announcement"
+            );
+            continue;
+        }
         if seen_ids.insert(verified.peer_id) {
             verified_peers.push(verified);
         }
