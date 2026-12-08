@@ -599,6 +599,8 @@ impl<'w> Service<'w> {
                         temporal_plan: None,
                         temporal_nodes_visited: None,
                         temporal_filtered_docs: None,
+                        shard: None,
+                        rerank: None,
                     },
                 })
             }
@@ -665,6 +667,7 @@ impl<'w> Service<'w> {
             pinned: &pinned,
             index: &mut index,
             request,
+            options,
             query_plan: &query_plan,
             served_revision,
             generation,
@@ -676,11 +679,42 @@ impl<'w> Service<'w> {
         filter_fused_by_allowed_docs(&mut fused, index.as_ref(), allowed_docs.as_deref());
         apply_temporal_proximity(&mut fused, index.as_ref(), &temporal_plan);
         enrich_claims(&mut fused, &pinned.view, budget, &mut progress.reasons)?;
-        let (filtered, conformal_omissions) =
+        let (filtered, mut extra_omissions) =
             apply_conformal_filter(fused, request.calibration.as_ref());
+        let (reranked_candidates, rerank_diagnostics) =
+            if let Some(binding) = options.reranker.as_ref() {
+                let outcome = crate::rerank::apply_reranker(
+                    binding,
+                    query_plan.effective_query,
+                    filtered,
+                    index.as_ref(),
+                    budget,
+                    || {
+                        self.require_generation(generation)
+                            .map_err(crate::engine::AttemptFailure::from)
+                    },
+                )?;
+                if outcome.diagnostics.status == crate::rerank::RerankStatus::Degraded {
+                    let detail = outcome
+                        .diagnostics
+                        .reason
+                        .as_deref()
+                        .unwrap_or("reranker failed closed");
+                    progress.limit(
+                        failure_execution(request.allow_partial),
+                        &format!("reranker degraded (fail-closed): {detail}"),
+                    );
+                }
+                if !outcome.omissions.is_empty() {
+                    extra_omissions.extend(outcome.omissions);
+                }
+                (outcome.candidates, Some(outcome.diagnostics))
+            } else {
+                (filtered, None)
+            };
         self.require_generation(generation)?;
         let mut packed = pack(PackInputs {
-            candidates: filtered,
+            candidates: reranked_candidates,
             index: index.as_ref(),
             request,
             excerpt_query: query_plan.effective_query,
@@ -688,10 +722,11 @@ impl<'w> Service<'w> {
             execution: &mut progress.execution,
             reasons: &mut progress.reasons,
         });
-        if !conformal_omissions.is_empty() {
-            packed.omissions.extend(conformal_omissions);
+        if !extra_omissions.is_empty() {
+            packed.omissions.extend(extra_omissions);
         }
         withhold_partial_results(request, &mut progress, &mut packed);
+        let shard_diagnostics = progress.shard_diagnostics.clone();
         let response = finish_response(
             CompletionContext {
                 request,
@@ -701,6 +736,8 @@ impl<'w> Service<'w> {
                 generation,
                 query_budget: &selected_query.metadata,
                 temporal_plan: &temporal_plan,
+                shard: shard_diagnostics.as_ref(),
+                rerank: rerank_diagnostics.as_ref(),
             },
             progress,
             packed,
@@ -716,6 +753,8 @@ impl<'w> Service<'w> {
             temporal_plan: temporal_plan.is_active().then_some(temporal_plan),
             temporal_nodes_visited,
             temporal_filtered_docs,
+            shard: shard_diagnostics,
+            rerank: rerank_diagnostics,
         };
         Ok(crate::model::PlannedResponse {
             response,
@@ -730,6 +769,7 @@ impl<'w> Service<'w> {
             pinned,
             index,
             request,
+            options,
             query_plan,
             served_revision,
             generation,
@@ -744,16 +784,14 @@ impl<'w> Service<'w> {
         }
         if modes.use_semantic {
             let needs_lexical_fallback = progress.add_semantic(SemanticModeContext {
+                workspace: self.workspace,
                 index: index.as_mut(),
                 request,
+                options,
                 query_plan,
                 served_revision,
                 generation,
                 budget: &mut *budget,
-                require_current_generation: || {
-                    self.require_generation(generation)
-                        .map_err(crate::engine::AttemptFailure::from)
-                },
             })?;
             if needs_lexical_fallback && request.allow_fallback && !modes.use_lexical {
                 progress.add_lexical(index.as_ref(), query_plan, true, budget)?;
@@ -1421,6 +1459,7 @@ struct ModeRunContext<'a> {
     pinned: &'a PinnedView,
     index: &'a mut Option<crate::model::CachedIndex>,
     request: &'a crate::model::Request,
+    options: &'a crate::model::RecallOptions,
     query_plan: &'a QueryPlanContext<'a>,
     served_revision: mneme_core::WorkspaceRevisionId,
     generation: u64,
@@ -1485,16 +1524,18 @@ struct Progress {
     candidates: std::collections::BTreeMap<String, crate::model::Candidate>,
     execution: crate::model::Execution,
     reasons: Vec<String>,
+    shard_diagnostics: Option<crate::shards::ShardDiagnostics>,
 }
 
-struct SemanticModeContext<'a, F> {
+struct SemanticModeContext<'a> {
+    workspace: &'a mut mneme_store::Workspace,
     index: Option<&'a mut crate::model::CachedIndex>,
     request: &'a crate::model::Request,
+    options: &'a crate::model::RecallOptions,
     query_plan: &'a QueryPlanContext<'a>,
     served_revision: mneme_core::WorkspaceRevisionId,
     generation: u64,
     budget: &'a mut WorkBudget,
-    require_current_generation: F,
 }
 
 fn withhold_partial_results(
@@ -1520,6 +1561,7 @@ impl Default for Progress {
             candidates: std::collections::BTreeMap::new(),
             execution: crate::model::Execution::Complete,
             reasons: Vec::new(),
+            shard_diagnostics: None,
         }
     }
 }
@@ -1631,18 +1673,16 @@ impl Progress {
         Ok(())
     }
 
-    fn add_semantic<F>(&mut self, context: SemanticModeContext<'_, F>) -> AttemptResult<bool>
-    where
-        F: FnMut() -> AttemptResult<()>,
-    {
+    fn add_semantic(&mut self, context: SemanticModeContext<'_>) -> AttemptResult<bool> {
         let SemanticModeContext {
+            workspace,
             index,
             request,
+            options,
             query_plan,
             served_revision,
             generation,
             budget,
-            require_current_generation,
         } = context;
         let Some(semantic) = request.semantic.as_ref() else {
             self.record_semantic_failure(
@@ -1661,14 +1701,17 @@ impl Progress {
             return Ok(true);
         };
         let run = crate::semantic::rank(crate::semantic::RankContext {
+            workspace,
             index: &mut *index,
             request,
+            served_revision,
             query_text: query_plan.effective_query,
             allowed_docs: query_plan.allowed_docs,
             semantic,
+            chunk_overlap_bytes: options.chunk_overlap_bytes.unwrap_or(0),
+            shard_search: options.shard_search.unwrap_or_default(),
             generation,
             budget: &mut *budget,
-            require_current_generation,
         })?;
         self.record_semantic_run(index, served_revision, budget, run)
     }
@@ -1680,6 +1723,7 @@ impl Progress {
         budget: &mut WorkBudget,
         run: crate::semantic::ModeRun,
     ) -> AttemptResult<bool> {
+        self.shard_diagnostics = run.shard_diagnostics;
         let needs_lexical_fallback = matches!(
             run.status,
             crate::model::ModeStatus::Unavailable
@@ -1995,6 +2039,8 @@ struct CompletionContext<'a> {
     generation: u64,
     query_budget: &'a crate::budget::QueryBudgetMetadata,
     temporal_plan: &'a crate::temporal::TemporalPlan,
+    shard: Option<&'a crate::shards::ShardDiagnostics>,
+    rerank: Option<&'a crate::rerank::RerankDiagnostics>,
 }
 
 fn finish_response(
@@ -2010,6 +2056,8 @@ fn finish_response(
         generation,
         query_budget,
         temporal_plan,
+        shard,
+        rerank,
     } = context;
     let mut execution = progress.execution;
     let Progress {
@@ -2053,6 +2101,29 @@ fn finish_response(
         index_versions.insert(
             "temporal-planner".to_owned(),
             temporal_plan.explanation.clone(),
+        );
+    }
+    if let Some(shard_diag) = shard {
+        index_versions.insert(
+            "vector-shard".to_owned(),
+            format!(
+                "{}:{}:rescore-{}",
+                crate::shards::VECTOR_SHARD_INDEX_VERSION,
+                shard_diag.quantization.name(),
+                shard_diag.rescore_top_m
+            ),
+        );
+    }
+    if let Some(rerank_diag) = rerank {
+        index_versions.insert(
+            "reranker".to_owned(),
+            format!(
+                "{}:{}:{}:{}",
+                crate::rerank::RERANKER_CONTRACT_VERSION,
+                rerank_diag.identity.model_id,
+                rerank_diag.identity_digest,
+                rerank_diag.status.name()
+            ),
         );
     }
     crate::model::Response {

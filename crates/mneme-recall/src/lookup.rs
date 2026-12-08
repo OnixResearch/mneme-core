@@ -262,6 +262,7 @@ impl IndexBuild {
         );
         self.documents.push(document(IndexedDocumentInput {
             id: format!("entity:{}", record.record_id),
+            scope: record.scope.clone(),
             kind: crate::model::ContentKind::TypedField,
             text: body,
             normalized: None,
@@ -324,6 +325,7 @@ impl IndexBuild {
         );
         self.documents.push(document(IndexedDocumentInput {
             id: format!("episode:{}", record.record_id),
+            scope: record.scope.clone(),
             kind: crate::model::ContentKind::EpisodeSummary,
             text: body,
             normalized: None,
@@ -454,6 +456,7 @@ impl IndexBuild {
         let pin = mneme_core::SourcePin::new(record.record_id, record.revision_id);
         let content = IndexedDocumentInput {
             id: format!("source:{}:{}", record.record_id, record.revision_id),
+            scope: record.scope.clone(),
             kind: crate::model::ContentKind::SourceExcerpt,
             text: body,
             normalized,
@@ -494,6 +497,7 @@ impl IndexBuild {
         );
         self.documents.push(document(IndexedDocumentInput {
             id: format!("source-path:{}:{}", record.record_id, record.revision_id),
+            scope: record.scope.clone(),
             kind: crate::model::ContentKind::TypedField,
             text: path.to_owned(),
             normalized: None,
@@ -549,6 +553,7 @@ impl IndexBuild {
         );
         self.documents.push(document(IndexedDocumentInput {
             id: format!("assertion:{}", assertion.record.record_id),
+            scope: assertion.record.scope.clone(),
             kind: crate::model::ContentKind::Claim,
             text: body,
             normalized: None,
@@ -1340,6 +1345,7 @@ fn is_prose_code_symbol(raw: &str, subparts: &[&str]) -> bool {
 
 struct IndexedDocumentInput {
     id: String,
+    scope: mneme_core::ScopeId,
     kind: crate::model::ContentKind,
     text: String,
     normalized: Option<String>,
@@ -1361,6 +1367,7 @@ struct IndexedDocumentInput {
 fn document(input: IndexedDocumentInput) -> crate::model::IndexedDocument {
     let IndexedDocumentInput {
         id,
+        scope,
         kind,
         text,
         normalized,
@@ -1387,6 +1394,7 @@ fn document(input: IndexedDocumentInput) -> crate::model::IndexedDocument {
         .sqrt();
     crate::model::IndexedDocument {
         id,
+        scope,
         kind,
         text,
         normalized,

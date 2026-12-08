@@ -967,6 +967,8 @@ mod tests {
     ) -> crate::model::IndexedDocument {
         crate::model::IndexedDocument {
             id: id.to_owned(),
+            scope: mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "test")
+                .expect("test scope"),
             kind: crate::model::ContentKind::Claim,
             text: id.to_owned(),
             normalized: id.to_owned(),

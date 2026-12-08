@@ -8,10 +8,12 @@
 /// Version for exact semantic vectors and cosine ranking.
 pub const SEMANTIC_INDEX_VERSION: &str = "mneme-semantic-exact-cosine-v1";
 
-const MAX_SEMANTIC_CHUNKS: usize = 512;
-const MAX_SEMANTIC_BATCH_ITEMS: usize = 16;
+const MAX_SEMANTIC_CHUNKS: usize = crate::shards::MAX_SHARD_CHUNKS as usize;
+const DEFAULT_NOMIC_MAX_CHUNKS: usize = 16_384;
+const DEFAULT_NOMIC_BATCH_ITEMS: usize = 16;
+const MAX_SEMANTIC_BATCH_ITEMS: usize = 256;
 const MAX_SEMANTIC_QUERY_BYTES: usize = 4096;
-const MAX_SEMANTIC_DIMENSIONS: usize = 4096;
+const MAX_SEMANTIC_DIMENSIONS: usize = crate::shards::MAX_SHARD_DIMENSIONS as usize;
 const MAX_SEMANTIC_RAW_FLOAT_VALUES: usize = MAX_SEMANTIC_CHUNKS * MAX_SEMANTIC_DIMENSIONS;
 const INPUT_TEMPLATE: &str = "mneme-openai-embeddings-input-v1:model,input[],encoding_format=float";
 const OUTPUT_SCHEMA: &str = "mneme-openai-embeddings-output-v1:model,data[index,embedding][]";
@@ -111,9 +113,9 @@ impl EmbeddingSettings {
             chunking_version: "mneme-utf8-byte-chunks-no-overlap-v1".to_owned(),
             chunk_bytes: 1024,
             max_query_bytes: 1024,
-            max_chunks: MAX_SEMANTIC_CHUNKS,
-            max_raw_float_values: MAX_SEMANTIC_CHUNKS * 768,
-            max_batch_items: MAX_SEMANTIC_BATCH_ITEMS,
+            max_chunks: DEFAULT_NOMIC_MAX_CHUNKS,
+            max_raw_float_values: DEFAULT_NOMIC_MAX_CHUNKS * 768,
+            max_batch_items: DEFAULT_NOMIC_BATCH_ITEMS,
             pooling: EmbeddingPooling::Mean,
             dimensions: 768,
             normalization: EmbeddingNormalization::L2,
@@ -291,24 +293,34 @@ impl SemanticRequest {
     }
 }
 
-/// Cached document vector and its exact candidate/chunk source binding.
-#[derive(Clone, Debug)]
-pub(crate) struct Chunk {
-    pub candidate_id: String,
-    pub source_binding: String,
-    pub chunk_ordinal: usize,
-    pub byte_start: usize,
-    pub byte_end: usize,
-    pub vector: Vec<f64>,
-}
-
-/// One model-bound semantic index stored only inside `CachedIndex` memory.
+/// One model-bound semantic index holding strictly scope-partitioned quantized shards.
 #[derive(Clone, Debug)]
 pub(crate) struct Index {
     pub context_digest: String,
     pub configuration_digest: String,
-    pub chunks: Vec<Chunk>,
+    pub overlap_bytes: u32,
+    pub shards: Vec<crate::shards::ScopeVectorShard>,
     pub coverage: crate::model::IndexCoverage,
+}
+
+impl Index {
+    fn total_chunks(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.chunks.len())
+            .fold(0_usize, usize::saturating_add)
+    }
+
+    fn shard_hashes(&self) -> Vec<String> {
+        self.shards
+            .iter()
+            .map(|shard| {
+                let digest =
+                    mneme_core::HashAlgorithm::Blake3.hash_bytes(shard.header.scope.as_bytes());
+                format_blake3_hex(&digest)
+            })
+            .collect()
+    }
 }
 
 /// Result of one semantic-mode attempt, including explicit failure and receipts.
@@ -318,21 +330,24 @@ pub(crate) struct ModeRun {
     pub coverage: crate::model::IndexCoverage,
     pub ranking: Vec<(String, f64)>,
     pub observation: Option<crate::model::SemanticObservation>,
+    pub shard_diagnostics: Option<crate::shards::ShardDiagnostics>,
     pub reason: Option<String>,
     pub execution: Option<crate::model::Execution>,
 }
 
-struct PendingChunk<'a> {
+struct PendingChunk {
     candidate_id: String,
+    parent_id: String,
+    section_path: String,
     source_binding: String,
-    chunk_ordinal: usize,
-    byte_start: usize,
-    byte_end: usize,
-    text: &'a str,
+    chunk_ordinal: u32,
+    byte_start: u32,
+    byte_end: u32,
+    text: String,
     vector: Option<Vec<f64>>,
 }
 
-fn assign_vectors(chunks: &mut [PendingChunk<'_>], vectors: Vec<Vec<f64>>) -> Result<(), String> {
+fn assign_vectors(chunks: &mut [PendingChunk], vectors: Vec<Vec<f64>>) -> Result<(), String> {
     if chunks.len() != vectors.len() {
         return Err("embedding output count changed after validation".to_owned());
     }
@@ -431,58 +446,95 @@ fn add_usage(
     }
 }
 
-/// Build/reuse the document index, embed this query, and rank exact cosine matches.
-pub(crate) struct RankContext<'a, F> {
+#[derive(Clone, Copy)]
+enum CacheHit {
+    Hit,
+    Miss,
+}
+
+impl CacheHit {
+    const fn is_hit(self) -> bool {
+        matches!(self, CacheHit::Hit)
+    }
+}
+
+/// Build/reuse per-scope quantized vector shards, embed this query, and rank matches.
+pub(crate) struct RankContext<'a> {
+    pub(crate) workspace: &'a mut mneme_store::Workspace,
     pub(crate) index: &'a mut crate::model::CachedIndex,
     pub(crate) request: &'a crate::model::Request,
+    pub(crate) served_revision: mneme_core::WorkspaceRevisionId,
     pub(crate) query_text: &'a str,
     pub(crate) allowed_docs: Option<&'a [usize]>,
     pub(crate) semantic: &'a SemanticRequest,
+    pub(crate) chunk_overlap_bytes: u32,
+    pub(crate) shard_search: crate::shards::ShardSearchConfig,
     pub(crate) generation: u64,
     pub(crate) budget: &'a mut crate::engine::WorkBudget,
-    pub(crate) require_current_generation: F,
 }
 
-pub(crate) fn rank<F>(context: RankContext<'_, F>) -> Result<ModeRun, crate::engine::AttemptFailure>
-where
-    F: FnMut() -> Result<(), crate::engine::AttemptFailure>,
-{
+fn require_generation_live(
+    workspace: &mneme_store::Workspace,
+    pinned: u64,
+) -> Result<(), crate::engine::AttemptFailure> {
+    let current = workspace.eligibility_generation()?;
+    if current != pinned {
+        return Err(crate::failure::QueryError::BarrierAdvanced { pinned, current }.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn rank(context: RankContext<'_>) -> Result<ModeRun, crate::engine::AttemptFailure> {
     let RankContext {
+        workspace,
         index,
         request,
+        served_revision,
         query_text,
         allowed_docs,
         semantic,
+        chunk_overlap_bytes,
+        shard_search,
         generation,
         budget,
-        mut require_current_generation,
     } = context;
     let configuration_digest = semantic.configuration_digest();
     let index_version = format!("{SEMANTIC_INDEX_VERSION}:{configuration_digest}");
-    if let Some(failure) = preflight(index, query_text, semantic, &index_version) {
+    if let Some(failure) = preflight(
+        index,
+        query_text,
+        semantic,
+        chunk_overlap_bytes,
+        &index_version,
+    ) {
         return Ok(failure);
     }
-    let context_digest = context_digest(request, generation);
+    let context_digest = context_digest(request, generation, chunk_overlap_bytes);
     let identity = IndexIdentity {
         context: &context_digest,
         configuration: &configuration_digest,
         version: &index_version,
+        revision: served_revision,
+        generation,
+        overlap_bytes: chunk_overlap_bytes,
     };
     let reused = reuse_index(
+        workspace,
         index,
         IndexReuseContext {
             request,
             semantic,
             identity,
+            shard_search,
             budget: &mut *budget,
-            require_current_generation: &mut require_current_generation,
         },
     )?;
     if let Some(failure) = reused.failure {
         return Ok(failure);
     }
-    let is_cache_hit = reused.is_cache_hit;
+    let cache_hit = reused.cache_hit;
     let document_accumulator = reused.document_accumulator;
+    let shard_diagnostics = reused.shard_diagnostics;
     let allowed_ids: Option<std::collections::BTreeSet<&str>> = allowed_docs.map(|indices| {
         indices
             .iter()
@@ -494,10 +546,11 @@ where
             index,
             semantic,
             &index_version,
-            is_cache_hit,
+            cache_hit,
             document_accumulator.snapshot(),
         ));
     };
+    let mut require_gen = || require_generation_live(workspace, generation);
     rank_cached_index(
         semantic_index,
         CachedRankContext {
@@ -505,15 +558,12 @@ where
             query_text,
             allowed_ids: allowed_ids.as_ref(),
             semantic,
+            shard_search,
             index_version: &index_version,
-            observed: observation(
-                semantic,
-                is_cache_hit,
-                document_accumulator.snapshot(),
-                None,
-            ),
+            observed: observation(semantic, cache_hit, document_accumulator.snapshot(), None),
+            shard_diagnostics,
             budget,
-            require_current_generation: &mut require_current_generation,
+            require_current_generation: &mut require_gen,
         },
     )
 }
@@ -522,7 +572,7 @@ fn missing_index_run(
     index: &crate::model::CachedIndex,
     semantic: &SemanticRequest,
     index_version: &str,
-    is_cache_hit: bool,
+    cache_hit: CacheHit,
     document_build: Option<crate::model::InvocationObservation>,
 ) -> ModeRun {
     let reason = "semantic cache was not built".to_owned();
@@ -532,83 +582,112 @@ fn missing_index_run(
         FailureDetails {
             index_version: Some(index_version.to_owned()),
             coverage: crate::model::IndexCoverage::incomplete(0, index.documents.len(), reason),
-            observation: Some(observation(semantic, is_cache_hit, document_build, None)),
+            observation: Some(observation(semantic, cache_hit, document_build, None)),
             execution: Some(crate::model::Execution::Failed),
         },
     )
 }
 
-struct IndexReuseContext<'a, F> {
+struct IndexReuseContext<'a> {
     request: &'a crate::model::Request,
     semantic: &'a SemanticRequest,
     identity: IndexIdentity<'a>,
+    shard_search: crate::shards::ShardSearchConfig,
     budget: &'a mut crate::engine::WorkBudget,
-    require_current_generation: &'a mut F,
 }
 
 struct IndexReuse {
-    is_cache_hit: bool,
+    cache_hit: CacheHit,
     document_accumulator: InvocationAccumulator,
+    shard_diagnostics: Option<crate::shards::ShardDiagnostics>,
     failure: Option<ModeRun>,
 }
 
-fn reuse_index<F>(
+fn reuse_index(
+    workspace: &mut mneme_store::Workspace,
     index: &mut crate::model::CachedIndex,
-    context: IndexReuseContext<'_, F>,
-) -> Result<IndexReuse, crate::engine::AttemptFailure>
-where
-    F: FnMut() -> Result<(), crate::engine::AttemptFailure>,
-{
+    context: IndexReuseContext<'_>,
+) -> Result<IndexReuse, crate::engine::AttemptFailure> {
     let IndexReuseContext {
         request,
         semantic,
         identity,
+        shard_search,
         budget,
-        require_current_generation,
     } = context;
-    let is_cache_hit = index.semantic.as_ref().is_some_and(|cached| {
+    let is_memory_hit = index.semantic.as_ref().is_some_and(|cached| {
         cached.configuration_digest == identity.configuration
             && cached.context_digest == identity.context
+            && cached.overlap_bytes == identity.overlap_bytes
             && cache_is_source_bound(cached, index, identity.context, &semantic.settings)
     });
     let mut document_accumulator = InvocationAccumulator::default();
-    if !is_cache_hit {
-        let build = build_index(
-            index,
-            IndexBuildContext {
-                request,
-                semantic,
-                identity,
-                budget: &mut *budget,
-                accumulator: &mut document_accumulator,
-                require_current_generation: &mut *require_current_generation,
-            },
-        )?;
-        match build {
-            BuildOutcome::Ready(built) => {
-                require_current_generation()?;
-                index.semantic = Some(built);
+    if is_memory_hit {
+        let shard_diagnostics = index.semantic.as_ref().map(|cached| {
+            let total_chunks = cached
+                .total_chunks()
+                .min(crate::shards::MAX_SHARD_CHUNKS as usize)
+                as u32;
+            let scope_shards_touched = cached.shards.len().min(u32::MAX as usize) as u32;
+            crate::shards::ShardDiagnostics {
+                status: crate::shards::ShardStatus::Hit,
+                quantization: shard_search.mode,
+                rescore_top_m: shard_search.rescore_top_m,
+                chunk_count: total_chunks,
+                scope_shards_touched,
+                shard_hashes: cached.shard_hashes(),
+                purge_reason: None,
             }
-            BuildOutcome::Failed(failure) => {
-                return Ok(IndexReuse {
-                    is_cache_hit,
-                    document_accumulator,
-                    failure: Some(failure),
-                });
-            }
-        }
+        });
+        return Ok(IndexReuse {
+            cache_hit: CacheHit::Hit,
+            document_accumulator,
+            shard_diagnostics,
+            failure: None,
+        });
     }
-    Ok(IndexReuse {
-        is_cache_hit,
-        document_accumulator,
-        failure: None,
-    })
+
+    let build = build_or_load_scope_shards(
+        workspace,
+        index,
+        IndexBuildContext {
+            request,
+            semantic,
+            identity,
+            shard_search,
+            budget: &mut *budget,
+            accumulator: &mut document_accumulator,
+        },
+    )?;
+    match build {
+        BuildOutcome::Ready {
+            built,
+            cache_hit,
+            shard_diagnostics,
+        } => {
+            require_generation_live(workspace, identity.generation)?;
+            index.semantic = Some(built);
+            Ok(IndexReuse {
+                cache_hit,
+                document_accumulator,
+                shard_diagnostics: Some(shard_diagnostics),
+                failure: None,
+            })
+        }
+        BuildOutcome::Failed(failure) => Ok(IndexReuse {
+            cache_hit: CacheHit::Miss,
+            document_accumulator,
+            shard_diagnostics: None,
+            failure: Some(failure),
+        }),
+    }
 }
 
 fn preflight(
     index: &crate::model::CachedIndex,
     query_text: &str,
     semantic: &SemanticRequest,
+    chunk_overlap_bytes: u32,
     index_version: &str,
 ) -> Option<ModeRun> {
     if let Err(reason) = semantic.validate() {
@@ -616,6 +695,25 @@ fn preflight(
             index,
             index_version.to_owned(),
             reason,
+        ));
+    }
+    let chunk_bytes_u32 = match u32::try_from(semantic.settings.chunk_bytes) {
+        Ok(value) => value,
+        Err(_) => {
+            return Some(unavailable_before_invocation(
+                index,
+                index_version.to_owned(),
+                "semantic chunk_bytes exceeds u32 bound".to_owned(),
+            ));
+        }
+    };
+    if chunk_overlap_bytes >= chunk_bytes_u32 {
+        return Some(unavailable_before_invocation(
+            index,
+            index_version.to_owned(),
+            format!(
+                "chunk_overlap_bytes {chunk_overlap_bytes} must be strictly less than chunk_bytes {chunk_bytes_u32}"
+            ),
         ));
     }
     if query_text.trim().is_empty() {
@@ -659,7 +757,11 @@ fn unavailable_before_invocation(
 // Transient stack result: boxing a failed observation would allocate on every refusal.
 #[allow(clippy::large_enum_variant)]
 enum BuildOutcome {
-    Ready(Index),
+    Ready {
+        built: Index,
+        cache_hit: CacheHit,
+        shard_diagnostics: crate::shards::ShardDiagnostics,
+    },
     Failed(ModeRun),
 }
 
@@ -668,15 +770,18 @@ struct IndexIdentity<'a> {
     context: &'a str,
     configuration: &'a str,
     version: &'a str,
+    revision: mneme_core::WorkspaceRevisionId,
+    generation: u64,
+    overlap_bytes: u32,
 }
 
-struct IndexBuildContext<'a, F> {
+struct IndexBuildContext<'a> {
     request: &'a crate::model::Request,
     semantic: &'a SemanticRequest,
     identity: IndexIdentity<'a>,
+    shard_search: crate::shards::ShardSearchConfig,
     budget: &'a mut crate::engine::WorkBudget,
     accumulator: &'a mut InvocationAccumulator,
-    require_current_generation: &'a mut F,
 }
 
 struct IndexFailureDetails {
@@ -713,24 +818,101 @@ fn failed_index_build(
     ))
 }
 
-fn build_index<F>(
+fn build_or_load_scope_shards(
+    workspace: &mut mneme_store::Workspace,
     index: &crate::model::CachedIndex,
-    context: IndexBuildContext<'_, F>,
-) -> Result<BuildOutcome, crate::engine::AttemptFailure>
-where
-    F: FnMut() -> Result<(), crate::engine::AttemptFailure>,
-{
+    context: IndexBuildContext<'_>,
+) -> Result<BuildOutcome, crate::engine::AttemptFailure> {
     let IndexBuildContext {
         request,
         semantic,
         identity,
+        shard_search,
         budget,
         accumulator,
-        require_current_generation,
     } = context;
-    let (mut chunks, coverage) =
-        match prepare_chunks(index, identity.context, &semantic.settings, budget) {
-            Ok(prepared) => prepared,
+
+    let mut docs_by_scope: std::collections::BTreeMap<
+        mneme_core::ScopeId,
+        Vec<&crate::model::IndexedDocument>,
+    > = std::collections::BTreeMap::new();
+    docs_by_scope.entry(request.scope.clone()).or_default();
+    for document in &index.documents {
+        docs_by_scope
+            .entry(document.scope.clone())
+            .or_default()
+            .push(document);
+    }
+
+    let dimensions_u32 = u32::try_from(semantic.settings.dimensions).map_err(|_| {
+        crate::engine::AttemptFailure::Error(crate::failure::QueryError::InvalidRequest(
+            "semantic dimensions exceed u32 bound".to_owned(),
+        ))
+    })?;
+    let mut shards = Vec::with_capacity(docs_by_scope.len());
+    let mut shard_hashes = Vec::with_capacity(docs_by_scope.len());
+    let mut total_chunks = 0_usize;
+    let mut documents_indexed = 0_usize;
+    let mut documents_skipped = 0_usize;
+    let mut all_disk_hits = true;
+    let mut any_purged = false;
+    let mut any_ephemeral = false;
+    let mut purge_reasons = Vec::new();
+
+    for (scope, scope_docs) in docs_by_scope {
+        budget.charge(1)?;
+        require_generation_live(workspace, identity.generation)?;
+        shard_hashes.push(crate::shards::scope_shard_hash(&scope));
+
+        let non_empty_count = scope_docs.iter().filter(|doc| !doc.text.is_empty()).count();
+        let empty_count = scope_docs.len().saturating_sub(non_empty_count);
+        documents_indexed = documents_indexed.saturating_add(non_empty_count);
+        documents_skipped = documents_skipped.saturating_add(empty_count);
+
+        let fence = crate::shards::ShardFence {
+            scope: scope.clone(),
+            revision: identity.revision,
+            erasure_generation: identity.generation,
+            embedder_identity: identity.configuration.to_owned(),
+            context_digest: identity.context.to_owned(),
+        };
+
+        let loaded = crate::shards::load_scope_shard(workspace, &fence)
+            .map_err(|error| map_shard_store_error(workspace, error, identity.generation))?;
+        match loaded {
+            crate::shards::ShardLoadOutcome::Hit(shard) => {
+                if shard_is_source_bound(
+                    &shard,
+                    &scope_docs,
+                    identity.context,
+                    &semantic.settings,
+                    identity.overlap_bytes,
+                ) {
+                    total_chunks = total_chunks.saturating_add(shard.chunks.len());
+                    shards.push(shard);
+                    continue;
+                }
+                let _ = crate::shards::purge_scope_shard(workspace.root(), &scope);
+                any_purged = true;
+                purge_reasons.push("persisted shard failed source-binding verification".to_owned());
+            }
+            crate::shards::ShardLoadOutcome::Purged { reason } => {
+                any_purged = true;
+                purge_reasons.push(reason);
+            }
+            crate::shards::ShardLoadOutcome::Missing => {}
+        }
+
+        all_disk_hits = false;
+        let mut pending = match prepare_scope_chunks(
+            &scope_docs,
+            identity.context,
+            &semantic.settings,
+            identity.overlap_bytes,
+            total_chunks,
+            budget,
+        ) {
+            Ok(chunks) => chunks,
             Err(PrepareFailure::Stop(stop)) => {
                 return Err(crate::engine::AttemptFailure::Stop(stop));
             }
@@ -747,32 +929,214 @@ where
                 ));
             }
         };
-    if !chunks.is_empty()
-        && let Some(failure) = embed_index_chunks(
-            &mut chunks,
-            IndexEmbeddingContext {
-                semantic,
-                request,
-                budget: &mut *budget,
-                accumulator: &mut *accumulator,
-                require_current_generation: &mut *require_current_generation,
-            },
-        )?
-    {
-        return Ok(failed_index_build(index, identity.version, failure));
+
+        if !pending.is_empty() {
+            let mut require_gen = || require_generation_live(workspace, identity.generation);
+            if let Some(failure) = embed_index_chunks(
+                &mut pending,
+                IndexEmbeddingContext {
+                    semantic,
+                    request,
+                    budget: &mut *budget,
+                    accumulator: &mut *accumulator,
+                    require_current_generation: &mut require_gen,
+                },
+            )? {
+                return Ok(failed_index_build(index, identity.version, failure));
+            }
+        }
+
+        budget.check()?;
+        require_generation_live(workspace, identity.generation)?;
+
+        let mut chunk_inputs = Vec::with_capacity(pending.len());
+        for chunk in pending {
+            let Some(vector_f64) = chunk.vector else {
+                continue;
+            };
+            let vector_f32 = match crate::shards::validate_and_normalize_f64_to_f32(&vector_f64) {
+                Ok(vec_f32) => vec_f32,
+                Err(error) => {
+                    return Ok(failed_index_build(
+                        index,
+                        identity.version,
+                        IndexFailureDetails {
+                            status: crate::model::ModeStatus::Failed,
+                            reason: error.to_string(),
+                            observation: Some(observation(
+                                semantic,
+                                CacheHit::Miss,
+                                accumulator.snapshot(),
+                                None,
+                            )),
+                            execution: crate::model::Execution::Partial,
+                        },
+                    ));
+                }
+            };
+            chunk_inputs.push(crate::shards::VectorChunkInput {
+                record_id: chunk.candidate_id,
+                parent_id: chunk.parent_id,
+                section_path: chunk.section_path,
+                source_binding: chunk.source_binding,
+                chunk_index: chunk.chunk_ordinal,
+                byte_start: chunk.byte_start,
+                byte_end: chunk.byte_end,
+                vector: vector_f32,
+            });
+        }
+
+        let shard = match crate::shards::ScopeVectorShard::build(
+            &fence,
+            dimensions_u32,
+            crate::shards::Float32Retention::Retain,
+            chunk_inputs,
+        ) {
+            Ok(shard) => shard,
+            Err(error) => {
+                return Ok(failed_index_build(
+                    index,
+                    identity.version,
+                    IndexFailureDetails {
+                        status: crate::model::ModeStatus::Failed,
+                        reason: error.to_string(),
+                        observation: Some(observation(
+                            semantic,
+                            CacheHit::Miss,
+                            accumulator.snapshot(),
+                            None,
+                        )),
+                        execution: crate::model::Execution::Partial,
+                    },
+                ));
+            }
+        };
+
+        if let Err(error) = crate::shards::save_scope_shard(workspace, &scope, &shard) {
+            match error {
+                crate::shards::ShardError::Store(store_error) => {
+                    match store_error {
+                        mneme_store::Failure::BarrierAdvanced { pinned, current } => {
+                            return Err(crate::failure::QueryError::BarrierAdvanced {
+                                pinned,
+                                current,
+                            }
+                            .into());
+                        }
+                        mneme_store::Failure::Sqlite(_) | mneme_store::Failure::Io { .. } => {
+                            // Read-only or non-writable workspace handles keep the verified
+                            // shard in memory for this attempt without silently registering
+                            // stale state.
+                            any_ephemeral = true;
+                        }
+                        other => {
+                            return Err(crate::engine::barrier_failure(
+                                workspace,
+                                other,
+                                identity.generation,
+                            )
+                            .into());
+                        }
+                    }
+                }
+                crate::shards::ShardError::Io(_) => {
+                    any_ephemeral = true;
+                }
+                other => {
+                    return Ok(failed_index_build(
+                        index,
+                        identity.version,
+                        IndexFailureDetails {
+                            status: crate::model::ModeStatus::Failed,
+                            reason: other.to_string(),
+                            observation: Some(observation(
+                                semantic,
+                                CacheHit::Miss,
+                                accumulator.snapshot(),
+                                None,
+                            )),
+                            execution: crate::model::Execution::Partial,
+                        },
+                    ));
+                }
+            }
+        }
+
+        total_chunks = total_chunks.saturating_add(shard.chunks.len());
+        shards.push(shard);
     }
-    let semantic_index = finish_index_build(
-        chunks,
-        coverage,
-        identity,
-        budget,
-        require_current_generation,
-    )?;
-    Ok(BuildOutcome::Ready(semantic_index))
+
+    let skipped = documents_skipped.saturating_add(index.coverage.documents_skipped);
+    let coverage = if index.coverage.complete && documents_skipped == 0 {
+        crate::model::IndexCoverage::complete(documents_indexed)
+    } else {
+        let mut reasons = Vec::new();
+        if let Some(reason) = &index.coverage.reason {
+            reasons.push(reason.clone());
+        }
+        if documents_skipped > 0 {
+            reasons.push(format!(
+                "{documents_skipped} empty indexed documents could not be embedded"
+            ));
+        }
+        crate::model::IndexCoverage::incomplete(documents_indexed, skipped, reasons.join("; "))
+    };
+
+    let status = if all_disk_hits {
+        crate::shards::ShardStatus::Hit
+    } else if any_ephemeral {
+        crate::shards::ShardStatus::Ephemeral
+    } else if any_purged {
+        crate::shards::ShardStatus::PurgedAndRebuilt
+    } else {
+        crate::shards::ShardStatus::Built
+    };
+    let chunk_count_u32 = u32::try_from(total_chunks)
+        .map_err(|_| crate::engine::AttemptFailure::Stop(crate::engine::Stop::WorkLimit))?;
+    let shards_touched_u32 = u32::try_from(shards.len())
+        .map_err(|_| crate::engine::AttemptFailure::Stop(crate::engine::Stop::WorkLimit))?;
+    let shard_diagnostics = crate::shards::ShardDiagnostics {
+        status,
+        quantization: shard_search.mode,
+        rescore_top_m: shard_search.rescore_top_m,
+        chunk_count: chunk_count_u32,
+        scope_shards_touched: shards_touched_u32,
+        shard_hashes,
+        purge_reason: (!purge_reasons.is_empty()).then(|| purge_reasons.join("; ")),
+    };
+    let cache_hit = if all_disk_hits {
+        CacheHit::Hit
+    } else {
+        CacheHit::Miss
+    };
+    Ok(BuildOutcome::Ready {
+        built: Index {
+            context_digest: identity.context.to_owned(),
+            configuration_digest: identity.configuration.to_owned(),
+            overlap_bytes: identity.overlap_bytes,
+            shards,
+            coverage,
+        },
+        cache_hit,
+        shard_diagnostics,
+    })
+}
+
+fn map_shard_store_error(
+    workspace: &mneme_store::Workspace,
+    error: crate::shards::ShardError,
+    generation: u64,
+) -> crate::engine::AttemptFailure {
+    match error {
+        crate::shards::ShardError::Store(store_error) => {
+            crate::engine::barrier_failure(workspace, store_error, generation).into()
+        }
+        other => crate::failure::QueryError::InvalidRequest(other.to_string()).into(),
+    }
 }
 
 fn embed_index_chunks<F>(
-    chunks: &mut [PendingChunk<'_>],
+    chunks: &mut [PendingChunk],
     context: IndexEmbeddingContext<'_, F>,
 ) -> Result<Option<IndexFailureDetails>, crate::engine::AttemptFailure>
 where
@@ -802,7 +1166,12 @@ where
             return Ok(Some(IndexFailureDetails {
                 status,
                 reason,
-                observation: Some(observation(semantic, false, accumulator.snapshot(), None)),
+                observation: Some(observation(
+                    semantic,
+                    CacheHit::Miss,
+                    accumulator.snapshot(),
+                    None,
+                )),
                 execution,
             }));
         }
@@ -811,43 +1180,16 @@ where
         return Ok(Some(IndexFailureDetails {
             status: crate::model::ModeStatus::Failed,
             reason,
-            observation: Some(observation(semantic, false, accumulator.snapshot(), None)),
+            observation: Some(observation(
+                semantic,
+                CacheHit::Miss,
+                accumulator.snapshot(),
+                None,
+            )),
             execution: crate::model::Execution::Partial,
         }));
     }
     Ok(None)
-}
-
-fn finish_index_build<F>(
-    chunks: Vec<PendingChunk<'_>>,
-    coverage: crate::model::IndexCoverage,
-    identity: IndexIdentity<'_>,
-    budget: &mut crate::engine::WorkBudget,
-    require_current_generation: &mut F,
-) -> Result<Index, crate::engine::AttemptFailure>
-where
-    F: FnMut() -> Result<(), crate::engine::AttemptFailure>,
-{
-    budget.check()?;
-    require_current_generation()?;
-    Ok(Index {
-        context_digest: identity.context.to_owned(),
-        configuration_digest: identity.configuration.to_owned(),
-        chunks: chunks
-            .into_iter()
-            .filter_map(|chunk| {
-                chunk.vector.map(|vector| Chunk {
-                    candidate_id: chunk.candidate_id,
-                    source_binding: chunk.source_binding,
-                    chunk_ordinal: chunk.chunk_ordinal,
-                    byte_start: chunk.byte_start,
-                    byte_end: chunk.byte_end,
-                    vector,
-                })
-            })
-            .collect(),
-        coverage,
-    })
 }
 
 struct CachedRankContext<'a, F> {
@@ -855,8 +1197,10 @@ struct CachedRankContext<'a, F> {
     query_text: &'a str,
     allowed_ids: Option<&'a std::collections::BTreeSet<&'a str>>,
     semantic: &'a SemanticRequest,
+    shard_search: crate::shards::ShardSearchConfig,
     index_version: &'a str,
     observed: crate::model::SemanticObservation,
+    shard_diagnostics: Option<crate::shards::ShardDiagnostics>,
     budget: &'a mut crate::engine::WorkBudget,
     require_current_generation: &'a mut F,
 }
@@ -932,6 +1276,7 @@ fn empty_index_run(
     semantic_index: &Index,
     index_version: &str,
     observed: crate::model::SemanticObservation,
+    shard_diagnostics: Option<crate::shards::ShardDiagnostics>,
 ) -> ModeRun {
     let status = if semantic_index.coverage.complete {
         crate::model::ModeStatus::Used
@@ -946,6 +1291,7 @@ fn empty_index_run(
         coverage: semantic_index.coverage.clone(),
         ranking: Vec::new(),
         observation: Some(observed),
+        shard_diagnostics,
         reason: semantic_index.coverage.reason.clone(),
         execution,
     }
@@ -963,13 +1309,21 @@ where
         query_text,
         allowed_ids,
         semantic,
+        shard_search,
         index_version,
         observed,
+        shard_diagnostics,
         budget,
         require_current_generation,
     } = context;
-    if semantic_index.chunks.is_empty() {
-        return Ok(empty_index_run(semantic_index, index_version, observed));
+    let total_chunks = semantic_index.total_chunks();
+    if total_chunks == 0 {
+        return Ok(empty_index_run(
+            semantic_index,
+            index_version,
+            observed,
+            shard_diagnostics,
+        ));
     }
     let (query, observed) = match embed_rank_query(QueryEmbeddingContext {
         request,
@@ -984,20 +1338,52 @@ where
         QueryEmbeddingOutcome::Ready { query, observed } => (query, observed),
         QueryEmbeddingOutcome::Failed(failure) => return Ok(failure),
     };
-    let work = semantic_index
-        .chunks
-        .len()
-        .saturating_mul(semantic.settings.dimensions);
+    let work = total_chunks.saturating_mul(semantic.settings.dimensions);
     let work = u64::try_from(work)
         .map_err(|_| crate::engine::AttemptFailure::Stop(crate::engine::Stop::WorkLimit))?;
     if let Err(stop) = budget.charge(work) {
         return Err(crate::engine::AttemptFailure::Stop(stop));
     }
     require_current_generation()?;
-    let mut ranking = rank_candidates(&semantic_index.chunks, &query);
-    if let Some(allowed) = allowed_ids {
-        ranking.retain(|(id, _)| allowed.contains(id.as_str()));
+
+    let query_f32 = match crate::shards::validate_and_normalize_f64_to_f32(&query) {
+        Ok(vec_f32) => vec_f32,
+        Err(error) => {
+            return Ok(failed_run(
+                crate::model::ModeStatus::Failed,
+                error.to_string(),
+                FailureDetails {
+                    index_version: Some(index_version.to_owned()),
+                    coverage: semantic_index.coverage.clone(),
+                    observation: Some(observed),
+                    execution: Some(crate::model::Execution::Partial),
+                },
+            ));
+        }
+    };
+
+    let mut all_hits = Vec::new();
+    for shard in &semantic_index.shards {
+        let top_k = shard.header.chunk_count.max(1);
+        let hits = match shard.search_chunks(&query_f32, top_k, shard_search, allowed_ids) {
+            Ok(hits) => hits,
+            Err(error) => {
+                return Ok(failed_run(
+                    crate::model::ModeStatus::Failed,
+                    error.to_string(),
+                    FailureDetails {
+                        index_version: Some(index_version.to_owned()),
+                        coverage: semantic_index.coverage.clone(),
+                        observation: Some(observed),
+                        execution: Some(crate::model::Execution::Partial),
+                    },
+                ));
+            }
+        };
+        all_hits.extend(hits);
     }
+    let ranking = crate::shards::aggregate_chunk_hits_by_record(&all_hits);
+
     let status = if semantic_index.coverage.complete {
         crate::model::ModeStatus::Used
     } else {
@@ -1011,6 +1397,7 @@ where
         coverage: semantic_index.coverage.clone(),
         ranking,
         observation: Some(observed),
+        shard_diagnostics,
         reason: semantic_index.coverage.reason.clone(),
         execution,
     })
@@ -1018,14 +1405,14 @@ where
 
 fn observation(
     semantic: &SemanticRequest,
-    is_cache_hit: bool,
+    cache_hit: CacheHit,
     document_build: Option<crate::model::InvocationObservation>,
     query: Option<crate::model::InvocationObservation>,
 ) -> crate::model::SemanticObservation {
     crate::model::SemanticObservation {
         model_id: semantic.invocation.descriptor.model_id.clone(),
         configuration_digest: semantic.configuration_digest(),
-        cache_hit: is_cache_hit,
+        cache_hit: cache_hit.is_hit(),
         document_build,
         query,
     }
@@ -1049,6 +1436,7 @@ fn failed_run(
         coverage: details.coverage,
         ranking: Vec::new(),
         observation: details.observation,
+        shard_diagnostics: None,
         reason: Some(reason),
         execution: details.execution,
     }
@@ -1059,35 +1447,49 @@ enum PrepareFailure {
     Unavailable(String),
 }
 
-fn prepare_chunks<'a>(
-    index: &'a crate::model::CachedIndex,
+fn prepare_scope_chunks(
+    documents: &[&crate::model::IndexedDocument],
     context_digest: &str,
     settings: &EmbeddingSettings,
+    overlap_bytes: u32,
+    prior_total_chunks: usize,
     budget: &mut crate::engine::WorkBudget,
-) -> Result<(Vec<PendingChunk<'a>>, crate::model::IndexCoverage), PrepareFailure> {
-    let mut chunks = Vec::with_capacity(index.documents.len().min(settings.max_chunks));
-    let mut documents_indexed = 0_usize;
-    let mut documents_skipped = 0_usize;
-    for document in &index.documents {
+) -> Result<Vec<PendingChunk>, PrepareFailure> {
+    let chunk_bytes_u32 = u32::try_from(settings.chunk_bytes)
+        .map_err(|_| PrepareFailure::Unavailable("chunk_bytes exceeds u32 bound".to_owned()))?;
+    let max_chunks_u32 = u32::try_from(settings.max_chunks)
+        .map_err(|_| PrepareFailure::Unavailable("max_chunks exceeds u32 bound".to_owned()))?;
+    let chunking = crate::shards::ChunkingConfig {
+        chunk_bytes: chunk_bytes_u32,
+        overlap_bytes,
+        max_chunks: max_chunks_u32,
+    };
+    let mut chunks = Vec::with_capacity(documents.len().min(settings.max_chunks));
+    for document in documents {
         budget.charge(1).map_err(PrepareFailure::Stop)?;
         if document.text.is_empty() {
-            documents_skipped = documents_skipped.saturating_add(1);
             continue;
         }
-        documents_indexed = documents_indexed.saturating_add(1);
         let binding = source_binding(context_digest, document);
-        let mut start = 0_usize;
-        let mut ordinal = 0_usize;
-        while start < document.text.len() {
+        let hierarchical = crate::shards::chunk_document_hierarchical(
+            &document.id,
+            &document.id,
+            &document.field_path,
+            &document.text,
+            chunking,
+        )
+        .map_err(|error| PrepareFailure::Unavailable(error.to_string()))?;
+        for piece in hierarchical {
             budget.charge(1).map_err(PrepareFailure::Stop)?;
-            if chunks.len() >= settings.max_chunks {
+            let total_so_far = prior_total_chunks.saturating_add(chunks.len());
+            if total_so_far >= settings.max_chunks {
                 return Err(PrepareFailure::Unavailable(format!(
                     "authorized corpus exceeds the exact semantic bound of {} chunks",
                     settings.max_chunks
                 )));
             }
             if !within_raw_float_value_bound(
-                chunks.len(),
+                total_so_far,
                 settings.dimensions,
                 settings.max_raw_float_values,
             ) {
@@ -1096,42 +1498,23 @@ fn prepare_chunks<'a>(
                     settings.max_raw_float_values
                 )));
             }
-            let Some(end) = next_utf8_chunk_end(&document.text, start, settings.chunk_bytes) else {
-                return Err(PrepareFailure::Unavailable(
-                    "semantic chunking could not preserve a UTF-8 boundary".to_owned(),
-                ));
-            };
             chunks.push(PendingChunk {
-                candidate_id: document.id.clone(),
+                candidate_id: piece.record_id,
+                parent_id: piece.parent_id,
+                section_path: piece.section_path,
                 source_binding: binding.clone(),
-                chunk_ordinal: ordinal,
-                byte_start: start,
-                byte_end: end,
-                text: &document.text[start..end],
+                chunk_ordinal: piece.chunk_index,
+                byte_start: piece.byte_start,
+                byte_end: piece.byte_end,
+                text: piece.text,
                 vector: None,
             });
-            ordinal = ordinal.saturating_add(1);
-            start = end;
         }
     }
-    let skipped = documents_skipped.saturating_add(index.coverage.documents_skipped);
-    let coverage = if index.coverage.complete && documents_skipped == 0 {
-        crate::model::IndexCoverage::complete(documents_indexed)
-    } else {
-        let mut reasons = Vec::new();
-        if let Some(reason) = &index.coverage.reason {
-            reasons.push(reason.clone());
-        }
-        if documents_skipped > 0 {
-            reasons.push(format!(
-                "{documents_skipped} empty indexed documents could not be embedded"
-            ));
-        }
-        crate::model::IndexCoverage::incomplete(documents_indexed, skipped, reasons.join("; "))
-    };
-    Ok((chunks, coverage))
+    Ok(chunks)
 }
 
+#[cfg(test)]
 fn next_utf8_chunk_end(text: &str, start: usize, chunk_bytes: usize) -> Option<usize> {
     if start >= text.len() || chunk_bytes == 0 || !text.is_char_boundary(start) {
         return None;
@@ -1156,51 +1539,108 @@ fn cache_is_source_bound(
     context_digest: &str,
     settings: &EmbeddingSettings,
 ) -> bool {
-    if cached.chunks.len() > settings.max_chunks {
+    if cached.total_chunks() > settings.max_chunks {
         return false;
     }
-    let mut last_chunk =
-        std::collections::HashMap::<String, (usize, usize)>::with_capacity(cached.chunks.len());
-    let mut source_bindings =
-        std::collections::HashMap::<String, String>::with_capacity(cached.chunks.len());
-    for chunk in &cached.chunks {
-        if chunk.vector.len() != settings.dimensions {
+    let mut docs_by_scope: std::collections::BTreeMap<String, Vec<&crate::model::IndexedDocument>> =
+        std::collections::BTreeMap::new();
+    for document in &index.documents {
+        docs_by_scope
+            .entry(document.scope.to_string())
+            .or_default()
+            .push(document);
+    }
+    for shard in &cached.shards {
+        let scope_docs = docs_by_scope
+            .remove(&shard.header.scope)
+            .unwrap_or_default();
+        if !shard_is_source_bound(
+            shard,
+            &scope_docs,
+            context_digest,
+            settings,
+            cached.overlap_bytes,
+        ) {
             return false;
         }
-        let Some(document) = index.document(&chunk.candidate_id) else {
+    }
+    docs_by_scope
+        .values()
+        .all(|docs| docs.iter().all(|doc| doc.text.is_empty()))
+}
+
+fn shard_is_source_bound(
+    shard: &crate::shards::ScopeVectorShard,
+    scope_docs: &[&crate::model::IndexedDocument],
+    context_digest: &str,
+    settings: &EmbeddingSettings,
+    overlap_bytes: u32,
+) -> bool {
+    if shard.chunks.len() > settings.max_chunks {
+        return false;
+    }
+    if usize::try_from(shard.header.dimensions).ok() != Some(settings.dimensions) {
+        return false;
+    }
+    let docs_by_id: std::collections::HashMap<&str, &crate::model::IndexedDocument> = scope_docs
+        .iter()
+        .map(|doc| (doc.id.as_str(), *doc))
+        .collect();
+    let mut last_chunk =
+        std::collections::HashMap::<String, (u32, usize, usize)>::with_capacity(shard.chunks.len());
+    let mut source_bindings =
+        std::collections::HashMap::<String, String>::with_capacity(shard.chunks.len());
+    for chunk in &shard.chunks {
+        if chunk.int8_vector.len() != settings.dimensions {
+            return false;
+        }
+        let Some(&document) = docs_by_id.get(chunk.record_id.as_str()) else {
+            return false;
+        };
+        let Ok(byte_start) = usize::try_from(chunk.byte_start) else {
+            return false;
+        };
+        let Ok(byte_end) = usize::try_from(chunk.byte_end) else {
             return false;
         };
         let binding = source_bindings
-            .entry(chunk.candidate_id.clone())
+            .entry(chunk.record_id.clone())
             .or_insert_with(|| source_binding(context_digest, document));
         if chunk.source_binding != *binding
-            || chunk.byte_start >= chunk.byte_end
-            || chunk.byte_end > document.text.len()
-            || chunk.byte_end.saturating_sub(chunk.byte_start) > settings.chunk_bytes
-            || !document.text.is_char_boundary(chunk.byte_start)
-            || !document.text.is_char_boundary(chunk.byte_end)
+            || byte_start >= byte_end
+            || byte_end > document.text.len()
+            || byte_end.saturating_sub(byte_start) > settings.chunk_bytes
+            || !document.text.is_char_boundary(byte_start)
+            || !document.text.is_char_boundary(byte_end)
         {
             return false;
         }
-        match last_chunk.get(&chunk.candidate_id) {
-            Some((ordinal, byte_end))
-                if chunk.chunk_ordinal == ordinal.saturating_add(1)
-                    && chunk.byte_start == *byte_end => {}
-            Some(_) => return false,
-            None if chunk.chunk_ordinal == 0 && chunk.byte_start == 0 => {}
+        match last_chunk.get(&chunk.record_id) {
+            Some((ordinal, prev_start, prev_end)) => {
+                let is_sequential = chunk.chunk_index == ordinal.saturating_add(1);
+                let is_valid_step = if overlap_bytes == 0 {
+                    byte_start == *prev_end
+                } else {
+                    byte_start > *prev_start && byte_start <= *prev_end
+                };
+                if !is_sequential || !is_valid_step {
+                    return false;
+                }
+            }
+            None if chunk.chunk_index == 0 && byte_start == 0 => {}
             None => return false,
         }
         last_chunk.insert(
-            chunk.candidate_id.clone(),
-            (chunk.chunk_ordinal, chunk.byte_end),
+            chunk.record_id.clone(),
+            (chunk.chunk_index, byte_start, byte_end),
         );
     }
-    for document in &index.documents {
+    for document in scope_docs {
         if document.text.is_empty() {
             continue;
         }
         let is_complete = match last_chunk.get(&document.id) {
-            Some((_, byte_end)) => *byte_end == document.text.len(),
+            Some((_, _, byte_end)) => *byte_end == document.text.len(),
             None => false,
         };
         if !is_complete {
@@ -1219,7 +1659,7 @@ struct EmbeddingContext<'a, F> {
 }
 
 fn embed_documents<F>(
-    chunks: &[PendingChunk<'_>],
+    chunks: &[PendingChunk],
     context: EmbeddingContext<'_, F>,
 ) -> Result<Vec<Vec<f64>>, EmbeddingFailure>
 where
@@ -1588,11 +2028,7 @@ fn normalize_l2(vector: &mut [f64]) -> Result<(), String> {
     Ok(())
 }
 
-fn serialize_inputs(
-    model_id: &str,
-    rows: &[PendingChunk<'_>],
-    prefix: &str,
-) -> Result<Vec<u8>, ()> {
+fn serialize_inputs(model_id: &str, rows: &[PendingChunk], prefix: &str) -> Result<Vec<u8>, ()> {
     let inputs = rows
         .iter()
         .map(|row| format!("{prefix}{}", row.text))
@@ -1613,7 +2049,7 @@ fn serialize_body(model_id: &str, inputs: Vec<String>) -> Result<Vec<u8>, ()> {
     serde_json::to_vec(&request).map_err(|_| ())
 }
 
-fn context_digest(request: &crate::model::Request, generation: u64) -> String {
+fn context_digest(request: &crate::model::Request, generation: u64, overlap_bytes: u32) -> String {
     let access = match &request.access {
         mneme_memory::Access::Operator => mneme_core::Value::symbol("operator"),
         mneme_memory::Access::Scopes(scopes) => {
@@ -1621,7 +2057,7 @@ fn context_digest(request: &crate::model::Request, generation: u64) -> String {
         }
     };
     let identity = mneme_core::Value::record_named(
-        "mneme-recall-semantic-context-v1",
+        "mneme-recall-semantic-context-v2",
         vec![
             mneme_core::Value::string(request.actor.clone()),
             request.revision.to_value(),
@@ -1632,6 +2068,7 @@ fn context_digest(request: &crate::model::Request, generation: u64) -> String {
             mneme_core::Value::string(request.at.to_rfc3339()),
             mneme_core::Value::Boolean(request.include_disputed),
             mneme_core::Value::Boolean(request.include_hypothetical),
+            mneme_core::Value::integer(u64::from(overlap_bytes)),
         ],
     );
     format!(
@@ -1785,36 +2222,14 @@ fn source_binding(context: &str, document: &crate::model::IndexedDocument) -> St
     )
 }
 
-fn rank_candidates(chunks: &[Chunk], query: &[f64]) -> Vec<(String, f64)> {
-    let mut scores = std::collections::BTreeMap::<String, f64>::new();
-    for chunk in chunks {
-        let similarity = chunk
-            .vector
-            .iter()
-            .zip(query)
-            .map(|(document, query)| document * query)
-            .sum::<f64>()
-            .clamp(-1.0, 1.0);
-        if similarity <= 0.0 {
-            continue;
-        }
-        scores
-            .entry(chunk.candidate_id.clone())
-            .and_modify(|score| {
-                if similarity.total_cmp(score).is_gt() {
-                    *score = similarity;
-                }
-            })
-            .or_insert(similarity);
+fn format_blake3_hex(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        text.push(char::from(HEX[usize::from(byte >> 4)]));
+        text.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
-    let mut entries = scores.into_iter().collect::<Vec<_>>();
-    entries.sort_by(|left, right| {
-        right
-            .1
-            .total_cmp(&left.1)
-            .then_with(|| left.0.cmp(&right.0))
-    });
-    entries
+    text
 }
 
 fn hash_field(digest: &mut sha2::Sha256, field: &[u8]) {
@@ -1910,20 +2325,24 @@ mod tests {
         let mut chunks = vec![
             PendingChunk {
                 candidate_id: "claim:first".to_owned(),
+                parent_id: "claim:first".to_owned(),
+                section_path: "claim".to_owned(),
                 source_binding: "sha256:first".to_owned(),
                 chunk_ordinal: 0,
                 byte_start: 0,
-                byte_end: first.len(),
-                text: first,
+                byte_end: u32::try_from(first.len()).expect("len"),
+                text: first.to_owned(),
                 vector: None,
             },
             PendingChunk {
                 candidate_id: "episode:second".to_owned(),
+                parent_id: "episode:second".to_owned(),
+                section_path: "episode".to_owned(),
                 source_binding: "sha256:second".to_owned(),
                 chunk_ordinal: 1,
                 byte_start: 12,
-                byte_end: 12 + second.len(),
-                text: second,
+                byte_end: 12 + u32::try_from(second.len()).expect("len"),
+                text: second.to_owned(),
                 vector: None,
             },
         ];
@@ -2160,24 +2579,66 @@ mod tests {
 
     #[test]
     fn ties_are_stable_and_rankings_never_pad_short_or_empty_corpora() {
-        let chunk = |candidate_id: &str| Chunk {
-            candidate_id: candidate_id.to_owned(),
+        let fence = crate::shards::ShardFence {
+            scope: mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "fixture")
+                .expect("scope"),
+            revision: mneme_core::WorkspaceRevisionId::from_bytes([0x01; 16]),
+            erasure_generation: 0,
+            embedder_identity: "fixture".to_owned(),
+            context_digest: "ctx".to_owned(),
+        };
+        let chunk = |candidate_id: &str| crate::shards::VectorChunkInput {
+            record_id: candidate_id.to_owned(),
+            parent_id: candidate_id.to_owned(),
+            section_path: "root".to_owned(),
             source_binding: "sha256:fixture".to_owned(),
-            chunk_ordinal: 0,
+            chunk_index: 0,
             byte_start: 0,
             byte_end: 2,
             vector: vec![1.0, 0.0],
         };
-        let tied = rank_candidates(&[chunk("z"), chunk("a")], &[1.0, 0.0]);
+        let shard = crate::shards::ScopeVectorShard::build(
+            &fence,
+            2,
+            crate::shards::Float32Retention::Retain,
+            vec![chunk("z"), chunk("a")],
+        )
+        .expect("shard");
+        let tied = shard
+            .rank_records(
+                &[1.0, 0.0],
+                crate::shards::ShardSearchConfig::default(),
+                None,
+            )
+            .expect("rank");
         assert_eq!(tied.len(), 2);
-        assert_eq!(tied, vec![("a".to_owned(), 1.0), ("z".to_owned(), 1.0)]);
-        assert!(rank_candidates(&[], &[1.0, 0.0]).is_empty());
+        assert_eq!(tied[0].0, "a");
+        assert_eq!(tied[1].0, "z");
+        let empty_shard = crate::shards::ScopeVectorShard::build(
+            &fence,
+            2,
+            crate::shards::Float32Retention::Retain,
+            Vec::new(),
+        )
+        .expect("empty shard");
+        assert!(
+            empty_shard
+                .rank_records(
+                    &[1.0, 0.0],
+                    crate::shards::ShardSearchConfig::default(),
+                    None,
+                )
+                .expect("empty rank")
+                .is_empty()
+        );
     }
 
     #[test]
     fn source_bindings_change_with_context_candidate_and_exact_text() {
         let document = crate::model::IndexedDocument {
             id: "claim:fixture".to_owned(),
+            scope: mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "fixture")
+                .expect("scope"),
             kind: crate::model::ContentKind::Claim,
             text: "The fixture claim".to_owned(),
             normalized: "the fixture claim".to_owned(),

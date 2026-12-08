@@ -617,6 +617,14 @@ pub struct RecallOptions {
     /// [`crate::budget::DEFAULT_QUERY_BUDGET_BYTES`], clamped to
     /// `[1, crate::budget::HARD_MAX_QUERY_BYTES]`).
     pub query_budget_bytes: Option<u64>,
+    /// Optional UTF-8 byte overlap for deterministic hierarchical semantic chunking.
+    /// When `None`, defaults to `0` (non-overlapping chunks) for backwards compatibility.
+    pub chunk_overlap_bytes: Option<u32>,
+    /// Optional quantized vector shard scanning configuration (mode + f32 top-M rescore).
+    pub shard_search: Option<crate::shards::ShardSearchConfig>,
+    /// Optional bounded local cross-encoder / late-interaction reranker applied
+    /// strictly after scope authorization, erasure fencing, and temporal pushdown.
+    pub reranker: Option<crate::rerank::RerankerBinding>,
 }
 
 impl RecallOptions {
@@ -650,6 +658,25 @@ impl RecallOptions {
         self.query_budget_bytes = Some(bytes);
         self
     }
+
+    pub const fn with_chunk_overlap_bytes(mut self, overlap_bytes: u32) -> Self {
+        self.chunk_overlap_bytes = Some(overlap_bytes);
+        self
+    }
+
+    pub const fn with_shard_search(mut self, config: crate::shards::ShardSearchConfig) -> Self {
+        self.shard_search = Some(config);
+        self
+    }
+
+    pub fn with_reranker(
+        mut self,
+        reranker: std::sync::Arc<dyn crate::rerank::Reranker>,
+        config: crate::rerank::RerankerConfig,
+    ) -> Self {
+        self.reranker = Some(crate::rerank::RerankerBinding::new(reranker, config));
+        self
+    }
 }
 
 /// Inspectable planner, analyzer, and query-budget diagnostics for one recall.
@@ -660,6 +687,8 @@ pub struct RecallDiagnostics {
     pub temporal_plan: Option<crate::temporal::TemporalPlan>,
     pub temporal_nodes_visited: Option<u64>,
     pub temporal_filtered_docs: Option<u64>,
+    pub shard: Option<crate::shards::ShardDiagnostics>,
+    pub rerank: Option<crate::rerank::RerankDiagnostics>,
 }
 
 /// Recall response paired with structured planner and query-budget diagnostics.
@@ -942,6 +971,7 @@ fn count(value: usize) -> f64 {
 #[derive(Clone, Debug)]
 pub(crate) struct IndexedDocument {
     pub id: String,
+    pub scope: mneme_core::ScopeId,
     pub kind: ContentKind,
     pub text: String,
     pub normalized: String,
