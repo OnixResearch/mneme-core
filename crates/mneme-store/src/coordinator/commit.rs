@@ -79,6 +79,13 @@ pub(super) struct BranchMergeCommitGuard {
     pub(super) now_ns: i64,
 }
 
+/// Whether a locked branch-merge commit wrote a new parent revision or replayed
+/// an identical stored idempotency entry.
+pub(super) enum BranchMergeCommitResult {
+    Created(super::CommitOutcome),
+    Replayed(super::CommitOutcome),
+}
+
 struct SourceStageContext<'a> {
     scope: &'a mneme_core::ScopeId,
     new_records: &'a [mneme_core::RecordEnvelope],
@@ -148,7 +155,7 @@ impl super::Workspace {
         command: crate::requests::CommitCommand,
         fingerprint: Option<mneme_core::ContentDigest>,
         merge_guard: &BranchMergeCommitGuard,
-    ) -> crate::error::Result<super::CommitOutcome> {
+    ) -> crate::error::Result<BranchMergeCommitResult> {
         self.require_restore_suppression()?;
         super::validation::validate_command(&command)?;
         self.validate_retention_command(&command)?;
@@ -162,10 +169,11 @@ impl super::Workspace {
         let written =
             self.write_prepared_commit_with_branch(&command, &prepared, Some(merge_guard))?;
         match written {
-            super::CommitWrite::Existing(outcome) => Ok(outcome),
+            super::CommitWrite::Existing(outcome) => Ok(BranchMergeCommitResult::Replayed(outcome)),
             super::CommitWrite::New(intent_ids) => {
                 self.remember_committed_records(&prepared);
-                self.finish_new_commit(&command, &prepared, intent_ids)
+                let outcome = self.finish_new_commit(&command, &prepared, intent_ids)?;
+                Ok(BranchMergeCommitResult::Created(outcome))
             }
         }
     }

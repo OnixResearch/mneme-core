@@ -309,9 +309,11 @@ impl super::Workspace {
         load_branch_by_id(&db, branch_id)
     }
 
-    /// Look up one branch's metadata by name (across all scopes, ordered
-    /// deterministically). Prefer [`Workspace::branch_by_name_in_scope`] for
-    /// scope-isolated lookups.
+    /// Look up one branch's metadata by name across all scopes.
+    ///
+    /// Fails closed with [`crate::error::Failure::InvalidCommand`] if multiple
+    /// scopes have a branch with `name`. Prefer
+    /// [`Workspace::branch_by_name_in_scope`] for scope-isolated lookups.
     pub fn branch_by_name(
         &self,
         name: &str,
@@ -320,20 +322,26 @@ impl super::Workspace {
         if !super::table_exists(&db, "branches")? {
             return Ok(None);
         }
-        let row = db
-            .query_row(
-                "SELECT branch_id, name, scope, base_revision, base_sequence,
-                        base_eligibility_generation, head_sequence, created_at_ns,
-                        updated_at_ns, state
-                 FROM branches
-                 WHERE name = ?1
-                 ORDER BY created_at_ns, scope, branch_id
-                 LIMIT 1",
-                rusqlite::params![name],
-                raw_branch_row,
-            )
-            .optional()?;
-        row.map(RawBranchRow::into_metadata).transpose()
+        let mut statement = db.prepare(
+            "SELECT branch_id, name, scope, base_revision, base_sequence,
+                    base_eligibility_generation, head_sequence, created_at_ns,
+                    updated_at_ns, state
+             FROM branches
+             WHERE name = ?1
+             ORDER BY created_at_ns, scope, branch_id
+             LIMIT 2",
+        )?;
+        let rows = statement
+            .query_map(rusqlite::params![name], raw_branch_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut iter = rows.into_iter();
+        match (iter.next(), iter.next()) {
+            (None, _) => Ok(None),
+            (Some(row), None) => row.into_metadata().map(Some),
+            (Some(_), Some(_)) => Err(crate::error::Failure::InvalidCommand(format!(
+                "branch name {name:?} is ambiguous across scopes; use branch_by_name_in_scope"
+            ))),
+        }
     }
 
     /// Look up one branch's metadata by `(scope, name)`, strictly isolated to
@@ -790,7 +798,10 @@ impl super::Workspace {
                 expected_custody: custody_before,
                 now_ns: self.clock.now().nanos(),
             };
-            commit_outcome = self.commit_branch_merge_locked(command, None, &merge_guard)?;
+            commit_outcome = match self.commit_branch_merge_locked(command, None, &merge_guard)? {
+                super::commit::BranchMergeCommitResult::Created(outcome)
+                | super::commit::BranchMergeCommitResult::Replayed(outcome) => outcome,
+            };
         }
         remove_branch_directory(&self.root, branch_id)?;
         Ok(crate::branch::MergeOutcome::Merged(
@@ -828,18 +839,22 @@ impl super::Workspace {
         self.require_restore_suppression()?;
         let actor = actor.into();
         validate_merge_actor_and_key(&actor, idempotency_key.as_deref())?;
-        let commit_outcome;
-        let merged_record_count;
-        let disputed_pairs;
-        let policy;
+        let merged;
         {
             let _guard = self.shared_commit_lock()?;
             let branch = self.require_branch(branch_id)?;
             let fingerprint =
                 merge_resolutions_fingerprint(branch_id, branch.head_sequence, resolutions);
-            if let Some(ref explicit_key) = idempotency_key
-                && let Some(existing_commit) =
-                    self.replay_outcome(&actor, &branch.scope, explicit_key, &fingerprint)?
+            let effective_key = idempotency_key.unwrap_or_else(|| {
+                default_resolution_idempotency_key(
+                    branch_id,
+                    branch.head_sequence,
+                    resolutions,
+                    fingerprint,
+                )
+            });
+            if let Some(existing_commit) =
+                self.replay_outcome(&actor, &branch.scope, &effective_key, &fingerprint)?
             {
                 let replayed =
                     self.reconstruct_replayed_merge(branch_id, existing_commit, resolutions)?;
@@ -854,14 +869,6 @@ impl super::Workspace {
                     branch.state.as_str()
                 )));
             }
-            let effective_key = idempotency_key.unwrap_or_else(|| {
-                default_resolution_idempotency_key(
-                    branch_id,
-                    branch.head_sequence,
-                    resolutions,
-                    fingerprint,
-                )
-            });
             let base_snapshot = self.snapshot_at(branch.base_revision, None)?;
             let parent_snapshot = self.snapshot()?;
             let db = self.ledger()?;
@@ -903,14 +910,13 @@ impl super::Workspace {
                 &local_blobs,
                 &barriers,
             )?;
-            merged_record_count = u64::try_from(drafts.len())
+            let merged_record_count = u64::try_from(drafts.len())
                 .map_err(|_| crate::error::Failure::ValueOutOfRange("merged record count"))?;
-            policy = if !pairs.is_empty() || plan.has_mark_disputed {
+            let policy = if !pairs.is_empty() || plan.has_mark_disputed {
                 crate::branch::MergePolicy::MarkDisputed
             } else {
                 crate::branch::MergePolicy::FailOnConflict
             };
-            disputed_pairs = pairs;
             let command = crate::requests::CommitCommand {
                 base: parent_snapshot.revision,
                 actor,
@@ -929,19 +935,24 @@ impl super::Workspace {
                 expected_custody: custody_before,
                 now_ns: self.clock.now().nanos(),
             };
-            commit_outcome =
-                self.commit_branch_merge_locked(command, Some(fingerprint), &merge_guard)?;
+            merged =
+                match self.commit_branch_merge_locked(command, Some(fingerprint), &merge_guard)? {
+                    super::commit::BranchMergeCommitResult::Created(commit_outcome) => {
+                        crate::branch::MergedBranch {
+                            branch_id,
+                            commit: commit_outcome,
+                            policy,
+                            merged_record_count,
+                            disputed_pairs: pairs,
+                        }
+                    }
+                    super::commit::BranchMergeCommitResult::Replayed(existing_commit) => {
+                        self.reconstruct_replayed_merge(branch_id, existing_commit, resolutions)?
+                    }
+                };
         }
         remove_branch_directory(&self.root, branch_id)?;
-        Ok(crate::branch::MergeOutcome::Merged(
-            crate::branch::MergedBranch {
-                branch_id,
-                commit: commit_outcome,
-                policy,
-                merged_record_count,
-                disputed_pairs,
-            },
-        ))
+        Ok(crate::branch::MergeOutcome::Merged(merged))
     }
 
     fn reconstruct_replayed_merge(
@@ -2153,6 +2164,12 @@ fn build_mark_disputed_drafts(
                 branch_revision_id: branch_rev_id,
             });
         }
+        if drafts_by_id.contains_key(&parent_record.record_id) {
+            return Err(crate::error::Failure::InvalidCommand(format!(
+                "branch modifies parent assertion {} while a distinct branch assertion disputes it",
+                parent_record.record_id.to_hex()
+            )));
+        }
         drafts_by_id.insert(parent_record.record_id, draft);
     }
     Ok((drafts_by_id.into_values().collect(), disputed_pairs))
@@ -2629,6 +2646,10 @@ pub(super) fn migrate_branch_schema(
     let migration = (|| -> crate::error::Result<()> {
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !branches_has_global_name_unique(&transaction)? {
+            transaction.commit()?;
+            return Ok(());
+        }
         transaction.execute_batch(
             "CREATE TABLE branches_v2 (
                  branch_id BLOB PRIMARY KEY,
@@ -2691,10 +2712,10 @@ fn branches_has_global_name_unique(
         let escaped = index_name.replace('\'', "''");
         let pragma = format!("PRAGMA index_info('{escaped}')");
         let mut info_stmt = connection.prepare(&pragma)?;
-        let cols: Vec<String> = info_stmt
-            .query_map([], |row| row.get::<_, String>(2))?
+        let cols: Vec<Option<String>> = info_stmt
+            .query_map([], |row| row.get::<_, Option<String>>(2))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        if cols.len() == 1 && cols[0] == "name" {
+        if cols.len() == 1 && cols[0].as_deref() == Some("name") {
             return Ok(true);
         }
     }
@@ -3008,7 +3029,7 @@ fn build_resolved_merge_drafts(
         input.delta,
         &parent_by_id,
         &input.plan.keep_parent_branch_ids,
-    );
+    )?;
     let mut split_same_id: std::collections::BTreeMap<mneme_core::RecordId, mneme_core::RecordId> =
         std::collections::BTreeMap::new();
     for &record_id in &input.plan.same_id_disputed {
@@ -3128,6 +3149,12 @@ fn build_resolved_merge_drafts(
                 branch_revision_id: branch_rev_id,
             });
         }
+        if drafts_by_id.contains_key(&parent_record.record_id) {
+            return Err(crate::error::Failure::InvalidCommand(format!(
+                "branch modifies parent assertion {} while a distinct branch assertion disputes it",
+                parent_record.record_id.to_hex()
+            )));
+        }
         drafts_by_id.insert(parent_record.record_id, draft);
     }
     for (&parent_rec_id, replacing_ids) in &input.plan.parent_retractions {
@@ -3139,6 +3166,12 @@ fn build_resolved_merge_drafts(
                 record_scope: parent_record.scope.to_string(),
                 command_scope: input.branch.scope.to_string(),
             });
+        }
+        if drafts_by_id.contains_key(&parent_record.record_id) {
+            return Err(crate::error::Failure::InvalidCommand(format!(
+                "branch modifies parent assertion {} while a distinct branch assertion retracts it",
+                parent_record.record_id.to_hex()
+            )));
         }
         let decision_id = mneme_core::RecordId::from_bytes(crate::payload::random_bytes()?);
         let decision_revision_id =
@@ -3189,11 +3222,20 @@ fn compute_omitted_branch_ids(
     delta: &CollapsedDelta,
     parent_by_id: &std::collections::BTreeMap<mneme_core::RecordId, &mneme_core::RecordEnvelope>,
     initial_omitted: &std::collections::BTreeSet<mneme_core::RecordId>,
-) -> std::collections::BTreeSet<mneme_core::RecordId> {
+) -> crate::error::Result<std::collections::BTreeSet<mneme_core::RecordId>> {
     let mut omitted = initial_omitted.clone();
     if omitted.is_empty() {
-        return omitted;
+        return Ok(omitted);
     }
+    let mut omitted_branch_revs: std::collections::BTreeSet<(
+        mneme_core::RecordId,
+        mneme_core::RevisionId,
+    )> = delta
+        .all_revisions
+        .iter()
+        .filter(|rev| omitted.contains(&rev.record_id))
+        .map(|rev| (rev.record_id, rev.revision_id))
+        .collect();
     loop {
         let mut added = false;
         for record in delta.latest.values() {
@@ -3206,12 +3248,24 @@ fn compute_omitted_branch_ids(
                     && omitted.contains(&reference.target)
                     && !parent_by_id.contains_key(&reference.target)
             });
+            let pins_omitted_branch_rev = refs.iter().any(|reference| {
+                reference.target != record.record_id
+                    && reference
+                        .pinned_revision
+                        .is_some_and(|rev| omitted_branch_revs.contains(&(reference.target, rev)))
+            });
             let is_orphaned_branch_evidence = record.kind == mneme_core::RecordKind::Evidence
                 && refs.iter().any(|reference| {
                     reference.field == "assertion" && omitted.contains(&reference.target)
                 });
-            if references_missing_omitted || is_orphaned_branch_evidence {
+            if references_missing_omitted || pins_omitted_branch_rev || is_orphaned_branch_evidence
+            {
                 omitted.insert(record.record_id);
+                for rev in &delta.all_revisions {
+                    if rev.record_id == record.record_id {
+                        omitted_branch_revs.insert((rev.record_id, rev.revision_id));
+                    }
+                }
                 added = true;
             }
         }
@@ -3248,6 +3302,11 @@ fn compute_omitted_branch_ids(
                 && !referenced_by_kept.contains(&record.record_id)
             {
                 omitted.insert(record.record_id);
+                for rev in &delta.all_revisions {
+                    if rev.record_id == record.record_id {
+                        omitted_branch_revs.insert((rev.record_id, rev.revision_id));
+                    }
+                }
                 added = true;
             }
         }
@@ -3255,7 +3314,29 @@ fn compute_omitted_branch_ids(
             break;
         }
     }
-    omitted
+    for record in delta.latest.values() {
+        if omitted.contains(&record.record_id) || !parent_by_id.contains_key(&record.record_id) {
+            continue;
+        }
+        for reference in crate::branch::extract_record_references(record) {
+            if reference.target == record.record_id {
+                continue;
+            }
+            let targets_omitted_branch_only = omitted.contains(&reference.target)
+                && !parent_by_id.contains_key(&reference.target);
+            let pins_omitted_rev = reference
+                .pinned_revision
+                .is_some_and(|rev| omitted_branch_revs.contains(&(reference.target, rev)));
+            if targets_omitted_branch_only || pins_omitted_rev {
+                return Err(crate::error::Failure::InvalidCommand(format!(
+                    "branch edit to parent record {} references omitted branch record {}",
+                    record.record_id.to_hex(),
+                    reference.target.to_hex()
+                )));
+            }
+        }
+    }
+    Ok(omitted)
 }
 
 fn extract_disputed_pairs_from_record(
