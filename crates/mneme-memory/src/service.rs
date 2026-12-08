@@ -133,7 +133,15 @@ impl<'w> Engine<'w> {
         let suppressions = self.workspace.active_suppressions()?;
         let revisions = match self.workspace.record_revisions(playbook_id) {
             Ok(revisions) => revisions,
-            Err(mneme_store::Failure::RetentionSuppressed { .. }) => return Ok(Vec::new()),
+            Err(
+                mneme_store::Failure::RetentionSuppressed { .. }
+                | mneme_store::Failure::CryptographicallyErased { .. },
+            ) => return Ok(Vec::new()),
+            Err(mneme_store::Failure::Integrity { ref reason, .. })
+                if reason.contains("was cryptographically erased") =>
+            {
+                return Ok(Vec::new());
+            }
             Err(error) => return Err(error.into()),
         };
         let mut history = Vec::new();

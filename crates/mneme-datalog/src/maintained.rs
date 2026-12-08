@@ -570,6 +570,9 @@ impl StandingViews {
             match brought_forward(view, workspace, live.as_ref(), request, target_relation)? {
                 BringForwardResult::Current(current) => {
                     let (outcome, view, delta) = *current;
+                    if target_relation.is_some() {
+                        enforce_watch_view_bounds(&view, request)?;
+                    }
                     return Ok((outcome, view, delta));
                 }
                 BringForwardResult::CustodyChanged => {
@@ -580,14 +583,38 @@ impl StandingViews {
         }
         let (outcome, view) = rebuild(workspace, live.as_ref(), request, key, self.clock)?;
         let delta = match target_relation {
-            Some(predicate) => StandingRelationDelta::Snapshot {
-                tuples: active_tuples_in(&view.evaluated, predicate),
-                custody_changed,
-            },
+            Some(predicate) => {
+                enforce_watch_view_bounds(&view, request)?;
+                StandingRelationDelta::Snapshot {
+                    tuples: active_tuples_in(&view.evaluated, predicate),
+                    custody_changed,
+                }
+            }
             None => StandingRelationDelta::Empty,
         };
         Ok((outcome, view, delta))
     }
+}
+
+fn enforce_watch_view_bounds(
+    view: &StandingView,
+    request: &StandingViewRequest,
+) -> Result<(), crate::Error> {
+    let build = view.evaluated.view().0;
+    if build.limit_reached() {
+        return Err(crate::Error::LimitExceeded(format!(
+            "watch evaluation limit reached ({})",
+            build.status().name()
+        )));
+    }
+    let max_rows = u64::try_from(request.limits.max_result_rows)
+        .map_err(|_| crate::Error::LimitExceeded("max_result_rows exceeds u64 range".to_owned()))?;
+    if view.rows > max_rows {
+        return Err(crate::Error::LimitExceeded(format!(
+            "watch row limit ({max_rows}) exceeded"
+        )));
+    }
+    Ok(())
 }
 
 /// `views` plus `view`, without the least recently used others that no longer
