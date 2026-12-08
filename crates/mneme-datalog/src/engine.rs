@@ -1052,10 +1052,12 @@ impl LoadVaultContext<'_> {
         self.all_views.iter().any(|view| view.record(id).is_ok())
     }
 
-    fn has_live_entity(&self, id: mneme_core::RecordId) -> bool {
+    fn has_live_entity(&self, id: mneme_core::RecordId, scope: &mneme_core::ScopeId) -> bool {
         self.all_views.iter().any(|view| {
             view.record(id).ok().is_some_and(|record| {
-                record.kind == mneme_core::RecordKind::Entity && !is_suppressed(view, record)
+                record.scope == *scope
+                    && record.kind == mneme_core::RecordKind::Entity
+                    && !is_suppressed(view, record)
             })
         })
     }
@@ -1242,6 +1244,15 @@ fn load_relation_fact(
         if !ctx.has_record(from) || !ctx.has_record(to) {
             return;
         }
+        let is_entity_merge_relation = relation_type.as_symbol().is_some_and(|sym| {
+            sym.as_str() == crate::SAME_ENTITY_PREDICATE || sym.as_str() == crate::ALIAS_OF_RELATION
+        });
+        if is_entity_merge_relation
+            && (!ctx.has_live_entity(from, &evaluation.context.scope)
+                || !ctx.has_live_entity(to, &evaluation.context.scope))
+        {
+            return;
+        }
         assert!(ctx.has_record(from));
         assert!(ctx.has_record(to));
         let terms = vec![relation_type, from.to_value(), to.to_value()];
@@ -1319,7 +1330,9 @@ fn load_assertion_fact(
         let Some(target) = same_entity_value_target(&assertion.value) else {
             return;
         };
-        if !ctx.has_live_entity(target) {
+        if !ctx.has_live_entity(assertion.subject, &evaluation.context.scope)
+            || !ctx.has_live_entity(target, &evaluation.context.scope)
+        {
             return;
         }
         target.to_value()
