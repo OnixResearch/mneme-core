@@ -1681,7 +1681,7 @@ fn rebuild_component_keys_once(
         return false;
     };
     let mut is_any_truncated = false;
-    let mut pending_final_check: Vec<(&str, &FactKey, usize)> = Vec::new();
+    let mut built_keys: Vec<(&str, &FactKey, usize, usize)> = Vec::new();
     for (round_idx, round) in component.rounds.iter().enumerate() {
         if !budget.is_active() {
             return is_any_truncated;
@@ -1725,8 +1725,8 @@ fn rebuild_component_keys_once(
                 if is_truncated {
                     is_any_truncated = true;
                 }
-                if round_idx < last_round_idx {
-                    pending_final_check.push((pred.as_str(), key, binding_count));
+                if last_round_idx > 0 {
+                    built_keys.push((pred.as_str(), key, round_idx, binding_count));
                 }
             }
         }
@@ -1735,18 +1735,20 @@ fn rebuild_component_keys_once(
         let last_round = &component.rounds[last_round_idx];
         let is_federated = key_ctx.context.vaults.len() > 1;
         let always_validity = crate::FactValidity::always();
-        for (pred, key, initial_bindings) in pending_final_check {
-            if !budget.is_active() {
-                return is_any_truncated;
-            }
-            let final_bindings = active_binding_count_in_round(component, last_round, pred, key);
+        let mut refresh_candidates: Vec<(&str, &FactKey)> = Vec::new();
+        for (pred, key, round_idx, initial_bindings) in built_keys {
+            let final_bindings = if round_idx < last_round_idx {
+                active_binding_count_in_round(component, last_round, pred, key)
+            } else {
+                initial_bindings
+            };
             let last_epistemic = last_round
                 .derived_sets
                 .get(pred)
                 .map_or(crate::EpistemicStatus::Rejected, |set| {
                     set.epistemic_status(key)
                 });
-            let needs_refresh = final_bindings != initial_bindings
+            let needs_refresh = (round_idx < last_round_idx && final_bindings != initial_bindings)
                 || is_federated
                 || store_map
                     .get(pred)
@@ -1756,22 +1758,55 @@ fn rebuild_component_keys_once(
                             || data.validity != always_validity
                             || data.vaults.len() > 1
                     });
-            if !needs_refresh {
-                continue;
+            if needs_refresh {
+                refresh_candidates.push((pred, key));
             }
-            let (is_truncated, _) = rebuild_fact_key_from_round(
-                RoundKeyTarget {
-                    component,
-                    round: last_round,
-                    pred,
-                    key,
-                },
-                key_ctx,
-                budget,
-                store_map,
-            );
-            if is_truncated {
-                is_any_truncated = true;
+        }
+        // Iterate the refresh subset to fixpoint so multi-hop valid-time unions,
+        // federated vault sets, and epistemic upgrades propagate across recursive
+        // dependencies regardless of key ordering. Non-temporal single-vault
+        // queries converge in at most one pass (or zero when binding counts match).
+        while budget.is_active() && !refresh_candidates.is_empty() {
+            let mut is_any_propagated_changed = false;
+            for &(pred, key) in &refresh_candidates {
+                if !budget.is_active() {
+                    return is_any_truncated;
+                }
+                let before_state = store_map
+                    .get(pred)
+                    .and_then(|store| store.rows.get(key))
+                    .map(|data| (data.validity.clone(), data.vaults.clone(), data.epistemic));
+                let (is_truncated, _) = rebuild_fact_key_from_round(
+                    RoundKeyTarget {
+                        component,
+                        round: last_round,
+                        pred,
+                        key,
+                    },
+                    key_ctx,
+                    budget,
+                    store_map,
+                );
+                if is_truncated {
+                    is_any_truncated = true;
+                }
+                let after_state = store_map
+                    .get(pred)
+                    .and_then(|store| store.rows.get(key))
+                    .map(|data| (&data.validity, &data.vaults, data.epistemic));
+                let is_state_changed = match (before_state.as_ref(), after_state) {
+                    (Some((bv, bvaults, be)), Some((av, avaults, ae))) => {
+                        bv != av || bvaults != avaults || *be != ae
+                    }
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if is_state_changed {
+                    is_any_propagated_changed = true;
+                }
+            }
+            if !is_any_propagated_changed {
+                break;
             }
         }
     }
@@ -2828,4 +2863,341 @@ fn compute_group_head_row(
         .collect::<Option<Vec<_>>>()
         .ok_or("aggregate head variable is unbound")?;
     Ok(Some((head_terms, group_epistemic)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_scope() -> mneme_core::ScopeId {
+        mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "ivm-fixpoint").expect("scope")
+    }
+
+    fn int_pair(a: i64, b: i64) -> FactKey {
+        vec![mneme_core::Value::integer(a), mneme_core::Value::integer(b)]
+    }
+
+    fn known_interval(start: i64, stop: i64) -> crate::FactValidity {
+        let period = mneme_kernel::temporal::Period {
+            start: i128::from(start),
+            stop: i128::from(stop),
+        };
+        crate::FactValidity::Known(crate::temporal::IntervalSet::singleton(period))
+    }
+
+    fn make_edge_fact(
+        id_byte: u8,
+        validity: crate::FactValidity,
+        vault: &str,
+        revision: mneme_core::WorkspaceRevisionId,
+    ) -> crate::FactData {
+        let record_id = mneme_core::RecordId::from_bytes([id_byte; 16]);
+        let vaults = std::collections::BTreeSet::from([vault.to_owned()]);
+        let support = crate::Derivation {
+            rule_id: crate::lineage::CANONICAL_RULE_ID.to_owned(),
+            rule_version: "1".to_owned(),
+            premises: vec![crate::Premise {
+                predicate: "edge".to_owned(),
+                terms: Vec::new(),
+                canonical: Some(record_id),
+                canonical_roots: std::collections::BTreeSet::from([record_id]),
+                sources: std::collections::BTreeSet::new(),
+                source_availability: None,
+                vault: Some(vault.to_owned()),
+                vaults: vaults.clone(),
+                absent: false,
+                coverage: None,
+                epistemic: crate::EpistemicStatus::Accepted,
+            }],
+            sources: std::collections::BTreeSet::new(),
+            vaults: vaults.clone(),
+            temporal_parameters: validity.to_temporal_parameters(),
+            revision,
+            scope: test_scope(),
+            truncated: false,
+            epistemic: crate::EpistemicStatus::Accepted,
+        };
+        crate::FactData {
+            supports: vec![support],
+            sources: std::collections::BTreeSet::new(),
+            truncated: false,
+            origin: crate::NodeOrigin::Canonical,
+            canonical: Some(record_id),
+            canonical_roots: std::collections::BTreeSet::from([record_id]),
+            vaults,
+            validity,
+            epistemic: crate::EpistemicStatus::Accepted,
+        }
+    }
+
+    fn reach_bundle() -> crate::RuleBundle {
+        let atom = |pred: &str, terms: Vec<crate::Term>| crate::Atom::new(pred, terms);
+        let var = crate::Term::var;
+        crate::RuleBundle::new(crate::RuleBundleOptions {
+            id: "ivm-fixpoint-reach".to_owned(),
+            version: "1".to_owned(),
+            schema_version: 3,
+            base_predicates: std::collections::BTreeMap::from([("edge".to_owned(), 2)]),
+            complete_predicates: std::collections::BTreeSet::from(["edge".to_owned()]),
+            rules: vec![
+                crate::Rule::new(
+                    "reach_base",
+                    atom("reach", vec![var("x"), var("y")]),
+                    vec![crate::Literal::Positive(atom(
+                        "edge",
+                        vec![var("x"), var("y")],
+                    ))],
+                ),
+                crate::Rule::new(
+                    "reach_step",
+                    atom("reach", vec![var("x"), var("z")]),
+                    vec![
+                        crate::Literal::Positive(atom("reach", vec![var("x"), var("y")])),
+                        crate::Literal::Positive(atom("edge", vec![var("y"), var("z")])),
+                    ],
+                ),
+            ],
+        })
+    }
+
+    fn run_ivm_vs_engine_five_edge_reach(
+        edge_specs: &[(i64, i64, u8, crate::FactValidity, &str)],
+        vault_aliases: &[&str],
+    ) -> (
+        std::collections::BTreeMap<FactKey, crate::FactData>,
+        std::collections::BTreeMap<FactKey, crate::FactData>,
+    ) {
+        let bundle = reach_bundle();
+        let program = bundle.validate().expect("valid reach bundle");
+        let revision = mneme_core::WorkspaceRevisionId::from_bytes([0x11; 16]);
+        let vaults = vault_aliases
+            .iter()
+            .map(|alias| crate::VaultRevision {
+                alias: (*alias).to_owned(),
+                root: std::path::PathBuf::from(format!("/virtual/{alias}")),
+                requested_revision: revision,
+                served_revision: revision,
+            })
+            .collect();
+        let context = crate::BuildContext {
+            requested_revision: revision,
+            served_revision: revision,
+            scope: test_scope(),
+            schema_version: bundle.schema_version,
+            rule_bundle_id: bundle.id.clone(),
+            rule_bundle_version: bundle.version.clone(),
+            projection_build_id: "ivm-test".to_owned(),
+            eligibility_generation: 1,
+            requested_was_head: true,
+            vaults,
+        };
+        let limits = crate::Limits::default();
+
+        let mut base_store = crate::engine::FactStore::default();
+        let mut edge_zset = crate::zset::EpistemicZSet::new();
+        for (src, dst, id_byte, validity, vault) in edge_specs {
+            let key = int_pair(*src, *dst);
+            base_store.rows.insert(
+                key.clone(),
+                make_edge_fact(*id_byte, validity.clone(), vault, revision),
+            );
+            edge_zset
+                .insert_status(key, crate::EpistemicStatus::Accepted, 1)
+                .expect("insert edge zset");
+        }
+        let base_facts = std::collections::BTreeMap::from([("edge".to_owned(), base_store)]);
+        let coverage = std::collections::BTreeMap::from([
+            ("edge".to_owned(), crate::CoverageStatus::Complete),
+            ("reach".to_owned(), crate::CoverageStatus::Complete),
+        ]);
+
+        // Reference semi-naive engine evaluation.
+        let engine_facts = crate::engine::evaluate_from_facts_for_test(
+            &bundle,
+            &program,
+            &context,
+            &limits,
+            base_facts.clone(),
+            coverage.clone(),
+        );
+        let engine_reach = engine_facts
+            .get("reach")
+            .expect("engine reach store")
+            .rows
+            .clone();
+
+        // IVM component step + `rebuild_component_keys_once`.
+        let mut comp = ComponentState {
+            stratum: 0,
+            id: "reach-comp".to_owned(),
+            predicates: std::collections::BTreeSet::from(["reach".to_owned()]),
+            rule_ids: vec!["reach_base".to_owned(), "reach_step".to_owned()],
+            is_recursive: true,
+            rounds: Vec::new(),
+        };
+        let external_deltas = std::collections::BTreeMap::from([("edge".to_owned(), edge_zset)]);
+        let mut budget = new_step_budget(&limits, 0, crate::engine::evaluation_start(), false);
+        let mut coverage_reasons = std::collections::BTreeMap::new();
+        let (comp_deltas, _) = comp
+            .step_component_delta(
+                ComponentStepContext {
+                    program: &program,
+                    external_deltas: &external_deltas,
+                    coverage: &coverage,
+                    negation_semantics: crate::NegationSemantics::default(),
+                    max_recursion_depth: limits.max_recursion_depth,
+                },
+                &mut budget,
+                &mut coverage_reasons,
+            )
+            .expect("step component delta");
+        let keys_to_refresh: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeSet<FactKey>,
+        > = comp_deltas
+            .iter()
+            .map(|(pred, delta)| {
+                let active = delta
+                    .iter()
+                    .filter(|(_, w)| w.is_active())
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                (pred.clone(), active)
+            })
+            .collect();
+        let mut store_map = base_facts;
+        let mut justifications = crate::JustificationGraph::default();
+        let _ = rebuild_component_keys_once(
+            RebuildComponentTarget {
+                component: &comp,
+                keys_to_refresh: &keys_to_refresh,
+                relations: &comp_deltas,
+                key_ctx: RebuildKeyContext {
+                    context: &context,
+                    coverage_map: &coverage,
+                    negation_semantics: crate::NegationSemantics::default(),
+                },
+            },
+            &mut budget,
+            &mut store_map,
+            &mut justifications,
+        );
+        let ivm_reach = store_map
+            .get("reach")
+            .expect("ivm reach store")
+            .rows
+            .clone();
+        (ivm_reach, engine_reach)
+    }
+
+    #[test]
+    fn recursive_ivm_rebuild_propagates_valid_time_and_federated_vaults_to_fixpoint() {
+        // 5-edge counterexample where (0,1) < (0,9) both appear in Round 0 and (0,1)
+        // depends on (0,9) gaining [20,30] (or vault "v_b") from (0,8)->(8,9) in a later pass.
+        let temporal_edges = [
+            (
+                0,
+                1,
+                0x01,
+                known_interval(50, 60),
+                crate::PRIMARY_VAULT_ALIAS,
+            ),
+            (
+                0,
+                8,
+                0x02,
+                known_interval(20, 30),
+                crate::PRIMARY_VAULT_ALIAS,
+            ),
+            (
+                0,
+                9,
+                0x03,
+                known_interval(70, 80),
+                crate::PRIMARY_VAULT_ALIAS,
+            ),
+            (
+                8,
+                9,
+                0x04,
+                known_interval(20, 30),
+                crate::PRIMARY_VAULT_ALIAS,
+            ),
+            (
+                9,
+                1,
+                0x05,
+                known_interval(0, 100),
+                crate::PRIMARY_VAULT_ALIAS,
+            ),
+        ];
+        let (ivm_temporal, engine_temporal) =
+            run_ivm_vs_engine_five_edge_reach(&temporal_edges, &[]);
+        assert_eq!(ivm_temporal.len(), engine_temporal.len());
+        for (key, expected) in &engine_temporal {
+            let actual = ivm_temporal.get(key).expect("matching reach key");
+            assert_eq!(
+                actual.validity, expected.validity,
+                "valid-time mismatch for reach{key:?}"
+            );
+            assert_eq!(actual.epistemic, expected.epistemic);
+        }
+        // Explicitly verify reach(0,1) carries all three intervals [20,30), [50,60), [70,80).
+        let reach_0_1 = ivm_temporal.get(&int_pair(0, 1)).expect("reach(0,1)");
+        let set_0_1 = reach_0_1
+            .validity
+            .as_interval_set()
+            .expect("known interval set");
+        assert_eq!(set_0_1.periods().len(), 3);
+        assert_eq!(
+            set_0_1.periods()[0],
+            mneme_kernel::temporal::Period {
+                start: 20,
+                stop: 30
+            }
+        );
+        assert_eq!(
+            set_0_1.periods()[1],
+            mneme_kernel::temporal::Period {
+                start: 50,
+                stop: 60
+            }
+        );
+        assert_eq!(
+            set_0_1.periods()[2],
+            mneme_kernel::temporal::Period {
+                start: 70,
+                stop: 80
+            }
+        );
+
+        // Same 5-edge topology with federated vaults: (0,1) must inherit "v_b" from (0,8)->(8,9)->(9,1).
+        let federated_edges = [
+            (0, 1, 0x11, crate::FactValidity::always(), "v_a"),
+            (0, 8, 0x12, crate::FactValidity::always(), "v_b"),
+            (0, 9, 0x13, crate::FactValidity::always(), "v_c"),
+            (8, 9, 0x14, crate::FactValidity::always(), "v_b"),
+            (9, 1, 0x15, crate::FactValidity::always(), "v_a"),
+        ];
+        let (ivm_fed, engine_fed) =
+            run_ivm_vs_engine_five_edge_reach(&federated_edges, &["v_a", "v_b", "v_c"]);
+        assert_eq!(ivm_fed.len(), engine_fed.len());
+        for (key, expected) in &engine_fed {
+            let actual = ivm_fed.get(key).expect("matching federated reach key");
+            assert_eq!(
+                actual.vaults, expected.vaults,
+                "federated vaults mismatch for reach{key:?}"
+            );
+            assert_eq!(actual.epistemic, expected.epistemic);
+        }
+        let fed_0_1 = ivm_fed.get(&int_pair(0, 1)).expect("federated reach(0,1)");
+        assert_eq!(
+            fed_0_1.vaults,
+            std::collections::BTreeSet::from([
+                "v_a".to_owned(),
+                "v_b".to_owned(),
+                "v_c".to_owned(),
+            ])
+        );
+    }
 }

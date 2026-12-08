@@ -292,6 +292,7 @@ pub struct SyncNode {
     router: iroh::protocol::Router,
     memory_lookup: iroh::address_lookup::memory::MemoryLookup,
     private_relays: Option<crate::protocol::PrivateRelayAllowlist>,
+    relays_disabled: bool,
     auth: crate::protocol::CapabilityAuthorizer,
     hlc: crate::protocol::SharedSyncHlc,
     tree_heads: crate::transparency::SharedTreeHeadTracker,
@@ -393,7 +394,11 @@ impl SyncNode {
         let blobs = crate::blobstore::DiskBlobStore::new()?;
         let gossip = iroh_gossip::Gossip::builder().spawn(endpoint.clone());
         let private_relays = config.relay.private_allowlist().cloned();
-        if private_relays.is_some() {
+        let relays_disabled = matches!(config.relay, crate::protocol::RelayPreference::Disabled);
+        let should_confine_lookup = private_relays.is_some()
+            || (relays_disabled
+                && config.discovery == crate::protocol::DiscoveryMode::OfflineLoopback);
+        if should_confine_lookup {
             confine_address_lookup(&endpoint, &memory_lookup, &confined)?;
         }
 
@@ -429,6 +434,7 @@ impl SyncNode {
             router,
             memory_lookup,
             private_relays,
+            relays_disabled,
             auth,
             hlc,
             tree_heads: crate::transparency::SharedTreeHeadTracker::new(),
@@ -465,12 +471,15 @@ impl SyncNode {
     ///
     /// Under [`crate::protocol::RelayPreference::PrivateOnly`], relay URLs are rewritten to
     /// the exact configured URL they canonically match, or stripped when they match none,
-    /// before Iroh ever sees the address. This is the only way addresses enter the node's
-    /// address lookup.
+    /// before Iroh ever sees the address. Under [`crate::protocol::RelayPreference::Disabled`],
+    /// all relay URLs are stripped so only direct addresses enter the node's lookup.
     pub fn add_peer_addr(&self, addr: iroh::EndpointAddr) {
-        let admitted = match &self.private_relays {
-            Some(allowlist) => allowlist.retain_permitted(addr),
-            None => addr,
+        let admitted = if self.relays_disabled {
+            strip_all_relay_addrs(addr)
+        } else if let Some(allowlist) = &self.private_relays {
+            allowlist.retain_permitted(addr)
+        } else {
+            addr
         };
         self.memory_lookup.add_endpoint_info(admitted);
     }
@@ -2013,9 +2022,21 @@ where
     Ok(validated)
 }
 
-/// Fail-closed `Disabled` relay dial policy refusing any target carrying a relay URL.
+/// Remove every `TransportAddr::Relay` entry from `addr`, retaining only direct addresses.
+fn strip_all_relay_addrs(addr: iroh::EndpointAddr) -> iroh::EndpointAddr {
+    let direct_addrs = addr
+        .addrs
+        .into_iter()
+        .filter(|transport| !matches!(transport, iroh::TransportAddr::Relay(_)));
+    iroh::EndpointAddr::from_parts(addr.id, direct_addrs)
+}
+
+/// Fail-closed `Disabled` relay dial policy refusing any target carrying a relay URL
+/// and (when lookup confinement is active) blocking connects until confinement finishes.
 #[derive(Debug)]
-struct NoRelayDialPolicy;
+struct NoRelayDialPolicy {
+    confined: Option<LookupConfined>,
+}
 
 impl iroh::endpoint::EndpointHooks for NoRelayDialPolicy {
     async fn before_connect(
@@ -2027,6 +2048,15 @@ impl iroh::endpoint::EndpointHooks for NoRelayDialPolicy {
             tracing::warn!(
                 peer = %remote.id,
                 "refused connect carrying a relay URL while relays are disabled"
+            );
+            return iroh::endpoint::BeforeConnectOutcome::Reject;
+        }
+        if let Some(confined) = &self.confined
+            && !confined.load(std::sync::atomic::Ordering::Acquire)
+        {
+            tracing::warn!(
+                peer = %remote.id,
+                "refused connect before address lookup confinement"
             );
             return iroh::endpoint::BeforeConnectOutcome::Reject;
         }
@@ -2145,11 +2175,18 @@ async fn bind_iroh_endpoint(
         builder = builder.hooks(GossipDialPolicy(auth.clone()));
     }
     if matches!(config.relay, crate::protocol::RelayPreference::Disabled) {
+        let confined_flag = if config.discovery == crate::protocol::DiscoveryMode::OfflineLoopback {
+            Some(std::sync::Arc::clone(confined))
+        } else {
+            None
+        };
         builder = builder
             .net_report_config(iroh::NetReportConfig::minimal())
             .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .dns_resolver(private_dns_resolver())
-            .hooks(NoRelayDialPolicy);
+            .hooks(NoRelayDialPolicy {
+                confined: confined_flag,
+            });
     } else if let Some(allowlist) = config.relay.private_allowlist() {
         builder = apply_private_relay_policy(builder, config.discovery, allowlist, confined)?;
     }
@@ -2558,5 +2595,77 @@ mod tests {
             .expect("shutdown disabled client");
         client.shutdown().await.expect("shutdown client");
         server.shutdown().await.expect("shutdown server");
+    }
+
+    #[tokio::test]
+    async fn disabled_offline_node_strips_relays_confines_lookup_and_disables_public_dns_fallback()
+    {
+        let (unlisted, accepted) = counting_listener();
+        let server = SyncNode::bind_with_protocols(
+            test_node_config(76, crate::protocol::RelayPreference::Disabled),
+            [(TEST_CUSTOM_ALPN, EchoCustomProtocol)],
+        )
+        .await
+        .expect("bind disabled server");
+        let client = SyncNode::bind_with_protocols(
+            test_node_config(77, crate::protocol::RelayPreference::Disabled),
+            std::iter::empty::<(&[u8], EchoCustomProtocol)>(),
+        )
+        .await
+        .expect("bind disabled client");
+
+        // Disabled + OfflineLoopback strips gossip's address lookup leaving only memory_lookup.
+        assert_eq!(lookup_services(&server).len(), 1);
+        assert_eq!(lookup_services(&client).len(), 1);
+
+        // Disabled endpoint's DNS resolver must carry zero public fallback nameservers.
+        let disabled_resolver = client
+            .transport
+            .endpoint()
+            .dns_resolver()
+            .expect("disabled endpoint resolver");
+        assert_eq!(
+            public_fallback_ips_in(disabled_resolver),
+            Vec::<&str>::new(),
+            "disabled-relay node must never retain public fallback DNS resolvers"
+        );
+
+        // Registering a peer address that carries a relay URL strips all relay URLs while
+        // preserving direct addresses, so bare-ID dialing connects directly without hitting relays.
+        let advertised = server.addr().with_relay_url(unlisted);
+        client.add_peer_addr(advertised);
+        let registered = client
+            .registered_peer_addr(server.node_id())
+            .expect("registered peer addr");
+        assert!(
+            registered.relay_urls().next().is_none(),
+            "Disabled must strip all relay URLs from add_peer_addr"
+        );
+        assert!(
+            registered.ip_addrs().next().is_some(),
+            "Disabled must preserve direct socket addresses"
+        );
+
+        let conn = tokio::time::timeout(
+            DIAL_WINDOW,
+            client.connect(server.node_id(), TEST_CUSTOM_ALPN),
+        )
+        .await
+        .expect("direct dial by bare peer ID within dial window")
+        .expect("direct dial succeeds after relay stripping");
+        let (mut send, mut recv) = conn.open_bi().await.expect("open bi");
+        send.write_all(b"direct-only")
+            .await
+            .expect("write direct payload");
+        send.finish().expect("finish send");
+        let echoed = recv.read_to_end(1024).await.expect("read echoed payload");
+        assert_eq!(echoed, b"direct-only");
+        conn.close(0_u32.into(), b"done");
+
+        tokio::time::sleep(SETTLE_WINDOW).await;
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        client.shutdown().await.expect("shutdown disabled client");
+        server.shutdown().await.expect("shutdown disabled server");
     }
 }

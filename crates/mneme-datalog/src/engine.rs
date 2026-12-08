@@ -5117,7 +5117,10 @@ pub(crate) fn build_ordinary_fact_data_from_bindings(
                     binding,
                     target_terms.clone(),
                 ) else {
-                    return;
+                    if !budget.is_active() {
+                        return;
+                    }
+                    continue;
                 };
                 merge_fact_contents(temp, &rule.head.predicate, contents, budget);
             }
@@ -5309,6 +5312,36 @@ pub(crate) fn compute_coverage_for_facts(
     let coverage = final_coverage(&evaluation);
     let status = overall_status(evaluation.budget.status, &coverage);
     (evaluation.coverage, coverage, status)
+}
+
+#[cfg(test)]
+pub(crate) fn evaluate_from_facts_for_test(
+    bundle: &crate::RuleBundle,
+    program: &crate::RuleProgram,
+    context: &crate::BuildContext,
+    limits: &crate::Limits,
+    base_facts: std::collections::BTreeMap<String, FactStore>,
+    coverage: std::collections::BTreeMap<String, crate::CoverageStatus>,
+) -> std::collections::BTreeMap<String, FactStore> {
+    let mut evaluation = Evaluation::empty(
+        bundle,
+        context,
+        new_budget(limits, evaluation_start(), false),
+        None,
+    );
+    evaluation.facts = base_facts;
+    evaluation.coverage = coverage.clone();
+    evaluation.base_coverage = coverage;
+    if !context.vaults.is_empty() {
+        evaluation.participating_vaults = context
+            .vaults
+            .iter()
+            .map(|vault| vault.alias.clone())
+            .collect();
+    }
+    evaluate_rules(&mut evaluation, &program.strata);
+    assert_eq!(evaluation.budget.status, crate::ExecutionStatus::Complete);
+    evaluation.facts
 }
 
 #[cfg(test)]
