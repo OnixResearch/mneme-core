@@ -3443,3 +3443,496 @@ fn merge_with_resolutions_idempotent_retry_and_after_commit_recovery() {
     assert!(verify.is_healthy(), "issues: {:?}", verify.issues);
     assert!(verify.orphans.is_empty(), "orphans: {:?}", verify.orphans);
 }
+
+#[test]
+fn audit_m7_branch_by_name_fails_closed_when_ambiguous_across_scopes() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut workspace, base_rev) = setup_workspace(temp.path());
+    let scope_a = common::scope();
+    let scope_b =
+        mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "birch").expect("scope b");
+
+    let branch_a = workspace
+        .create_branch("shared-name", scope_a.clone(), base_rev)
+        .expect("create in scope a");
+    assert_eq!(
+        workspace
+            .branch_by_name("shared-name")
+            .expect("unambiguous"),
+        Some(branch_a.clone())
+    );
+
+    let branch_b = workspace
+        .create_branch("shared-name", scope_b.clone(), base_rev)
+        .expect("create in scope b");
+    // Ambiguous across scopes -> legacy branch_by_name MUST fail closed!
+    let ambiguous = workspace.branch_by_name("shared-name");
+    assert!(matches!(
+        ambiguous,
+        Err(mneme_store::Failure::InvalidCommand(ref msg)) if msg.contains("ambiguous")
+    ));
+    // Scope-isolated lookups succeed cleanly.
+    assert_eq!(
+        workspace
+            .branch_by_name_in_scope(&scope_a, "shared-name")
+            .expect("scope a"),
+        Some(branch_a.clone())
+    );
+    assert_eq!(
+        workspace
+            .branch_by_name_in_scope(&scope_b, "shared-name")
+            .expect("scope b"),
+        Some(branch_b.clone())
+    );
+
+    // Once ambiguity is removed, branch_by_name resolves cleanly again.
+    assert!(
+        workspace
+            .delete_branch(branch_b.branch_id)
+            .expect("delete b")
+    );
+    assert_eq!(
+        workspace
+            .branch_by_name("shared-name")
+            .expect("unambiguous again"),
+        Some(branch_a)
+    );
+}
+
+#[test]
+fn audit_m8_unconflicted_branch_edit_to_parent_assertion_is_never_silently_overwritten() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut workspace, base_rev) = setup_workspace(temp.path());
+    let entity_id = mneme_core::fixtures::entity_id();
+    let parent_assertion_id = mneme_core::fixtures::assertion_id();
+    let parent_assertion_base_rev = mneme_core::fixtures::proposed_assertion().revision_id;
+
+    // Branch is anchored at base_rev (parent does NOT modify parent_assertion_id).
+    let branch = workspace
+        .create_branch("m8-branch", common::scope(), base_rev)
+        .expect("create branch");
+
+    // Branch makes:
+    // 1. A non-conflicting active edit to parent_assertion_id (changing asserted-by/value), AND
+    // 2. A distinct-ID assertion B competing with parent_assertion_id!
+    let branch_competing_id = mneme_core::RecordId::from_bytes([0x9a; 16]);
+    workspace
+        .commit_on_branch(
+            branch.branch_id,
+            mneme_store::BranchCommitCommand {
+                actor: "m8-author".to_owned(),
+                idempotency_key: "m8-1".to_owned(),
+                records: vec![
+                    assertion_draft(
+                        parent_assertion_id,
+                        mneme_core::RevisionId::from_bytes([0x9b; 16]),
+                        Some(parent_assertion_base_rev),
+                        entity_id,
+                        "storage-engine",
+                        "SQLite",
+                        mneme_core::Lifecycle::Accepted,
+                        "m8-promoted-author",
+                        mneme_core::ValidTime::always(),
+                        &[mneme_core::fixtures::evidence_id()],
+                    ),
+                    assertion_draft(
+                        branch_competing_id,
+                        mneme_core::RevisionId::from_bytes([0x9c; 16]),
+                        None,
+                        entity_id,
+                        "storage-engine",
+                        "Postgres",
+                        mneme_core::Lifecycle::Proposed,
+                        "m8-author",
+                        mneme_core::ValidTime::always(),
+                        &[mneme_core::fixtures::evidence_id()],
+                    ),
+                ],
+                source_blobs: Vec::new(),
+            },
+        )
+        .expect("branch commit");
+
+    let report = workspace
+        .check_branch_conflicts(branch.branch_id)
+        .expect("conflicts");
+    let cid = report
+        .conflicts
+        .iter()
+        .find(|c| matches!(c, mneme_store::BranchConflict::CompetingAssertion { .. }))
+        .expect("competing conflict")
+        .conflict_id();
+
+    // Resolving as TakeBranch or MarkDisputed MUST fail closed instead of silently
+    // overwriting the branch's non-conflicting edit to parent_assertion_id.
+    let mut take_map = std::collections::BTreeMap::new();
+    take_map.insert(cid.clone(), mneme_store::ConflictChoice::TakeBranch);
+    assert!(matches!(
+        workspace.merge_branch_with_resolutions(branch.branch_id, "m8-merger", &take_map, None),
+        Err(mneme_store::Failure::InvalidCommand(_))
+    ));
+
+    let mut disputed_map = std::collections::BTreeMap::new();
+    disputed_map.insert(cid, mneme_store::ConflictChoice::MarkDisputed);
+    assert!(matches!(
+        workspace.merge_branch_with_resolutions(branch.branch_id, "m8-merger", &disputed_map, None),
+        Err(mneme_store::Failure::InvalidCommand(_))
+    ));
+    assert!(matches!(
+        workspace.merge_branch(branch.branch_id, mneme_store::MergePolicy::MarkDisputed),
+        Err(mneme_store::Failure::InvalidCommand(_))
+    ));
+
+    // Parent and branch remain completely untouched.
+    assert_eq!(workspace.current_revision().expect("rev"), base_rev);
+    assert_eq!(
+        workspace
+            .branch(branch.branch_id)
+            .expect("branch")
+            .unwrap()
+            .state,
+        mneme_store::BranchState::Open
+    );
+}
+
+#[test]
+fn audit_m9_default_none_idempotency_key_replays_cleanly_after_after_commit_fault() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut workspace, base_rev) = setup_workspace(temp.path());
+    let entity_id = mneme_core::fixtures::entity_id();
+    let parent_assertion_id = mneme_core::fixtures::assertion_id();
+
+    let rev2 = workspace
+        .commit(common::record_command(
+            base_rev,
+            &common::scope(),
+            "m9-accept",
+            vec![assertion_draft(
+                parent_assertion_id,
+                mneme_core::RevisionId::from_bytes([0xa0; 16]),
+                Some(mneme_core::fixtures::proposed_assertion().revision_id),
+                entity_id,
+                "storage-engine",
+                "SQLite",
+                mneme_core::Lifecycle::Accepted,
+                "parent-author",
+                mneme_core::ValidTime::always(),
+                &[mneme_core::fixtures::evidence_id()],
+            )],
+            Vec::new(),
+            Vec::new(),
+        ))
+        .expect("rev2");
+
+    let branch = workspace
+        .create_branch("m9-default-replay", common::scope(), rev2.revision)
+        .expect("create branch");
+    let branch_assertion_id = mneme_core::RecordId::from_bytes([0xa1; 16]);
+    let branch_evidence_id = mneme_core::RecordId::from_bytes([0xa2; 16]);
+    let branch_source_id = mneme_core::RecordId::from_bytes([0xa3; 16]);
+    let branch_source_bytes = b"Source blob whose branch dir must be cleaned up on None replay";
+    workspace
+        .commit_on_branch(
+            branch.branch_id,
+            mneme_store::BranchCommitCommand {
+                actor: "m9-author".to_owned(),
+                idempotency_key: "m9-b1".to_owned(),
+                records: vec![
+                    common::retained_source_record(
+                        branch_source_id,
+                        mneme_core::RevisionId::from_bytes([0xa4; 16]),
+                        &common::scope(),
+                        branch_source_bytes,
+                        Some("notes/m9.adoc"),
+                    ),
+                    assertion_draft(
+                        branch_assertion_id,
+                        mneme_core::RevisionId::from_bytes([0xa5; 16]),
+                        None,
+                        entity_id,
+                        "storage-engine",
+                        "DuckDB",
+                        mneme_core::Lifecycle::Proposed,
+                        "m9-author",
+                        mneme_core::ValidTime::always(),
+                        &[branch_evidence_id],
+                    ),
+                    evidence_draft(
+                        branch_evidence_id,
+                        mneme_core::RevisionId::from_bytes([0xa6; 16]),
+                        branch_assertion_id,
+                        branch_source_id,
+                    ),
+                ],
+                source_blobs: vec![common::source_blob(branch_source_bytes)],
+            },
+        )
+        .expect("branch commit");
+
+    let branch_dir = temp
+        .path()
+        .join(mneme_store::payload::BRANCH_DIRECTORY)
+        .join(branch.branch_id.to_hex());
+    assert!(branch_dir.exists());
+
+    let report = workspace
+        .check_branch_conflicts(branch.branch_id)
+        .expect("conflicts");
+    let cid = report
+        .conflicts
+        .iter()
+        .find(|c| matches!(c, mneme_store::BranchConflict::CompetingAssertion { .. }))
+        .expect("competing")
+        .conflict_id();
+    let mut resolutions = std::collections::BTreeMap::new();
+    resolutions.insert(cid.clone(), mneme_store::ConflictChoice::MarkDisputed);
+    drop(workspace);
+
+    // First attempt with idempotency_key: None hits FaultPoint::AfterCommit.
+    let mut after_fault = mneme_store::Workspace::open(
+        temp.path(),
+        mneme_store::WorkspaceConfig {
+            clock: Box::new(mneme_store::FixedClock::new(
+                mneme_core::Timestamp::from_nanos(2_000),
+            )),
+            faults: Box::new(mneme_store::FaultAt(mneme_store::FaultPoint::AfterCommit)),
+        },
+    )
+    .expect("open after_fault");
+    let faulted = after_fault.merge_branch_with_resolutions(
+        branch.branch_id,
+        "m9-merger",
+        &resolutions,
+        None,
+    );
+    assert!(matches!(
+        faulted,
+        Err(mneme_store::Failure::InjectedFault(
+            mneme_store::FaultPoint::AfterCommit
+        ))
+    ));
+    assert!(branch_dir.exists());
+    drop(after_fault);
+
+    // Retry with idempotency_key: None (same actor + same resolutions) MUST replay cleanly
+    // AND clean up the branch blob directory!
+    let mut clean = common::open(temp.path(), 3_000);
+    let replayed = clean
+        .merge_branch_with_resolutions(branch.branch_id, "m9-merger", &resolutions, None)
+        .expect("default None retry replays")
+        .into_merged()
+        .expect("expected merged");
+    assert_eq!(replayed.commit.sequence, rev2.sequence + 1);
+    assert_eq!(replayed.disputed_pairs.len(), 1);
+    assert!(!branch_dir.exists());
+
+    // Retrying with idempotency_key: None and DIFFERENT resolutions fails closed.
+    let mut different = std::collections::BTreeMap::new();
+    different.insert(cid, mneme_store::ConflictChoice::TakeBranch);
+    assert!(matches!(
+        clean.merge_branch_with_resolutions(branch.branch_id, "m9-merger", &different, None),
+        Err(mneme_store::Failure::InvalidCommand(_))
+    ));
+
+    let verify = clean.verify().expect("verify after m9 replay");
+    assert!(verify.is_healthy(), "issues: {:?}", verify.issues);
+    assert!(verify.orphans.is_empty(), "orphans: {:?}", verify.orphans);
+}
+
+#[test]
+fn audit_m11_pinned_omitted_branch_rev_pruned_and_modified_parent_ref_rejected() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut workspace, base_rev) = setup_workspace(temp.path());
+    let entity_id = mneme_core::fixtures::entity_id();
+    let base_entity_rev = mneme_core::fixtures::entity().revision_id;
+    let parent_assertion_id = mneme_core::fixtures::assertion_id();
+    let base_assertion_rev = mneme_core::fixtures::proposed_assertion().revision_id;
+
+    // 1. Pinned reference to an omitted branch revision of a same-ID parent record is pruned!
+    let branch_pin = workspace
+        .create_branch("m11-pinned", common::scope(), base_rev)
+        .expect("create pinned branch");
+    let parent_rev2 = workspace
+        .commit(common::record_command(
+            base_rev,
+            &common::scope(),
+            "m11-parent-edit",
+            vec![assertion_draft(
+                parent_assertion_id,
+                mneme_core::RevisionId::from_bytes([0xb0; 16]),
+                Some(base_assertion_rev),
+                entity_id,
+                "storage-engine",
+                "RocksDB",
+                mneme_core::Lifecycle::Accepted,
+                "parent-author",
+                mneme_core::ValidTime::always(),
+                &[mneme_core::fixtures::evidence_id()],
+            )],
+            Vec::new(),
+            Vec::new(),
+        ))
+        .expect("parent edit");
+
+    let branch_assertion_rev = mneme_core::RevisionId::from_bytes([0xb1; 16]);
+    let pinned_deriv_id = mneme_core::RecordId::from_bytes([0xb2; 16]);
+    let pinned_deriv = mneme_store::RecordDraft {
+        schema_version: 1,
+        kind: mneme_core::RecordKind::Derivation,
+        record_id: pinned_deriv_id,
+        revision_id: mneme_core::RevisionId::from_bytes([0xb3; 16]),
+        predecessor: None,
+        scope: common::scope(),
+        payload: mneme_core::Payload::new([
+            (
+                mneme_core::Symbol::from("conclusion"),
+                mneme_core::Reference::local(entity_id, mneme_core::RecordKind::Entity).to_value(),
+            ),
+            (
+                mneme_core::Symbol::from("premises"),
+                mneme_core::Value::set([mneme_core::Reference::pinned(
+                    parent_assertion_id,
+                    branch_assertion_rev,
+                    mneme_core::RecordKind::Assertion,
+                )
+                .to_value()]),
+            ),
+            (
+                mneme_core::Symbol::from("rule-id"),
+                mneme_core::Value::string("pinned-impact"),
+            ),
+            (
+                mneme_core::Symbol::from("rule-version"),
+                mneme_core::Value::integer(1),
+            ),
+            (
+                mneme_core::Symbol::from("evaluation-revision"),
+                base_rev.to_value(),
+            ),
+            (
+                mneme_core::Symbol::from("completeness"),
+                mneme_core::Value::symbol("complete"),
+            ),
+        ]),
+    };
+    workspace
+        .commit_on_branch(
+            branch_pin.branch_id,
+            mneme_store::BranchCommitCommand {
+                actor: "m11-author".to_owned(),
+                idempotency_key: "m11-p1".to_owned(),
+                records: vec![
+                    assertion_draft(
+                        parent_assertion_id,
+                        branch_assertion_rev,
+                        Some(base_assertion_rev),
+                        entity_id,
+                        "storage-engine",
+                        "Postgres",
+                        mneme_core::Lifecycle::Proposed,
+                        "m11-author",
+                        mneme_core::ValidTime::always(),
+                        &[mneme_core::fixtures::evidence_id()],
+                    ),
+                    pinned_deriv,
+                ],
+                source_blobs: Vec::new(),
+            },
+        )
+        .expect("commit pinned branch");
+
+    let pin_report = workspace
+        .check_branch_conflicts(branch_pin.branch_id)
+        .expect("pin conflicts");
+    let pin_cid = pin_report
+        .conflicts
+        .iter()
+        .find(|c| c.is_semantic())
+        .expect("semantic conflict")
+        .conflict_id();
+    let mut pin_resolutions = std::collections::BTreeMap::new();
+    pin_resolutions.insert(pin_cid, mneme_store::ConflictChoice::KeepParent);
+    let merged_pin = workspace
+        .merge_branch_with_resolutions(branch_pin.branch_id, "m11-merger", &pin_resolutions, None)
+        .expect("pinned deriv pruned cleanly")
+        .into_merged()
+        .expect("merged");
+    assert_eq!(merged_pin.merged_record_count, 0);
+    assert!(
+        workspace
+            .current_record(pinned_deriv_id)
+            .expect("pinned deriv absent")
+            .is_none()
+    );
+
+    // 2. Branch-modified parent record referencing an omitted branch-only record fails closed
+    //    with InvalidCommand instead of silently dropping the parent edit.
+    let head_rev = workspace.current_revision().expect("head");
+    let branch_mod = workspace
+        .create_branch("m11-modified-parent", common::scope(), head_rev)
+        .expect("create mod branch");
+    let omitted_competing_id = mneme_core::RecordId::from_bytes([0xb4; 16]);
+    let mut modified_parent_entity = entity_draft(
+        entity_id,
+        mneme_core::RevisionId::from_bytes([0xb5; 16]),
+        Some(base_entity_rev),
+        "Updated Parent Entity Citing Omitted",
+    );
+    modified_parent_entity.payload.insert(
+        mneme_core::Symbol::from("properties"),
+        mneme_core::Value::symbol_dictionary([(
+            mneme_core::Symbol::from("featured-claim"),
+            mneme_core::Reference::local(omitted_competing_id, mneme_core::RecordKind::Assertion)
+                .to_value(),
+        )]),
+    );
+    workspace
+        .commit_on_branch(
+            branch_mod.branch_id,
+            mneme_store::BranchCommitCommand {
+                actor: "m11-author".to_owned(),
+                idempotency_key: "m11-m1".to_owned(),
+                records: vec![
+                    assertion_draft(
+                        omitted_competing_id,
+                        mneme_core::RevisionId::from_bytes([0xb6; 16]),
+                        None,
+                        entity_id,
+                        "storage-engine",
+                        "DuckDB",
+                        mneme_core::Lifecycle::Proposed,
+                        "m11-author",
+                        mneme_core::ValidTime::always(),
+                        &[mneme_core::fixtures::evidence_id()],
+                    ),
+                    modified_parent_entity,
+                ],
+                source_blobs: Vec::new(),
+            },
+        )
+        .expect("commit modified parent branch");
+
+    let mod_report = workspace
+        .check_branch_conflicts(branch_mod.branch_id)
+        .expect("mod conflicts");
+    let mod_cid = mod_report
+        .conflicts
+        .iter()
+        .find(|c| c.is_semantic())
+        .expect("mod semantic conflict")
+        .conflict_id();
+    let mut mod_resolutions = std::collections::BTreeMap::new();
+    mod_resolutions.insert(mod_cid, mneme_store::ConflictChoice::KeepParent);
+    assert!(matches!(
+        workspace.merge_branch_with_resolutions(
+            branch_mod.branch_id,
+            "m11-merger",
+            &mod_resolutions,
+            None,
+        ),
+        Err(mneme_store::Failure::InvalidCommand(_))
+    ));
+    let _ = parent_rev2;
+    let verify = workspace.verify().expect("verify after m11");
+    assert!(verify.is_healthy(), "issues: {:?}", verify.issues);
+}
