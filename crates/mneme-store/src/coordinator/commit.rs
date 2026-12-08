@@ -69,6 +69,16 @@ impl BoundBase<'_> {
     }
 }
 
+/// Guards checked atomically inside the single `IMMEDIATE` SQLite transaction
+/// that commits a branch merge and transitions the branch to `merged`.
+pub(super) struct BranchMergeCommitGuard {
+    pub(super) branch_id: crate::branch::BranchId,
+    pub(super) expected_head_sequence: u64,
+    pub(super) expected_generation: u64,
+    pub(super) expected_custody: super::reads::CustodyState,
+    pub(super) now_ns: i64,
+}
+
 struct SourceStageContext<'a> {
     scope: &'a mneme_core::ScopeId,
     new_records: &'a [mneme_core::RecordEnvelope],
@@ -128,6 +138,31 @@ impl super::Workspace {
         fingerprint: mneme_core::ContentDigest,
     ) -> crate::error::Result<super::CommitOutcome> {
         self.commit_command(command, Some(fingerprint), ValidationMode::Strict)
+    }
+
+    /// Commit a branch merge while the caller holds `shared_commit_lock`,
+    /// writing the parent revision and transitioning the branch to `merged`
+    /// atomically inside one SQLite `IMMEDIATE` transaction.
+    pub(super) fn commit_branch_merge_locked(
+        &mut self,
+        command: crate::requests::CommitCommand,
+        merge_guard: &BranchMergeCommitGuard,
+    ) -> crate::error::Result<super::CommitOutcome> {
+        self.require_restore_suppression()?;
+        super::validation::validate_command(&command)?;
+        self.validate_retention_command(&command)?;
+        let request_digest = command.request_digest();
+        let prepared =
+            self.prepare_commit(&command, request_digest, None, ValidationMode::Strict)?;
+        let written =
+            self.write_prepared_commit_with_branch(&command, &prepared, Some(merge_guard))?;
+        match written {
+            super::CommitWrite::Existing(outcome) => Ok(outcome),
+            super::CommitWrite::New(intent_ids) => {
+                self.remember_committed_records(&prepared);
+                self.finish_new_commit(&command, &prepared, intent_ids)
+            }
+        }
     }
 
     fn commit_command(
@@ -940,6 +975,15 @@ impl super::Workspace {
         command: &crate::requests::CommitCommand,
         prepared: &super::PreparedCommit,
     ) -> crate::error::Result<super::CommitWrite> {
+        self.write_prepared_commit_with_branch(command, prepared, None)
+    }
+
+    fn write_prepared_commit_with_branch(
+        &mut self,
+        command: &crate::requests::CommitCommand,
+        prepared: &super::PreparedCommit,
+        merge_guard: Option<&BranchMergeCommitGuard>,
+    ) -> crate::error::Result<super::CommitWrite> {
         let policy = self.storage_policy();
         debug_assert!(!self.root.as_os_str().is_empty());
         let transaction = self
@@ -992,9 +1036,15 @@ impl super::Workspace {
                 });
             }
         }
+        if let Some(guard) = merge_guard {
+            verify_branch_merge_guard(&self.root, &transaction, guard, generation_now)?;
+        }
         debug_assert_eq!(current_now.as_slice(), prepared.base.as_bytes());
         Self::ensure_commit_blobs_present(&self.root, &transaction, command, prepared, policy)?;
         let intent_ids = Self::insert_prepared_commit(&self.root, &transaction, command, prepared)?;
+        if let Some(guard) = merge_guard {
+            mark_branch_merged_in(&transaction, guard, prepared)?;
+        }
         transaction.commit()?;
         Ok(super::CommitWrite::New(intent_ids))
     }
@@ -1900,6 +1950,80 @@ pub(super) fn infer_publication_media_type(path: &str) -> &'static str {
     } else {
         ""
     }
+}
+
+fn verify_branch_merge_guard(
+    root: &std::path::Path,
+    transaction: &rusqlite::Transaction<'_>,
+    guard: &BranchMergeCommitGuard,
+    generation_now: u64,
+) -> crate::error::Result<()> {
+    let custody_now = super::reads::custody_state_in(transaction, root)?;
+    if generation_now != guard.expected_generation || custody_now != guard.expected_custody {
+        return Err(crate::error::Failure::BarrierAdvanced {
+            pinned: guard.expected_generation,
+            current: generation_now,
+        });
+    }
+    let row: Option<(String, i64)> = transaction
+        .query_row(
+            "SELECT state, head_sequence FROM branches WHERE branch_id = ?1",
+            rusqlite::params![guard.branch_id.as_bytes().as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((state, head_sequence)) = row else {
+        return Err(crate::error::Failure::InvalidCommand(format!(
+            "branch {} does not exist",
+            guard.branch_id
+        )));
+    };
+    if state != crate::branch::BranchState::Open.as_str() {
+        return Err(crate::error::Failure::InvalidCommand(format!(
+            "branch {} is already {state}",
+            guard.branch_id
+        )));
+    }
+    let actual_head = super::db_u64(head_sequence, "branch head sequence")?;
+    if actual_head != guard.expected_head_sequence {
+        return Err(crate::error::Failure::InvalidCommand(format!(
+            "branch {} head sequence moved concurrently from {} to {actual_head}",
+            guard.branch_id, guard.expected_head_sequence
+        )));
+    }
+    Ok(())
+}
+
+fn mark_branch_merged_in(
+    transaction: &rusqlite::Transaction<'_>,
+    guard: &BranchMergeCommitGuard,
+    prepared: &super::PreparedCommit,
+) -> crate::error::Result<()> {
+    let updated = transaction.execute(
+        "UPDATE branches
+         SET state = ?1, base_revision = ?2, base_sequence = ?3,
+             base_eligibility_generation = ?4, updated_at_ns = ?5
+         WHERE branch_id = ?6 AND state = 'open' AND head_sequence = ?7",
+        rusqlite::params![
+            crate::branch::BranchState::Merged.as_str(),
+            prepared.revision_id.as_bytes().as_slice(),
+            super::db_i64(prepared.next_sequence, "merged sequence")?,
+            super::db_i64(prepared.next_generation, "merged generation")?,
+            guard.now_ns,
+            guard.branch_id.as_bytes().as_slice(),
+            super::db_i64(
+                guard.expected_head_sequence,
+                "expected branch head sequence"
+            )?,
+        ],
+    )?;
+    if updated != 1 {
+        return Err(crate::error::Failure::InvalidCommand(format!(
+            "branch {} could not transition from open to merged atomically",
+            guard.branch_id
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "trace-spec")]
