@@ -835,7 +835,9 @@ fn validate_one_action(
     std::collections::BTreeSet<String>,
     Vec<crate::RuleDiagnostic>,
 ) {
-    if let crate::Action::Union { left, right } = action {
+    if let crate::Action::Union { left, right } | crate::Action::MergeEntity { left, right, .. } =
+        action
+    {
         let rule_name = rule_id.to_owned();
         for term in [left, right] {
             if let Some(variable) = term_var(term)
@@ -1052,6 +1054,17 @@ fn strata(
     bundle: &crate::RuleBundle,
     arities: &std::collections::BTreeMap<String, usize>,
 ) -> Result<std::collections::BTreeMap<String, usize>, Vec<crate::RuleDiagnostic>> {
+    let mut strata = compute_base_strata(bundle, arities)?;
+    if crate::egraph::bundle_has_merge_entity_rules(bundle) {
+        strata = stratify_above_entity_merges(bundle, arities, strata)?;
+    }
+    Ok(strata)
+}
+
+fn compute_base_strata(
+    bundle: &crate::RuleBundle,
+    arities: &std::collections::BTreeMap<String, usize>,
+) -> Result<std::collections::BTreeMap<String, usize>, Vec<crate::RuleDiagnostic>> {
     let mut strata = arities
         .keys()
         .map(|predicate| (predicate.clone(), 0_usize))
@@ -1079,6 +1092,111 @@ fn strata(
         None,
         "rule dependencies require unbounded strata; non-stratified negation or aggregation",
     )])
+}
+
+/// Place derived predicates that do not feed `Action::MergeEntity` rules strictly
+/// above the entity-merge stratum so base facts canonicalize with merge provenance
+/// before downstream rules evaluate.
+fn stratify_above_entity_merges(
+    bundle: &crate::RuleBundle,
+    arities: &std::collections::BTreeMap<String, usize>,
+    mut strata: std::collections::BTreeMap<String, usize>,
+) -> Result<std::collections::BTreeMap<String, usize>, Vec<crate::RuleDiagnostic>> {
+    let mut merge_feeders = std::collections::BTreeSet::new();
+    let mut max_merge_stratum = 0_usize;
+    for rule in &bundle.rules {
+        let has_merge = rule
+            .actions
+            .iter()
+            .any(|action| matches!(action, crate::Action::MergeEntity { .. }));
+        if has_merge {
+            merge_feeders.insert(rule.head.predicate.clone());
+            let head_stratum = strata.get(&rule.head.predicate).copied().unwrap_or(0);
+            max_merge_stratum = max_merge_stratum.max(head_stratum);
+            for pred in rule_literal_predicates(rule) {
+                merge_feeders.insert(pred.to_owned());
+            }
+        }
+    }
+    let closure_limit = bundle.rules.len().saturating_add(1);
+    for _ in 0..closure_limit {
+        let mut is_added = false;
+        for rule in &bundle.rules {
+            if merge_feeders.contains(&rule.head.predicate) {
+                for pred in rule_literal_predicates(rule) {
+                    if merge_feeders.insert(pred.to_owned()) {
+                        is_added = true;
+                    }
+                }
+            }
+        }
+        if !is_added {
+            break;
+        }
+    }
+    let post_merge_floor = max_merge_stratum.saturating_add(1);
+    for rule in &bundle.rules {
+        if !merge_feeders.contains(&rule.head.predicate) {
+            let entry = strata.entry(rule.head.predicate.clone()).or_insert(0);
+            if *entry < post_merge_floor {
+                *entry = post_merge_floor;
+            }
+        }
+    }
+    let limit = arities
+        .len()
+        .saturating_add(bundle.rules.len())
+        .saturating_add(2);
+    for _ in 0..limit {
+        let mut is_changed = false;
+        for rule in &bundle.rules {
+            let mut target = rule_target_stratum(rule, &strata);
+            if !merge_feeders.contains(&rule.head.predicate) {
+                target = target.max(post_merge_floor);
+            }
+            let entry = strata.entry(rule.head.predicate.clone()).or_insert(0);
+            if *entry < target {
+                *entry = target;
+                is_changed = true;
+            }
+        }
+        if !is_changed {
+            return Ok(strata);
+        }
+    }
+    Err(vec![diag(
+        "non-stratified",
+        None,
+        "rule dependencies require unbounded strata; non-stratified negation or aggregation",
+    )])
+}
+
+fn rule_literal_predicates(rule: &crate::Rule) -> Vec<&str> {
+    let mut out = Vec::with_capacity(rule.body.len());
+    for literal in &rule.body {
+        match literal {
+            crate::Literal::Positive(atom)
+            | crate::Literal::Negative(atom)
+            | crate::Literal::DiamondMinus { atom, .. }
+            | crate::Literal::BoxMinus { atom, .. } => out.push(atom.predicate.as_str()),
+            crate::Literal::Since {
+                maintained,
+                trigger,
+                ..
+            } => {
+                out.push(maintained.predicate.as_str());
+                out.push(trigger.predicate.as_str());
+            }
+            crate::Literal::Allen { left, right, .. } => {
+                out.push(left.predicate.as_str());
+                out.push(right.predicate.as_str());
+            }
+            crate::Literal::Compare { .. }
+            | crate::Literal::Aggregate { .. }
+            | crate::Literal::Forbidden(_) => {}
+        }
+    }
+    out
 }
 
 /// The lowest stratum one rule's head may occupy.
@@ -1336,6 +1454,20 @@ fn rule_value(rule: &crate::Rule) -> mneme_core::Value {
 fn action_value(action: &crate::Action) -> mneme_core::Value {
     if let crate::Action::Union { left, right } = action {
         mneme_core::Value::record_named("union", vec![term_value(left), term_value(right)])
+    } else if let crate::Action::MergeEntity {
+        left,
+        right,
+        epistemic_cap,
+    } = action
+    {
+        let cap_val = match epistemic_cap {
+            Some(status) => mneme_core::Value::symbol(status.name()),
+            None => mneme_core::Value::symbol("none"),
+        };
+        mneme_core::Value::record_named(
+            "merge-entity",
+            vec![term_value(left), term_value(right), cap_val],
+        )
     } else if let crate::Action::UnionExpr { left, right } = action {
         mneme_core::Value::record_named(
             "union-expr",

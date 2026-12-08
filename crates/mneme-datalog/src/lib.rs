@@ -90,16 +90,23 @@ pub mod egraph;
 pub mod justification;
 pub mod maintained;
 pub mod repl;
+pub mod resolution;
 pub mod temporal;
 pub mod zset;
 pub use egraph::{
     Action, AstSizeCost, CostModel, DEFAULT_MAX_EGRAPH_REBUILD_ROUNDS, DEFAULT_MAX_EGRAPH_UNIONS,
     EClassTable, EGraphConfig, ENode, ExtractedTerm, LatticeMerge, LatticeOp, MAX_TERM_EXPR_DEPTH,
-    SKOLEM_ECLASS_LABEL, StoredENode, TermExpr, UNION_HEAD_PREDICATE, UnionFind, UnionStatus,
-    WeightedCost, is_skolem_eclass_id, skolem_eclass_id,
+    MergeAssertion, MergeProof, MergeProvenanceMode, SKOLEM_ECLASS_LABEL, StoredENode, TermExpr,
+    UNION_HEAD_PREDICATE, UnionFind, UnionStatus, WeightedCost, is_skolem_eclass_id,
+    skolem_eclass_id,
 };
 pub use justification::{
     DEFAULT_MAX_JUSTIFICATION_NODES, FactRef, Hypergraph, Node, NodeId, NodeOrigin, PremiseEdge,
+};
+pub use resolution::{
+    ALIAS_OF_RELATION, ALIAS_PREDICATE, AliasEquivalencePolicy, EntityNeighborhood,
+    EntityResolution, NeighborhoodFact, ResolvedEntityMember, SAME_ENTITY_PREDICATE,
+    entity_resolution_bundle, entity_resolution_rules,
 };
 pub type JustificationGraph = justification::Hypergraph;
 pub type JustificationNode = justification::Node;
@@ -302,6 +309,52 @@ impl Rule {
             head: Atom::new(UNION_HEAD_PREDICATE, vec![left.clone(), right.clone()]),
             body,
             actions: vec![Action::Union { left, right }],
+            lattice_merge: None,
+        }
+    }
+
+    /// Construct a provenance-tracked entity equivalence rule
+    /// (`Action::MergeEntity { left, right, epistemic_cap: None }`) that unifies
+    /// entity equivalence classes, records full merge evidence, and propagates
+    /// explicit `same_entity` merge provenance into re-keyed rows and joins.
+    pub fn merge_entity(
+        id: impl Into<String>,
+        left: Term,
+        right: Term,
+        body: Vec<Literal>,
+    ) -> Self {
+        Rule {
+            id: id.into(),
+            head: Atom::new(UNION_HEAD_PREDICATE, vec![left.clone(), right.clone()]),
+            body,
+            actions: vec![Action::MergeEntity {
+                left,
+                right,
+                epistemic_cap: None,
+            }],
+            lattice_merge: None,
+        }
+    }
+
+    /// Construct a provenance-tracked proposed entity equivalence rule
+    /// (`Action::MergeEntity { left, right, epistemic_cap: Some(EpistemicStatus::Proposed) }`)
+    /// that unifies entities strictly in the `Proposed` overlay tier (for example,
+    /// alias-derived equivalence proposals) and never silently promotes into `Accepted`.
+    pub fn propose_merge_entity(
+        id: impl Into<String>,
+        left: Term,
+        right: Term,
+        body: Vec<Literal>,
+    ) -> Self {
+        Rule {
+            id: id.into(),
+            head: Atom::new(UNION_HEAD_PREDICATE, vec![left.clone(), right.clone()]),
+            body,
+            actions: vec![Action::MergeEntity {
+                left,
+                right,
+                epistemic_cap: Some(EpistemicStatus::Proposed),
+            }],
             lattice_merge: None,
         }
     }
@@ -672,6 +725,9 @@ pub struct Build {
         String,
         std::collections::BTreeMap<Vec<mneme_core::Value>, FactData>,
     >,
+    /// Uncanonicalized base facts preserved for non-destructive entity resolution
+    /// and neighborhood lookups when e-graph rules are active.
+    pub(crate) original_base_facts: lineage::FactMap,
     /// Rows an `at` instant hid from `facts`: never served, but the premises
     /// of a served row may name them, so provenance still reads them.
     pub(crate) hidden_facts: lineage::FactMap,
@@ -745,6 +801,27 @@ impl Build {
     /// Projection-local, epistemic-stratified equivalence class table built for this projection.
     pub const fn eclasses(&self) -> &EClassTable {
         &self.eclasses
+    }
+
+    /// Resolve one entity non-destructively against admitted `same_entity` equivalences
+    /// in `stratum`, preserving every original `RecordId` and citing exact merge proofs.
+    pub fn resolve_entity(
+        &self,
+        entity: mneme_core::RecordId,
+        stratum: EpistemicStatus,
+    ) -> EntityResolution {
+        resolution::resolve_entity_in_build(self, entity, stratum)
+    }
+
+    /// Resolve one entity's complete equivalence-aware neighborhood (relations,
+    /// assertions, documents, and derived facts) within `stratum`, preserving original
+    /// entity IDs and citing the exact merge assertions bridging equivalent entities.
+    pub fn entity_neighborhood(
+        &self,
+        entity: mneme_core::RecordId,
+        stratum: EpistemicStatus,
+    ) -> EntityNeighborhood {
+        resolution::entity_neighborhood_in_build(self, entity, stratum)
     }
 
     /// Extract the lowest-cost algebraic term representing `target` from this build's
@@ -1166,6 +1243,7 @@ fn assembled_build(
             .into_iter()
             .map(|(predicate, store)| (predicate, store.rows))
             .collect(),
+        original_base_facts: evaluated.original_base_facts,
         hidden_facts: evaluated.hidden_facts,
         justifications: evaluated.justifications,
         negation_semantics: evaluated.negation_semantics,
@@ -1962,13 +2040,89 @@ pub(crate) fn dependency_coverage(build: &Build, predicate: &str) -> Vec<Coverag
         .collect()
 }
 
-fn matches_query_constants(query: &Query, terms: &[mneme_core::Value]) -> bool {
-    (query.constants.is_empty() || query.constants.len() == terms.len())
-        && query
-            .constants
-            .iter()
-            .zip(terms)
-            .all(|(constant, value)| constant.as_ref().is_none_or(|c| c == value))
+struct QueryConstantMatch {
+    bridged_pairs: Vec<(mneme_core::Value, mneme_core::Value)>,
+    epistemic: EpistemicStatus,
+}
+
+fn match_query_constants(
+    build: &Build,
+    query: &Query,
+    terms: &[mneme_core::Value],
+) -> Option<QueryConstantMatch> {
+    if !query.constants.is_empty() && query.constants.len() != terms.len() {
+        return None;
+    }
+    let mut bridged_pairs = Vec::new();
+    let mut epistemic = EpistemicStatus::Accepted;
+    for (constant, value) in query.constants.iter().zip(terms) {
+        let Some(expected) = constant else {
+            continue;
+        };
+        if expected == value {
+            continue;
+        }
+        if build.eclasses.is_empty() || !build.eclasses.are_equivalent_proposed(expected, value) {
+            return None;
+        }
+        if !build.eclasses.are_equivalent_accepted(expected, value) {
+            epistemic = epistemic.join(EpistemicStatus::Proposed);
+        }
+        bridged_pairs.push((expected.clone(), value.clone()));
+    }
+    Some(QueryConstantMatch {
+        bridged_pairs,
+        epistemic,
+    })
+}
+
+fn query_row_with_bridge_provenance(
+    build: &Build,
+    terms: &[mneme_core::Value],
+    data: &FactData,
+    matched: QueryConstantMatch,
+) -> QueryRow {
+    let mut supports = data.supports.clone();
+    let mut epistemic = data.epistemic.join(matched.epistemic);
+    if !matched.bridged_pairs.is_empty() {
+        let mut merge_premises = Vec::new();
+        if build.eclasses.has_tracked_merges() {
+            let mut seen = std::collections::BTreeSet::new();
+            for (expected, value) in &matched.bridged_pairs {
+                if let Some(proof) =
+                    build
+                        .eclasses
+                        .explain_equivalence(expected, value, EpistemicStatus::Proposed)
+                {
+                    epistemic = epistemic.join(proof.epistemic);
+                    for edge in proof.edges {
+                        if edge.provenance_mode == MergeProvenanceMode::TrackedEntity
+                            && seen.insert(edge.clone())
+                        {
+                            merge_premises.push(egraph::merge_edge_premise(&edge));
+                        }
+                    }
+                }
+            }
+        }
+        for support in &mut supports {
+            support.epistemic = support.epistemic.join(matched.epistemic);
+            for premise in &merge_premises {
+                if !support.premises.contains(premise) {
+                    support.premises.push(premise.clone());
+                }
+                support.sources.extend(premise.sources.iter().copied());
+                support.vaults.extend(premise.vaults.iter().cloned());
+                support.epistemic = support.epistemic.join(premise.epistemic);
+            }
+        }
+    }
+    QueryRow {
+        values: terms.to_vec(),
+        supports,
+        support_truncated: data.truncated,
+        epistemic,
+    }
 }
 
 pub(crate) fn matching_query_rows(build: &Build, query: &Query) -> Vec<QueryRow> {
@@ -1977,12 +2131,11 @@ pub(crate) fn matching_query_rows(build: &Build, query: &Query) -> Vec<QueryRow>
     };
     facts
         .iter()
-        .filter(|(terms, _)| matches_query_constants(query, terms))
-        .map(|(terms, data)| QueryRow {
-            values: terms.clone(),
-            supports: data.supports.clone(),
-            support_truncated: data.truncated,
-            epistemic: data.epistemic,
+        .filter_map(|(terms, data)| {
+            let matched = match_query_constants(build, query, terms)?;
+            Some(query_row_with_bridge_provenance(
+                build, terms, data, matched,
+            ))
         })
         .collect()
 }

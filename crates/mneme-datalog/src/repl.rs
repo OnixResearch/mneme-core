@@ -198,6 +198,7 @@ impl ReplSession {
             limit_reached: base.limit_reached,
             declaration_valid: true,
             facts: unwrap_fact_stores(&base.facts),
+            original_base_facts: crate::lineage::FactMap::new(),
             hidden_facts: crate::lineage::FactMap::new(),
             justifications: ivm.justifications.clone(),
             negation_semantics,
@@ -366,6 +367,25 @@ impl ReplSession {
     /// Projection-local, epistemic-stratified equivalence class table for the current session state.
     pub const fn eclasses(&self) -> &crate::EClassTable {
         &self.build.eclasses
+    }
+
+    /// Resolve one entity non-destructively against admitted `same_entity` equivalences
+    /// in `stratum`, preserving every original `RecordId` and citing exact merge proofs.
+    pub fn resolve_entity(
+        &self,
+        entity: mneme_core::RecordId,
+        stratum: crate::EpistemicStatus,
+    ) -> crate::EntityResolution {
+        self.build.resolve_entity(entity, stratum)
+    }
+
+    /// Resolve one entity's complete equivalence-aware neighborhood within `stratum`.
+    pub fn entity_neighborhood(
+        &self,
+        entity: mneme_core::RecordId,
+        stratum: crate::EpistemicStatus,
+    ) -> crate::EntityNeighborhood {
+        self.build.entity_neighborhood(entity, stratum)
     }
 
     /// Extract the lowest-cost term representing a ground expression, charging
@@ -806,6 +826,11 @@ impl ReplSession {
         };
         self.ivm.eclasses = evaluated.eclasses.clone();
         let step_work = evaluated.work.saturating_add(sync_work);
+        let original_base_facts = if is_egraph {
+            unwrap_fact_stores(&self.base.facts)
+        } else {
+            crate::lineage::FactMap::new()
+        };
         self.build = crate::Build {
             context: next_context.clone(),
             status: evaluated.status,
@@ -816,6 +841,7 @@ impl ReplSession {
             limit_reached: evaluated.limit_reached,
             declaration_valid: evaluated.declaration_valid,
             facts: next_facts,
+            original_base_facts,
             hidden_facts: crate::lineage::FactMap::new(),
             justifications: evaluated.justifications,
             negation_semantics: evaluated.negation_semantics,
@@ -868,6 +894,7 @@ impl ReplSession {
             limit_reached: false,
             declaration_valid: true,
             facts: ivm_result.next_facts,
+            original_base_facts: crate::lineage::FactMap::new(),
             hidden_facts: crate::lineage::FactMap::new(),
             justifications,
             negation_semantics,
@@ -1014,6 +1041,11 @@ impl ReplSession {
         self.ivm.eclasses = evaluated.eclasses.clone();
         let step_work = evaluated.work.saturating_add(sync_work);
 
+        let original_base_facts = if crate::egraph::bundle_has_rules(&candidate_program.bundle) {
+            unwrap_fact_stores(&self.base.facts)
+        } else {
+            crate::lineage::FactMap::new()
+        };
         self.build = crate::Build {
             context: next_context.clone(),
             status: evaluated.status,
@@ -1024,6 +1056,7 @@ impl ReplSession {
             limit_reached: evaluated.limit_reached,
             declaration_valid: evaluated.declaration_valid,
             facts: next_facts,
+            original_base_facts,
             hidden_facts: crate::lineage::FactMap::new(),
             justifications: evaluated.justifications,
             negation_semantics: evaluated.negation_semantics,
@@ -1288,6 +1321,7 @@ impl ReplSession {
             &next_base,
             next_context.served_revision,
         );
+        let original_base_facts = unwrap_fact_stores(&next_base.facts);
         self.base = next_base;
         self.ivm.eclasses = evaluated.eclasses.clone();
         self.ivm.justifications = evaluated.justifications.clone();
@@ -1301,6 +1335,7 @@ impl ReplSession {
             limit_reached: false,
             declaration_valid: evaluated.declaration_valid,
             facts: next_facts,
+            original_base_facts,
             hidden_facts: crate::lineage::FactMap::new(),
             justifications: evaluated.justifications,
             negation_semantics: evaluated.negation_semantics,
@@ -1453,6 +1488,7 @@ impl ReplSession {
             limit_reached: false,
             declaration_valid: true,
             facts: ivm_result.next_facts,
+            original_base_facts: crate::lineage::FactMap::new(),
             hidden_facts: crate::lineage::FactMap::new(),
             justifications,
             negation_semantics,
@@ -1856,6 +1892,23 @@ fn find_independent_derived_predicates(
     let tainted_bases = find_eclass_tainted_base_predicates(base_facts, old_eclasses);
     let mut tainted = affected.clone();
     tainted.extend(tainted_bases);
+    if crate::egraph::bundle_has_merge_entity_rules(&next_program.bundle)
+        && affected_feeds_egraph_rule(&next_program.bundle, affected)
+    {
+        for entity_base in [
+            "entity",
+            "relation",
+            "assertion",
+            "denial",
+            "hypothesis",
+            "document",
+            "evidence",
+            "challenge",
+            "derivation",
+        ] {
+            tainted.insert(entity_base.to_owned());
+        }
+    }
     for rule in &next_program.bundle.rules {
         if !rule.actions.is_empty() || rule.lattice_merge.is_some() {
             tainted.insert(rule.head.predicate.clone());

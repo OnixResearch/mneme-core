@@ -23,6 +23,7 @@ pub const MAX_TERM_EXPR_DEPTH: u32 = 16;
 pub const SKOLEM_ECLASS_LABEL: &str = "eclass";
 const SKOLEM_HEX_LEN: usize = 16;
 const MAX_ENODES_PER_TIER: usize = 200_000;
+const MAX_MERGE_ASSERTIONS: usize = 200_000;
 const MAX_EXPR_WORKLIST: usize = 4_096;
 
 /// Configuration bounding projection-local e-graph equality saturation.
@@ -191,6 +192,94 @@ fn format_value(value: &mneme_core::Value, mut out: String) -> String {
     out
 }
 
+/// How an e-graph union action records and propagates merge provenance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MergeProvenanceMode {
+    /// Record merge evidence in [`EClassTable`] for proof inspection without
+    /// injecting merge premises into re-keyed Datalog rows.
+    EGraphOnly,
+    /// Record merge evidence in [`EClassTable`] AND attach explicit `same_entity`
+    /// merge premises onto every re-keyed row and derived join traversing the edge.
+    TrackedEntity,
+}
+
+/// One evidence-backed equivalence assertion recorded when a union or entity-merge
+/// rule fires in the epistemic e-graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeAssertion {
+    /// First entity/value (deterministically ordered so `left <= right`).
+    pub left: mneme_core::Value,
+    /// Second entity/value (deterministically ordered so `left <= right`).
+    pub right: mneme_core::Value,
+    /// Rule identifier that admitted this equivalence edge.
+    pub rule_id: String,
+    /// Epistemic status of this merge edge (`Accepted` or `Proposed`).
+    pub epistemic: crate::EpistemicStatus,
+    /// Whether this edge propagates explicit merge premises onto re-keyed rows.
+    pub provenance_mode: MergeProvenanceMode,
+    /// Canonical assertion or relation record IDs grounding this merge edge.
+    pub canonical_roots: std::collections::BTreeSet<mneme_core::RecordId>,
+    /// Corroborating source/revision roots backing this merge edge.
+    pub sources: std::collections::BTreeSet<crate::SourceKey>,
+    /// Originating vault aliases backing this merge edge.
+    pub vaults: std::collections::BTreeSet<String>,
+    /// Structured coalesced valid-time validity of this merge edge.
+    pub validity: crate::FactValidity,
+    /// Scope in which this merge assertion was admitted.
+    pub scope: Option<mneme_core::ScopeId>,
+}
+
+impl MergeAssertion {
+    /// Construct a normalized [`MergeAssertion`] with `left <= right`.
+    pub fn normalized(mut self) -> Self {
+        if self.left > self.right {
+            std::mem::swap(&mut self.left, &mut self.right);
+        }
+        self
+    }
+
+    fn sort_key(&self) -> impl Ord + '_ {
+        (
+            &self.left,
+            &self.right,
+            &self.rule_id,
+            self.epistemic,
+            self.provenance_mode,
+            &self.canonical_roots,
+            &self.sources,
+            &self.vaults,
+            self.validity.to_temporal_parameters(),
+            &self.scope,
+        )
+    }
+}
+
+impl PartialOrd for MergeAssertion {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MergeAssertion {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
+/// Deterministic, minimal-stratum witness chain of [`MergeAssertion`] edges
+/// proving that two values belong to the same equivalence class.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeProof {
+    pub from: mneme_core::Value,
+    pub to: mneme_core::Value,
+    pub epistemic: crate::EpistemicStatus,
+    pub edges: Vec<MergeAssertion>,
+    pub canonical_roots: std::collections::BTreeSet<mneme_core::RecordId>,
+    pub sources: std::collections::BTreeSet<crate::SourceKey>,
+    pub vaults: std::collections::BTreeSet<String>,
+    pub validity: crate::FactValidity,
+}
+
 /// An equality-saturation action executed when a rule body matches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -199,6 +288,19 @@ pub enum Action {
     Union {
         left: crate::Term,
         right: crate::Term,
+    },
+    /// Evidence-backed entity equivalence merge: unions `left` and `right` in the
+    /// epistemic e-graph, records the full [`MergeAssertion`] evidence, and attaches
+    /// explicit `same_entity` merge provenance onto every re-keyed row and derived
+    /// join traversing this equivalence edge.
+    ///
+    /// When `epistemic_cap` is `Some(EpistemicStatus::Proposed)`, the merge is capped
+    /// to the `Proposed` overlay tier (for alias-derived equivalence proposals) and
+    /// can never silently promote into `Accepted`.
+    MergeEntity {
+        left: crate::Term,
+        right: crate::Term,
+        epistemic_cap: Option<crate::EpistemicStatus>,
     },
     /// Evaluate two algebraic term expressions, hashconsing any intermediate e-nodes
     /// as Skolem e-classes, and union their root e-classes in the rule's epistemic tier.
@@ -597,6 +699,9 @@ pub struct EClassTable {
     proposed: UnionFind,
     accepted_enodes: std::collections::BTreeMap<ENode, mneme_core::Value>,
     proposed_enodes: std::collections::BTreeMap<ENode, mneme_core::Value>,
+    merge_assertions: std::collections::BTreeSet<MergeAssertion>,
+    has_tracked_merges: bool,
+    new_tracked_merge_added: bool,
     accepted_unions: u64,
     proposed_unions: u64,
     rebuild_rounds: u64,
@@ -623,6 +728,143 @@ impl EClassTable {
         let (next, status) = std::mem::take(self).into_union(left, right, epistemic);
         *self = next;
         status
+    }
+
+    /// Record an evidence-backed [`MergeAssertion`] and merge its endpoints at its
+    /// epistemic tier without losing either original entity identifier.
+    pub fn union_with_evidence(&mut self, assertion: MergeAssertion) -> UnionStatus {
+        let (next, status) = std::mem::take(self).into_union_with_evidence(assertion);
+        *self = next;
+        status
+    }
+
+    pub(crate) fn into_union_with_evidence(
+        mut self,
+        assertion: MergeAssertion,
+    ) -> (Self, UnionStatus) {
+        let assertion = assertion.normalized();
+        if assertion.left == assertion.right || !assertion.epistemic.is_active() {
+            return (self, UnionStatus::Unchanged);
+        }
+        let left = assertion.left.clone();
+        let right = assertion.right.clone();
+        let epistemic = assertion.epistemic;
+        let is_tracked = assertion.provenance_mode == MergeProvenanceMode::TrackedEntity;
+        if self.merge_assertions.len() < MAX_MERGE_ASSERTIONS {
+            let is_inserted = self.merge_assertions.insert(assertion);
+            if is_tracked {
+                self.has_tracked_merges = true;
+                if is_inserted {
+                    self.new_tracked_merge_added = true;
+                }
+            }
+        }
+        self.into_union(&left, &right, epistemic)
+    }
+
+    /// All active evidence-backed merge assertions recorded in this e-class table.
+    pub const fn merge_assertions(&self) -> &std::collections::BTreeSet<MergeAssertion> {
+        &self.merge_assertions
+    }
+
+    /// Whether any provenance-tracked entity merge (`Action::MergeEntity`) is active.
+    pub const fn has_tracked_merges(&self) -> bool {
+        self.has_tracked_merges
+    }
+
+    pub(crate) fn take_new_tracked_merge_flag(&mut self) -> bool {
+        std::mem::replace(&mut self.new_tracked_merge_added, false)
+    }
+
+    /// All original values/entity IDs belonging to `value`'s equivalence class within `stratum`.
+    ///
+    /// Always includes `value` itself; never overwrites or discards original IDs.
+    pub fn class_members(
+        &self,
+        value: &mneme_core::Value,
+        stratum: crate::EpistemicStatus,
+    ) -> std::collections::BTreeSet<mneme_core::Value> {
+        let mut members = std::collections::BTreeSet::from([value.clone()]);
+        if stratum == crate::EpistemicStatus::Rejected {
+            return members;
+        }
+        let tier = if stratum == crate::EpistemicStatus::Accepted {
+            &self.accepted
+        } else {
+            &self.proposed
+        };
+        let target_rep = tier.find_ref(value);
+        if let Some(found) = tier.classes().remove(target_rep) {
+            members.extend(found);
+        }
+        members
+    }
+
+    /// All active [`MergeAssertion`] edges connecting members of `value`'s equivalence
+    /// class within `stratum`.
+    pub fn class_assertions(
+        &self,
+        value: &mneme_core::Value,
+        stratum: crate::EpistemicStatus,
+    ) -> Vec<MergeAssertion> {
+        if stratum == crate::EpistemicStatus::Rejected {
+            return Vec::new();
+        }
+        let members = self.class_members(value, stratum);
+        self.merge_assertions
+            .iter()
+            .filter(|edge| {
+                edge.epistemic >= stratum
+                    && members.contains(&edge.left)
+                    && members.contains(&edge.right)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Construct a deterministic, minimal-stratum [`MergeProof`] citing the exact
+    /// [`MergeAssertion`] edge(s) that bridge `from` and `to` within `stratum`.
+    ///
+    /// Whenever `from` and `to` are equivalent using exclusively `Accepted` edges,
+    /// returns an `Accepted` proof even if `stratum` is `Proposed`.
+    pub fn explain_equivalence(
+        &self,
+        from: &mneme_core::Value,
+        to: &mneme_core::Value,
+        stratum: crate::EpistemicStatus,
+    ) -> Option<MergeProof> {
+        if stratum == crate::EpistemicStatus::Rejected {
+            return None;
+        }
+        if from == to {
+            return Some(MergeProof {
+                from: from.clone(),
+                to: to.clone(),
+                epistemic: crate::EpistemicStatus::Accepted,
+                edges: Vec::new(),
+                canonical_roots: std::collections::BTreeSet::new(),
+                sources: std::collections::BTreeSet::new(),
+                vaults: std::collections::BTreeSet::new(),
+                validity: crate::FactValidity::always(),
+            });
+        }
+        if self.are_equivalent_accepted(from, to) {
+            return find_shortest_merge_proof(
+                &self.merge_assertions,
+                from,
+                to,
+                crate::EpistemicStatus::Accepted,
+            );
+        }
+        if stratum == crate::EpistemicStatus::Proposed && self.are_equivalent_proposed(from, to) {
+            return find_shortest_merge_proof(
+                &self.merge_assertions,
+                from,
+                to,
+                crate::EpistemicStatus::Proposed,
+            );
+        }
+        None
     }
 
     pub(crate) fn into_union(
@@ -760,12 +1002,13 @@ impl EClassTable {
         self.rebuild_rounds
     }
 
-    /// Whether no unions or algebraic e-nodes have been recorded in either tier.
+    /// Whether no unions, merge assertions, or algebraic e-nodes have been recorded in either tier.
     pub fn is_empty(&self) -> bool {
         self.accepted.is_empty()
             && self.proposed.is_empty()
             && self.accepted_enodes.is_empty()
             && self.proposed_enodes.is_empty()
+            && self.merge_assertions.is_empty()
     }
 
     /// Whether unions have been added since the last `rebuild`.
@@ -778,12 +1021,13 @@ impl EClassTable {
         self.proposed.contains(value)
     }
 
-    /// Whether two e-class tables have identical equivalence classes and stored e-nodes
-    /// (ignoring operational counters such as `rebuild_rounds`).
+    /// Whether two e-class tables have identical equivalence classes, stored e-nodes,
+    /// and evidence-backed merge assertions (ignoring operational counters such as `rebuild_rounds`).
     pub fn semantic_eq(&self, other: &Self) -> bool {
         self.accepted == other.accepted
             && self.proposed == other.proposed
             && self.enodes() == other.enodes()
+            && self.merge_assertions == other.merge_assertions
     }
 
     /// Intern (hashcons) an algebraic e-node `constructor(args...)` at `status`, returning
@@ -1108,6 +1352,129 @@ impl EClassTable {
         self.is_dirty = false;
         self
     }
+}
+
+fn find_shortest_merge_proof(
+    assertions: &std::collections::BTreeSet<MergeAssertion>,
+    from: &mneme_core::Value,
+    to: &mneme_core::Value,
+    min_epistemic: crate::EpistemicStatus,
+) -> Option<MergeProof> {
+    let mut adj: std::collections::BTreeMap<
+        &mneme_core::Value,
+        std::collections::BTreeMap<&mneme_core::Value, Vec<&MergeAssertion>>,
+    > = std::collections::BTreeMap::new();
+    for edge in assertions {
+        if edge.epistemic < min_epistemic {
+            continue;
+        }
+        adj.entry(&edge.left)
+            .or_default()
+            .entry(&edge.right)
+            .or_default()
+            .push(edge);
+        adj.entry(&edge.right)
+            .or_default()
+            .entry(&edge.left)
+            .or_default()
+            .push(edge);
+    }
+    let mut parent: std::collections::BTreeMap<&mneme_core::Value, &mneme_core::Value> =
+        std::collections::BTreeMap::new();
+    let mut queue = std::collections::VecDeque::new();
+    let mut visited = std::collections::BTreeSet::from([from]);
+    queue.push_back(from);
+    let max_visits = adj.len().saturating_add(1);
+    let mut is_found = false;
+    for _ in 0..max_visits {
+        let Some(current) = queue.pop_front() else {
+            break;
+        };
+        if current == to {
+            is_found = true;
+            break;
+        }
+        if let Some(neighbors) = adj.get(current) {
+            for &neighbor in neighbors.keys() {
+                if visited.insert(neighbor) {
+                    parent.insert(neighbor, current);
+                    queue.push_back(neighbor);
+                }
+            }
+        }
+    }
+    if !is_found {
+        return None;
+    }
+    let mut path_nodes = Vec::new();
+    let mut cursor = to;
+    for _ in 0..max_visits {
+        path_nodes.push(cursor);
+        if cursor == from {
+            break;
+        }
+        let &prev = parent.get(cursor)?;
+        cursor = prev;
+    }
+    path_nodes.reverse();
+    assemble_merge_proof(&adj, &path_nodes, from, to)
+}
+
+fn assemble_merge_proof(
+    adj: &std::collections::BTreeMap<
+        &mneme_core::Value,
+        std::collections::BTreeMap<&mneme_core::Value, Vec<&MergeAssertion>>,
+    >,
+    path_nodes: &[&mneme_core::Value],
+    from: &mneme_core::Value,
+    to: &mneme_core::Value,
+) -> Option<MergeProof> {
+    let mut edges = Vec::new();
+    let mut canonical_roots = std::collections::BTreeSet::new();
+    let mut sources = std::collections::BTreeSet::new();
+    let mut vaults = std::collections::BTreeSet::new();
+    let mut overall_epistemic = crate::EpistemicStatus::Accepted;
+    let mut overall_validity = crate::FactValidity::always();
+    for pair in path_nodes.windows(2) {
+        let hop_edges = adj.get(pair[0]).and_then(|map| map.get(pair[1]))?;
+        let mut hop_epistemic = crate::EpistemicStatus::Rejected;
+        let mut hop_validity: Option<crate::FactValidity> = None;
+        for &edge in hop_edges {
+            edges.push(edge.clone());
+            canonical_roots.extend(edge.canonical_roots.iter().copied());
+            sources.extend(edge.sources.iter().copied());
+            vaults.extend(edge.vaults.iter().cloned());
+            hop_epistemic = hop_epistemic.union(edge.epistemic);
+            hop_validity = Some(match hop_validity {
+                None => edge.validity.clone(),
+                Some(current) => current
+                    .union_bounded(
+                        &edge.validity,
+                        crate::DEFAULT_MAX_INTERVALS_PER_FACT,
+                        u64::MAX,
+                    )
+                    .map_or(current, |bounded| bounded.validity),
+            });
+        }
+        overall_epistemic = overall_epistemic.join(hop_epistemic);
+        if let Some(hop_val) = hop_validity {
+            overall_validity = overall_validity
+                .intersect_bounded(&hop_val, crate::DEFAULT_MAX_INTERVALS_PER_FACT, u64::MAX)
+                .map_or(overall_validity, |bounded| {
+                    crate::FactValidity::Known(bounded.set)
+                });
+        }
+    }
+    Some(MergeProof {
+        from: from.clone(),
+        to: to.clone(),
+        epistemic: overall_epistemic,
+        edges,
+        canonical_roots,
+        sources,
+        vaults,
+        validity: overall_validity,
+    })
 }
 
 fn canonicalize_enode_accepted(table: &EClassTable, node: &ENode) -> ENode {
@@ -1711,6 +2078,15 @@ pub(crate) fn bundle_has_rules(bundle: &crate::RuleBundle) -> bool {
         .any(|rule| !rule.actions.is_empty() || rule.lattice_merge.is_some())
 }
 
+/// Whether a rule bundle declares any provenance-tracked entity merge action.
+pub(crate) fn bundle_has_merge_entity_rules(bundle: &crate::RuleBundle) -> bool {
+    bundle.rules.iter().any(|rule| {
+        rule.actions
+            .iter()
+            .any(|action| matches!(action, Action::MergeEntity { .. }))
+    })
+}
+
 /// Collect validated per-predicate functional lattice merge specifications.
 pub(crate) fn collect_lattice_specs(
     bundle: &crate::RuleBundle,
@@ -1727,12 +2103,24 @@ pub(crate) fn collect_lattice_specs(
     specs
 }
 
+/// Evidence grounding one e-graph union or entity-merge rule firing.
+#[derive(Clone, Debug)]
+pub(crate) struct ActionEvidence {
+    pub rule_id: String,
+    pub canonical_roots: std::collections::BTreeSet<mneme_core::RecordId>,
+    pub sources: std::collections::BTreeSet<crate::SourceKey>,
+    pub vaults: std::collections::BTreeSet<String>,
+    pub validity: crate::FactValidity,
+    pub scope: Option<mneme_core::ScopeId>,
+}
+
 /// Owned input for executing all actions for one matched binding.
 pub(crate) struct ActionStepInput<'a> {
     pub eclasses: EClassTable,
     pub rule: &'a crate::Rule,
     pub binding: &'a crate::engine::Binding,
     pub epistemic: crate::EpistemicStatus,
+    pub evidence: Option<ActionEvidence>,
     pub max_unions: u64,
     pub remaining_steps: u64,
 }
@@ -1753,6 +2141,8 @@ struct ActionExecState {
     binding: crate::engine::Binding,
     var_epistemic: std::collections::BTreeMap<String, crate::EpistemicStatus>,
     base_epistemic: crate::EpistemicStatus,
+    head_epistemic_cap: Option<crate::EpistemicStatus>,
+    evidence: Option<ActionEvidence>,
     max_unions: u64,
     remaining_steps: u64,
     steps: u64,
@@ -1769,6 +2159,7 @@ pub(crate) fn apply_rule_actions_step(input: ActionStepInput<'_>) -> ActionStepR
         rule,
         binding,
         epistemic,
+        evidence,
         max_unions,
         remaining_steps,
     } = input;
@@ -1788,6 +2179,8 @@ pub(crate) fn apply_rule_actions_step(input: ActionStepInput<'_>) -> ActionStepR
         binding: binding.clone(),
         var_epistemic: std::collections::BTreeMap::new(),
         base_epistemic: epistemic,
+        head_epistemic_cap: None,
+        evidence,
         max_unions,
         remaining_steps,
         steps: 0,
@@ -1801,7 +2194,10 @@ pub(crate) fn apply_rule_actions_step(input: ActionStepInput<'_>) -> ActionStepR
             break;
         }
     }
-    let head_epistemic = compute_head_epistemic(rule, &state.var_epistemic, epistemic);
+    let mut head_epistemic = compute_head_epistemic(rule, &state.var_epistemic, epistemic);
+    if let Some(cap) = state.head_epistemic_cap {
+        head_epistemic = head_epistemic.join(cap);
+    }
     ActionStepResult {
         eclasses: state.eclasses,
         binding: state.binding,
@@ -1842,7 +2238,48 @@ fn execute_one_action(mut state: ActionExecState, action: &Action) -> ActionExec
         let Some((right_val, right_epi)) = resolve_term_with_epistemic(&state, right) else {
             return state;
         };
-        return apply_union_in_state(state, &left_val, &right_val, left_epi.join(right_epi));
+        return apply_union_in_state(
+            state,
+            &left_val,
+            &right_val,
+            left_epi.join(right_epi),
+            MergeProvenanceMode::EGraphOnly,
+        );
+    }
+    if let Action::MergeEntity {
+        left,
+        right,
+        epistemic_cap,
+    } = action
+    {
+        let (next_state, is_ok) = charge_action_step(state);
+        state = next_state;
+        if !is_ok {
+            return state;
+        }
+        if let Some(cap) = epistemic_cap {
+            state.head_epistemic_cap = Some(match state.head_epistemic_cap {
+                Some(existing) => existing.join(*cap),
+                None => *cap,
+            });
+        }
+        let Some((left_val, left_epi)) = resolve_term_with_epistemic(&state, left) else {
+            return state;
+        };
+        let Some((right_val, right_epi)) = resolve_term_with_epistemic(&state, right) else {
+            return state;
+        };
+        let mut eff_epi = left_epi.join(right_epi);
+        if let Some(cap) = epistemic_cap {
+            eff_epi = eff_epi.join(*cap);
+        }
+        return apply_union_in_state(
+            state,
+            &left_val,
+            &right_val,
+            eff_epi,
+            MergeProvenanceMode::TrackedEntity,
+        );
     }
     if let Action::UnionExpr { left, right } = action {
         let (next_state, left_res) = eval_term_expr_in_state(state, left);
@@ -1866,7 +2303,13 @@ fn execute_one_action(mut state: ActionExecState, action: &Action) -> ActionExec
         if !is_ok {
             return state;
         }
-        return apply_union_in_state(state, &left_val, &right_val, left_epi.join(right_epi));
+        return apply_union_in_state(
+            state,
+            &left_val,
+            &right_val,
+            left_epi.join(right_epi),
+            MergeProvenanceMode::EGraphOnly,
+        );
     }
     if let Action::Make {
         constructor,
@@ -1920,21 +2363,67 @@ fn resolve_term_with_epistemic(
     Some((val, epi))
 }
 
+fn build_merge_assertion(
+    evidence: &ActionEvidence,
+    left_val: &mneme_core::Value,
+    right_val: &mneme_core::Value,
+    epistemic: crate::EpistemicStatus,
+    provenance_mode: MergeProvenanceMode,
+) -> MergeAssertion {
+    MergeAssertion {
+        left: left_val.clone(),
+        right: right_val.clone(),
+        rule_id: evidence.rule_id.clone(),
+        epistemic,
+        provenance_mode,
+        canonical_roots: evidence.canonical_roots.clone(),
+        sources: evidence.sources.clone(),
+        vaults: evidence.vaults.clone(),
+        validity: evidence.validity.clone(),
+        scope: evidence.scope.clone(),
+    }
+    .normalized()
+}
+
 fn apply_union_in_state(
     mut state: ActionExecState,
     left_val: &mneme_core::Value,
     right_val: &mneme_core::Value,
     epistemic: crate::EpistemicStatus,
+    provenance_mode: MergeProvenanceMode,
 ) -> ActionExecState {
-    if !would_merge(&state.eclasses, left_val, right_val, epistemic) {
+    if left_val == right_val || !epistemic.is_active() {
         return state;
     }
-    if state.eclasses.total_unions() >= state.max_unions {
+    let is_merging = would_merge(&state.eclasses, left_val, right_val, epistemic);
+    if is_merging && state.eclasses.total_unions() >= state.max_unions {
         state.is_union_limit_hit = true;
         return state;
     }
+    let assertion = state
+        .evidence
+        .as_ref()
+        .map(|ev| build_merge_assertion(ev, left_val, right_val, epistemic, provenance_mode));
+    if !is_merging {
+        if let Some(assertion) = assertion
+            && state.eclasses.merge_assertions.len() < MAX_MERGE_ASSERTIONS
+        {
+            let is_tracked = assertion.provenance_mode == MergeProvenanceMode::TrackedEntity;
+            let is_inserted = state.eclasses.merge_assertions.insert(assertion);
+            if is_tracked {
+                state.eclasses.has_tracked_merges = true;
+                if is_inserted {
+                    state.eclasses.new_tracked_merge_added = true;
+                }
+            }
+        }
+        return state;
+    }
     let taken = std::mem::take(&mut state.eclasses);
-    let (next_eclasses, status) = taken.into_union(left_val, right_val, epistemic);
+    let (next_eclasses, status) = match assertion {
+        Some(assertion) => taken.into_union_with_evidence(assertion),
+        None => taken.into_union(left_val, right_val, epistemic),
+    };
     state.eclasses = next_eclasses;
     if status == UnionStatus::Merged {
         state.is_merged = true;
@@ -2210,6 +2699,10 @@ fn execute_rebuild_pass(input: RebuildInput<'_>, is_unions_dirty: bool) -> Rebui
     })
 }
 
+fn should_preserve_uncanonicalized(predicate: &str, eclasses: &EClassTable) -> bool {
+    eclasses.has_tracked_merges() && predicate == crate::SAME_ENTITY_PREDICATE
+}
+
 /// Every row whose key the coming rebuild pass may move: a plain row whose
 /// terms canonicalize differently, and a lattice row whose key columns move
 /// or whose group folds it together with another row.
@@ -2221,6 +2714,9 @@ fn rekeyed_rows(
 ) -> std::collections::BTreeSet<crate::FactRef> {
     let mut rekeyed = std::collections::BTreeSet::new();
     for (predicate, store) in facts {
+        if should_preserve_uncanonicalized(predicate, eclasses) {
+            continue;
+        }
         let keys = match lattice_specs.get(predicate) {
             Some(spec) => rekeyed_lattice_keys(store, *spec, eclasses),
             None if is_unions_dirty => store
@@ -2290,6 +2786,9 @@ fn rebuild_all_predicates(input: AllPredicatesRebuildInput<'_>) -> RebuildOutput
     let mut is_timeout = false;
 
     for predicate in predicates {
+        if should_preserve_uncanonicalized(&predicate, &input.eclasses) {
+            continue;
+        }
         let lattice = input.lattice_specs.get(&predicate).copied();
         if !input.is_unions_dirty && lattice.is_none() {
             continue;
@@ -2517,6 +3016,102 @@ struct RowsRebuildResult {
     is_timeout: bool,
 }
 
+/// Build a [`crate::Premise`] representing one tracked [`MergeAssertion`] edge.
+pub(crate) fn merge_edge_premise(edge: &MergeAssertion) -> crate::Premise {
+    let canonical = (edge.canonical_roots.len() == 1)
+        .then(|| edge.canonical_roots.iter().next().copied())
+        .flatten();
+    let vault = (edge.vaults.len() == 1)
+        .then(|| edge.vaults.iter().next().cloned())
+        .flatten();
+    crate::Premise {
+        predicate: crate::SAME_ENTITY_PREDICATE.to_owned(),
+        terms: vec![edge.left.clone(), edge.right.clone()],
+        canonical,
+        canonical_roots: edge.canonical_roots.clone(),
+        sources: edge.sources.clone(),
+        source_availability: None,
+        vault,
+        vaults: edge.vaults.clone(),
+        absent: false,
+        coverage: None,
+        epistemic: edge.epistemic,
+    }
+}
+
+/// Attach explicit `same_entity` merge provenance from `eclasses` onto a fact
+/// whose key moved from `old_key` to `canon_key`.
+fn attach_merge_provenance_to_fact(
+    mut data: crate::FactData,
+    eclasses: &EClassTable,
+    old_key: &[mneme_core::Value],
+    canon_key: &[mneme_core::Value],
+    max_intervals: u64,
+) -> crate::FactData {
+    if !eclasses.has_tracked_merges() {
+        return data;
+    }
+    let mut tracked_edges: std::collections::BTreeSet<MergeAssertion> =
+        std::collections::BTreeSet::new();
+    let mut combined_validity = crate::FactValidity::always();
+    for (old_term, canon_term) in old_key.iter().zip(canon_key.iter()) {
+        if old_term == canon_term {
+            continue;
+        }
+        let Some(proof) =
+            eclasses.explain_equivalence(old_term, canon_term, crate::EpistemicStatus::Proposed)
+        else {
+            continue;
+        };
+        let mut has_tracked = false;
+        for edge in proof.edges {
+            if edge.provenance_mode == MergeProvenanceMode::TrackedEntity {
+                has_tracked = true;
+                tracked_edges.insert(edge);
+            }
+        }
+        if has_tracked
+            && let Some(bounded) =
+                combined_validity.intersect_bounded(&proof.validity, max_intervals, u64::MAX)
+        {
+            combined_validity = crate::FactValidity::Known(bounded.set);
+        }
+    }
+    if tracked_edges.is_empty() {
+        return data;
+    }
+    if let Some(bounded) =
+        data.validity
+            .intersect_bounded(&combined_validity, max_intervals, u64::MAX)
+    {
+        data.validity = crate::FactValidity::Known(bounded.set);
+        if bounded.is_truncated {
+            data.truncated = true;
+        }
+    }
+    let merge_premises: Vec<crate::Premise> =
+        tracked_edges.iter().map(merge_edge_premise).collect();
+    for edge in &tracked_edges {
+        data.canonical_roots
+            .extend(edge.canonical_roots.iter().copied());
+        data.sources.extend(edge.sources.iter().copied());
+        data.vaults.extend(edge.vaults.iter().cloned());
+        data.epistemic = data.epistemic.join(edge.epistemic);
+    }
+    for support in &mut data.supports {
+        for premise in &merge_premises {
+            if !support.premises.contains(premise) {
+                support.premises.push(premise.clone());
+            }
+            support.sources.extend(premise.sources.iter().copied());
+            support.vaults.extend(premise.vaults.iter().cloned());
+            support.epistemic = support.epistemic.join(premise.epistemic);
+        }
+        support.temporal_parameters = data.validity.to_temporal_parameters();
+    }
+    data
+}
+
 fn rebuild_plain_rows(args: PlainRowsArgs<'_>) -> RowsRebuildResult {
     let max_entries = args.old_rows.len();
     let mut state = RowsRebuildResult {
@@ -2539,6 +3134,13 @@ fn rebuild_plain_rows(args: PlainRowsArgs<'_>) -> RowsRebuildResult {
             if state.changed_keys.len() < max_entries {
                 state.changed_keys.insert(canon_key.clone());
             }
+            data = attach_merge_provenance_to_fact(
+                data,
+                args.eclasses,
+                &old_key,
+                &canon_key,
+                args.max_intervals,
+            );
         }
         if canon_epistemic == crate::EpistemicStatus::Proposed {
             data = demote_fact_data_to_proposed(data);
@@ -3104,6 +3706,8 @@ pub(crate) fn evaluate_incremental_rule_change(
         None
     };
     let prev_acc_unions = initial_eclasses.accepted_unions();
+    let mut initial_eclasses = initial_eclasses;
+    let _ = initial_eclasses.take_new_tracked_merge_flag();
     let mut evaluation =
         crate::engine::build_incremental_evaluation(crate::engine::IncrementalEvalSetup {
             base,
@@ -3126,10 +3730,12 @@ pub(crate) fn evaluate_incremental_rule_change(
         Some(seed_rule_ids),
     );
     crate::engine::update_derived_coverage(&mut evaluation);
-    let is_proposed_upgraded = prev_eclasses_snapshot.as_ref().is_some_and(|prev| {
-        evaluation.eclasses.accepted_unions() > prev_acc_unions
-            && did_promote_proposed_union(prev, &evaluation.eclasses)
-    });
+    let has_new_tracked_merge = evaluation.eclasses.take_new_tracked_merge_flag();
+    let is_proposed_upgraded = has_new_tracked_merge
+        || prev_eclasses_snapshot.as_ref().is_some_and(|prev| {
+            evaluation.eclasses.accepted_unions() > prev_acc_unions
+                && did_promote_proposed_union(prev, &evaluation.eclasses)
+        });
     let build_facts = crate::engine::finalize_incremental_build_facts(evaluation);
     IncrementalEGraphResult {
         build_facts,
@@ -3179,6 +3785,8 @@ pub(crate) fn evaluate_incremental_advance(
         None
     };
     let prev_acc_unions = initial_eclasses.accepted_unions();
+    let mut initial_eclasses = initial_eclasses;
+    let _ = initial_eclasses.take_new_tracked_merge_flag();
     let mut evaluation =
         crate::engine::build_incremental_evaluation(crate::engine::IncrementalEvalSetup {
             base: next_base,
@@ -3200,7 +3808,9 @@ pub(crate) fn evaluate_incremental_advance(
     let touched_predicates =
         crate::engine::evaluate_strata_incremental(&mut evaluation, &strata, initial_delta, None);
     crate::engine::update_derived_coverage(&mut evaluation);
+    let has_new_tracked_merge = evaluation.eclasses.take_new_tracked_merge_flag();
     let is_proposed_upgraded = is_proposed_demoted
+        || has_new_tracked_merge
         || prev_eclasses_snapshot.as_ref().is_some_and(|prev| {
             evaluation.eclasses.accepted_unions() > prev_acc_unions
                 && did_promote_proposed_union(prev, &evaluation.eclasses)
@@ -3289,6 +3899,44 @@ fn group_rules_by_stratum<'a>(
     strata
 }
 
+fn is_tracked_merge_delta_row(
+    bundle: &crate::RuleBundle,
+    predicate: &str,
+    key: &[mneme_core::Value],
+) -> bool {
+    if !bundle_has_merge_entity_rules(bundle) {
+        return false;
+    }
+    if predicate == "assertion" {
+        return key
+            .get(1)
+            .and_then(mneme_core::Value::as_symbol)
+            .is_some_and(|sym| {
+                sym.as_str() == crate::SAME_ENTITY_PREDICATE
+                    || sym.as_str() == crate::ALIAS_PREDICATE
+            });
+    }
+    if predicate == "relation" {
+        return key
+            .first()
+            .and_then(mneme_core::Value::as_symbol)
+            .is_some_and(|sym| {
+                sym.as_str() == crate::SAME_ENTITY_PREDICATE
+                    || sym.as_str() == crate::ALIAS_OF_RELATION
+            });
+    }
+    bundle.rules.iter().any(|rule| {
+        let has_merge = rule
+            .actions
+            .iter()
+            .any(|action| matches!(action, Action::MergeEntity { .. }));
+        has_merge
+            && rule.body.iter().any(|literal| {
+                matches!(literal, crate::Literal::Positive(atom) if atom.predicate == predicate)
+            })
+    })
+}
+
 fn apply_monotone_base_deltas<'a>(
     mut evaluation: crate::engine::Evaluation<'a>,
     next_base: &crate::engine::BaseSnapshot,
@@ -3315,6 +3963,9 @@ fn apply_monotone_base_deltas<'a>(
             let Some(data) = base_store.rows.get(key) else {
                 continue;
             };
+            if is_tracked_merge_delta_row(evaluation.bundle, predicate, key) {
+                is_proposed_demoted = true;
+            }
             if !evaluation.budget.charge(1) {
                 return (evaluation, initial_delta, is_proposed_demoted);
             }
@@ -3383,6 +4034,10 @@ fn into_canonicalized_row(
     bounds: MergeBounds,
 ) -> CanonicalInsertOutput {
     let (canon_key, canon_epistemic) = eclasses.canonicalize_tuple(key);
+    if canon_key != *key {
+        data =
+            attach_merge_provenance_to_fact(data, eclasses, key, &canon_key, bounds.max_intervals);
+    }
     if canon_epistemic == crate::EpistemicStatus::Proposed {
         data = demote_fact_data_to_proposed(data);
     }
@@ -3572,5 +4227,98 @@ mod tests {
         let (_, _, is_tiny_ok) =
             tiny_trie.into_recanonicalized(1, &|v| table.find_proposed(v).clone());
         assert!(!is_tiny_ok);
+    }
+
+    fn tracked_merge_edge(
+        left: &mneme_core::Value,
+        right: &mneme_core::Value,
+        rule_id: &str,
+        epistemic: crate::EpistemicStatus,
+        root: mneme_core::RecordId,
+    ) -> MergeAssertion {
+        MergeAssertion {
+            left: left.clone(),
+            right: right.clone(),
+            rule_id: rule_id.to_owned(),
+            epistemic,
+            provenance_mode: MergeProvenanceMode::TrackedEntity,
+            canonical_roots: std::collections::BTreeSet::from([root]),
+            sources: std::collections::BTreeSet::new(),
+            vaults: std::collections::BTreeSet::new(),
+            validity: crate::FactValidity::always(),
+            scope: None,
+        }
+        .normalized()
+    }
+
+    #[test]
+    fn explain_equivalence_prefers_accepted_paths_and_merges_parallel_roots() {
+        let a = rid(1);
+        let b = rid(2);
+        let c = rid(3);
+        let root_prop_ac = mneme_core::RecordId::from_bytes([0xA1; 16]);
+        let root_acc_ab_1 = mneme_core::RecordId::from_bytes([0xA2; 16]);
+        let root_acc_ab_2 = mneme_core::RecordId::from_bytes([0xA3; 16]);
+        let root_acc_bc = mneme_core::RecordId::from_bytes([0xA4; 16]);
+
+        let mut table = EClassTable::new();
+        // Shorter 1-hop Proposed path a ~ c, plus 2-hop Accepted path a ~ b ~ c with 2 parallel roots on a ~ b.
+        table.union_with_evidence(tracked_merge_edge(
+            &a,
+            &c,
+            "alias-proposal",
+            crate::EpistemicStatus::Proposed,
+            root_prop_ac,
+        ));
+        table.union_with_evidence(tracked_merge_edge(
+            &a,
+            &b,
+            "same-entity-assertion",
+            crate::EpistemicStatus::Accepted,
+            root_acc_ab_1,
+        ));
+        table.union_with_evidence(tracked_merge_edge(
+            &b,
+            &a,
+            "same-entity-relation",
+            crate::EpistemicStatus::Accepted,
+            root_acc_ab_2,
+        ));
+        table.union_with_evidence(tracked_merge_edge(
+            &b,
+            &c,
+            "same-entity-assertion",
+            crate::EpistemicStatus::Accepted,
+            root_acc_bc,
+        ));
+
+        // Even when queried in Proposed stratum, `explain_equivalence` must prefer the Accepted path
+        // so Accepted equivalences are never downgraded to Proposed!
+        let maybe_proof = table.explain_equivalence(&a, &c, crate::EpistemicStatus::Proposed);
+        assert!(maybe_proof.is_some());
+        if let Some(proof) = maybe_proof {
+            assert_eq!(proof.epistemic, crate::EpistemicStatus::Accepted);
+            assert!(proof.canonical_roots.contains(&root_acc_ab_1));
+            assert!(proof.canonical_roots.contains(&root_acc_ab_2));
+            assert!(proof.canonical_roots.contains(&root_acc_bc));
+            assert!(!proof.canonical_roots.contains(&root_prop_ac));
+            assert_eq!(proof.edges.len(), 3);
+        }
+        assert_eq!(
+            table.class_members(&c, crate::EpistemicStatus::Accepted),
+            std::collections::BTreeSet::from([a.clone(), b.clone(), c.clone()])
+        );
+        assert_eq!(
+            table
+                .class_assertions(&a, crate::EpistemicStatus::Accepted)
+                .len(),
+            3
+        );
+        assert_eq!(
+            table
+                .class_assertions(&a, crate::EpistemicStatus::Proposed)
+                .len(),
+            4
+        );
     }
 }

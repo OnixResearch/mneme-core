@@ -39,6 +39,9 @@ impl FactStore {
 
 pub(crate) struct BuildFacts {
     pub facts: std::collections::BTreeMap<String, FactStore>,
+    /// Uncanonicalized base facts preserved for non-destructive entity resolution
+    /// and neighborhood lookups when e-graph rules are active.
+    pub original_base_facts: crate::lineage::FactMap,
     /// Rows the `at` instant filtered out of `facts`, kept for provenance.
     pub hidden_facts: crate::lineage::FactMap,
     pub justifications: crate::JustificationGraph,
@@ -349,6 +352,15 @@ fn build_federated_with_config(
     evaluation.participating_vaults = participating_vaults;
     initialize_base_coverage(&mut evaluation, &request.incomplete_extents);
     load_base_facts(sources, &mut evaluation);
+    let original_base_facts = if crate::egraph::bundle_has_rules(evaluation.bundle) {
+        evaluation
+            .facts
+            .iter()
+            .map(|(predicate, store)| (predicate.clone(), store.rows.clone()))
+            .collect()
+    } else {
+        crate::lineage::FactMap::new()
+    };
     if config.mode == crate::EvaluationMode::WellFounded {
         wfs::evaluate_well_founded(&mut evaluation);
     } else {
@@ -362,6 +374,7 @@ fn build_federated_with_config(
         None => crate::lineage::FactMap::new(),
     };
     BuildFacts {
+        original_base_facts,
         hidden_facts,
         ..finalize_build_facts(evaluation)
     }
@@ -886,6 +899,7 @@ fn finalize_build_facts(evaluation: Evaluation<'_>) -> BuildFacts {
     let status = overall_status(evaluation.budget.status, &coverage);
     BuildFacts {
         facts: evaluation.facts,
+        original_base_facts: crate::lineage::FactMap::new(),
         hidden_facts: crate::lineage::FactMap::new(),
         justifications: evaluation.justifications,
         negation_semantics: evaluation.negation_semantics,
@@ -1038,9 +1052,27 @@ impl LoadVaultContext<'_> {
         self.all_views.iter().any(|view| view.record(id).is_ok())
     }
 
+    fn has_live_entity(&self, id: mneme_core::RecordId) -> bool {
+        self.all_views.iter().any(|view| {
+            view.record(id).ok().is_some_and(|record| {
+                record.kind == mneme_core::RecordKind::Entity && !is_suppressed(view, record)
+            })
+        })
+    }
+
     fn wants_vault_predicate(&self, evaluation: &Evaluation<'_>, predicate: &str) -> bool {
         evaluation.bundle.base_predicates.contains_key(predicate)
     }
+}
+
+fn same_entity_value_target(value: &mneme_core::Value) -> Option<mneme_core::RecordId> {
+    let root = mneme_core::Path::root();
+    if let Ok(record_id) = mneme_core::RecordId::from_value(value, &root) {
+        return Some(record_id);
+    }
+    mneme_core::Reference::from_value(value, &root)
+        .ok()
+        .and_then(|reference| reference.target())
 }
 
 fn load_base_facts(sources: &[VaultSource<'_>], evaluation: &mut Evaluation<'_>) {
@@ -1158,6 +1190,9 @@ fn load_entity_fact(
     evaluation: &mut Evaluation<'_>,
 ) {
     assert_eq!(record.kind, mneme_core::RecordKind::Entity);
+    if is_suppressed(ctx.view, record) {
+        return;
+    }
     let entity_type = record
         .payload
         .get("entity-type")
@@ -1189,6 +1224,9 @@ fn load_relation_fact(
     record: &mneme_core::RecordEnvelope,
     evaluation: &mut Evaluation<'_>,
 ) {
+    if is_suppressed(ctx.view, record) {
+        return;
+    }
     let relation_type = record
         .payload
         .get("relation-type")
@@ -1277,10 +1315,21 @@ fn load_assertion_fact(
     } else {
         record_epistemic
     };
+    let value = if assertion.predicate == crate::SAME_ENTITY_PREDICATE {
+        let Some(target) = same_entity_value_target(&assertion.value) else {
+            return;
+        };
+        if !ctx.has_live_entity(target) {
+            return;
+        }
+        target.to_value()
+    } else {
+        assertion.value.clone()
+    };
     let terms = vec![
         assertion.subject.to_value(),
         mneme_core::Value::symbol(assertion.predicate.clone()),
-        assertion.value.clone(),
+        value,
         assertion.record_id().to_value(),
     ];
     debug_assert_eq!(terms.len(), 4);
@@ -3037,17 +3086,72 @@ fn evaluate_ordinary_rule(
     }
 }
 
+fn collect_action_evidence(
+    facts: &std::collections::BTreeMap<String, FactStore>,
+    context: &crate::BuildContext,
+    rule: &crate::Rule,
+    contents: &FactContents,
+) -> crate::egraph::ActionEvidence {
+    let mut canonical_roots = contents.canonical_roots.clone();
+    let mut sources = contents.sources.clone();
+    let mut vaults = contents.vaults.clone();
+    let mut has_derived_premise = false;
+    for premise in &contents.support.premises {
+        if premise.absent {
+            continue;
+        }
+        canonical_roots.extend(premise.canonical_roots.iter().copied());
+        sources.extend(premise.sources.iter().copied());
+        vaults.extend(premise.vaults.iter().cloned());
+        if let Some(data) = facts
+            .get(&premise.predicate)
+            .and_then(|store| store.rows.get(&premise.terms))
+        {
+            canonical_roots.extend(data.canonical_roots.iter().copied());
+            sources.extend(data.sources.iter().copied());
+            vaults.extend(data.vaults.iter().cloned());
+            if data.origin == crate::NodeOrigin::Derived {
+                has_derived_premise = true;
+            }
+        }
+    }
+    if has_derived_premise {
+        let unbounded = crate::Limits {
+            max_work: u64::MAX,
+            max_time_ms: u128::MAX,
+            ..crate::Limits::default()
+        };
+        let mut meter = crate::lineage::ReadMeter::new(&unbounded, || false);
+        if let Ok(closure) =
+            crate::lineage::premises_closure(facts, &contents.support.premises, &mut meter)
+        {
+            canonical_roots.extend(closure.roots);
+            sources.extend(closure.sources);
+        }
+    }
+    crate::egraph::ActionEvidence {
+        rule_id: rule.id.clone(),
+        canonical_roots,
+        sources,
+        vaults,
+        validity: contents.validity.clone(),
+        scope: Some(context.scope.clone()),
+    }
+}
+
 fn apply_actions_and_materialize(
     evaluation: &mut Evaluation<'_>,
     rule: &crate::Rule,
     binding: &Binding,
     mut contents: FactContents,
 ) -> Option<bool> {
+    let evidence = collect_action_evidence(&evaluation.facts, evaluation.context, rule, &contents);
     let step = crate::egraph::apply_rule_actions_step(crate::egraph::ActionStepInput {
         eclasses: std::mem::take(&mut evaluation.eclasses),
         rule,
         binding,
         epistemic: contents.epistemic,
+        evidence: Some(evidence),
         max_unions: evaluation.egraph_config.max_unions,
         remaining_steps: evaluation.budget.remaining_steps(),
     });
@@ -4076,6 +4180,11 @@ fn collect_assertion_deps(
 ) {
     if let Ok(assertion) = mneme_memory::AssertionView::parse(record.clone()) {
         deps.push(assertion.subject);
+        if assertion.predicate == crate::SAME_ENTITY_PREDICATE
+            && let Some(target) = same_entity_value_target(&assertion.value)
+        {
+            deps.push(target);
+        }
         if let Some(decision) = assertion.decision {
             deps.push(decision);
         }
