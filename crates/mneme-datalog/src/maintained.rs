@@ -254,10 +254,13 @@ impl KeyCustody {
         // is refused rather than followed.
         let database = regular_file_identity(&path)?;
         let tree = match database {
-            Some(_) => match mneme_store::PuncturableTree::open_existing(custody.root(), scope)? {
-                Some(tree) => TreeCustody::read(&tree)?,
-                None => TreeCustody::default(),
-            },
+            Some(_) => {
+                match mneme_store::PuncturableTree::open_existing_read_only(custody.root(), scope)?
+                {
+                    Some(tree) => TreeCustody::read(&tree)?,
+                    None => TreeCustody::default(),
+                }
+            }
             None => TreeCustody::default(),
         };
         // A tree swapped while it was read changes identity under the reader.

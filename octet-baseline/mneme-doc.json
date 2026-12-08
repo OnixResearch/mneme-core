@@ -189,7 +189,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-doc/src/images.rs",
-      "line": 535,
+      "line": 539,
       "column": 9,
       "message": "foreign enum `image::ImageFormat` uses a `_` catch-all arm; handle new variants explicitly or document the fallback",
       "crate_name": "mneme_doc"
@@ -722,7 +722,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-doc/src/images.rs",
-      "line": 551,
+      "line": 555,
       "column": 8,
       "message": "condition has 4 boolean operators",
       "crate_name": "mneme_doc"
@@ -878,7 +878,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-doc/src/images.rs",
-      "line": 495,
+      "line": 499,
       "column": 31,
       "message": "unprotected unsigned subtraction may overflow",
       "crate_name": "mneme_doc"

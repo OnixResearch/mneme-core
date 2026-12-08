@@ -20,7 +20,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-sync/tests/sync.rs",
-      "line": 2401,
+      "line": 2393,
       "column": 20,
       "message": "narrowing cast from `usize` to `u8` without bounds check",
       "crate_name": "sync"
@@ -228,7 +228,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-sync/src/protocol.rs",
-      "line": 233,
+      "line": 433,
       "column": 5,
       "message": "implicit default on external type — construct with explicit values",
       "crate_name": "mneme_sync"
@@ -410,7 +410,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-sync/src/protocol.rs",
-      "line": 237,
+      "line": 437,
       "column": 5,
       "message": "implicit default on external type — construct with explicit values",
       "crate_name": "mneme_sync"
@@ -423,7 +423,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "crates/mneme-sync/src/node.rs",
-      "line": 1328,
+      "line": 1405,
       "column": 17,
       "message": "boolean binding `extra_matches` should have a predicate prefix",
       "crate_name": "mneme_sync"
@@ -436,7 +436,7 @@
       "group": "tigerstyle::performance",
       "severity": "warning",
       "file": "crates/mneme-sync/src/capability/mod.rs",
-      "line": 1850,
+      "line": 1842,
       "column": 21,
       "message": "String allocation constructor runs inside a loop",
       "crate_name": "mneme_sync"
