@@ -291,6 +291,7 @@ pub struct SyncNode {
     transport: crate::transport::IrohTransport,
     router: iroh::protocol::Router,
     memory_lookup: iroh::address_lookup::memory::MemoryLookup,
+    private_relays: Option<crate::protocol::PrivateRelayAllowlist>,
     auth: crate::protocol::CapabilityAuthorizer,
     hlc: crate::protocol::SharedSyncHlc,
     tree_heads: crate::transparency::SharedTreeHeadTracker,
@@ -327,6 +328,8 @@ impl SyncNode {
         durable_policy: Option<std::sync::Arc<crate::capability::policy::LiveAuthorization>>,
     ) -> crate::error::Result<Self> {
         let memory_lookup = iroh::address_lookup::memory::MemoryLookup::new();
+        let confined: LookupConfined =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut trusted_roots = config.trusted_roots.clone();
         trusted_roots.insert(config.secret_key.public());
 
@@ -343,9 +346,13 @@ impl SyncNode {
             scopes: scopes.clone(),
             clock: std::sync::Arc::clone(&config.clock),
         };
-        let endpoint = bind_iroh_endpoint(&config, &memory_lookup, &auth).await?;
+        let endpoint = bind_iroh_endpoint(&config, &memory_lookup, &auth, &confined).await?;
         let blobs = crate::blobstore::DiskBlobStore::new()?;
         let gossip = iroh_gossip::Gossip::builder().spawn(endpoint.clone());
+        let private_relays = config.relay.private_allowlist().cloned();
+        if private_relays.is_some() {
+            confine_address_lookup(&endpoint, &memory_lookup, &confined)?;
+        }
 
         let blobs_events = crate::protocol::spawn_scoped_blobs_events(auth.clone());
         let blobs_handler = crate::protocol::CapabilityProtocol::new(
@@ -375,6 +382,7 @@ impl SyncNode {
             transport,
             router,
             memory_lookup,
+            private_relays,
             auth,
             hlc,
             tree_heads: crate::transparency::SharedTreeHeadTracker::new(),
@@ -408,8 +416,43 @@ impl SyncNode {
     }
 
     /// Register a peer's explicit address in local memory lookup without granting trust.
+    ///
+    /// Under [`crate::protocol::RelayPreference::PrivateOnly`], relay URLs are rewritten to
+    /// the exact configured URL they canonically match, or stripped when they match none,
+    /// before Iroh ever sees the address. This is the only way addresses enter the node's
+    /// address lookup.
     pub fn add_peer_addr(&self, addr: iroh::EndpointAddr) {
-        self.memory_lookup.add_endpoint_info(addr);
+        let admitted = match &self.private_relays {
+            Some(allowlist) => allowlist.retain_permitted(addr),
+            None => addr,
+        };
+        self.memory_lookup.add_endpoint_info(admitted);
+    }
+
+    /// Return the address registered for `peer` through [`Self::add_peer_addr`], as Iroh
+    /// will resolve it (after any `PrivateOnly` relay rewriting).
+    pub fn registered_peer_addr(&self, peer: iroh::EndpointId) -> Option<iroh::EndpointAddr> {
+        self.memory_lookup
+            .get_endpoint_info(peer)
+            .map(iroh::EndpointAddr::from)
+    }
+
+    /// Open a QUIC connection to `addr` on `alpn` through the node's dial policy.
+    ///
+    /// Under [`crate::protocol::RelayPreference::PrivateOnly`], a target carrying any relay
+    /// URL that is not exactly configured is rejected locally, and a bare peer identity
+    /// resolves only through addresses registered with [`Self::add_peer_addr`].
+    pub async fn connect(
+        &self,
+        addr: impl Into<iroh::EndpointAddr>,
+        alpn: &[u8],
+    ) -> Result<iroh::endpoint::Connection, iroh::endpoint::ConnectError> {
+        self.transport.endpoint().connect(addr, alpn).await
+    }
+
+    /// Return the private relay allowlist enforced by this node, if any.
+    pub const fn private_relays(&self) -> Option<&crate::protocol::PrivateRelayAllowlist> {
+        self.private_relays.as_ref()
     }
 
     /// Access the in-memory allowlist (not used by nodes bound with durable policy).
@@ -430,11 +473,6 @@ impl SyncNode {
     /// Access the underlying production [`crate::transport::IrohTransport`].
     pub const fn transport(&self) -> &crate::transport::IrohTransport {
         &self.transport
-    }
-
-    /// Access the underlying Iroh endpoint (for address lookup or diagnostics).
-    pub const fn endpoint(&self) -> &iroh::Endpoint {
-        self.transport.endpoint()
     }
 
     /// Access the disk-backed blob store backing `iroh-blobs` transfers.
@@ -1884,10 +1922,111 @@ impl iroh::endpoint::EndpointHooks for GossipDialPolicy {
     }
 }
 
+/// Set once the endpoint's address-lookup registry holds only the node's filtered lookup.
+type LookupConfined = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+/// Fail-closed `PrivateOnly` dial policy.
+///
+/// Iroh 1.5 runs `before_connect` before it resolves the remote through the endpoint's
+/// address-lookup registry and never reruns the hook on what the lookup returns. The
+/// registry is therefore confined by construction instead of audited per dial: after
+/// [`confine_address_lookup`] it holds only the node's memory lookup, which is fed solely
+/// through [`SyncNode::add_peer_addr`]'s allowlist rewrite, and the endpoint never leaves
+/// this crate, so no caller can register another lookup. The hook accepts a connect only
+/// once that confinement has run and every relay URL on the target is exactly configured.
+#[derive(Debug)]
+struct PrivateRelayDialPolicy {
+    allowlist: crate::protocol::PrivateRelayAllowlist,
+    confined: LookupConfined,
+}
+
+impl iroh::endpoint::EndpointHooks for PrivateRelayDialPolicy {
+    async fn before_connect(
+        &self,
+        remote: &iroh::EndpointAddr,
+        _alpn: &[u8],
+    ) -> iroh::endpoint::BeforeConnectOutcome {
+        if !self.allowlist.permits_endpoint_addr(remote) {
+            tracing::warn!(peer = %remote.id, "refused connect carrying an unallowlisted relay");
+            return iroh::endpoint::BeforeConnectOutcome::Reject;
+        }
+        if !self.confined.load(std::sync::atomic::Ordering::Acquire) {
+            tracing::warn!(peer = %remote.id, "refused connect before address lookup confinement");
+            return iroh::endpoint::BeforeConnectOutcome::Reject;
+        }
+        iroh::endpoint::BeforeConnectOutcome::Accept
+    }
+}
+
+/// Leave the explicit memory lookup as the only address source.
+///
+/// `iroh_gossip::Gossip::spawn` (0.103) unconditionally registers a gossip address lookup
+/// fed by peer-advertised relay URLs, with no builder knob to opt out, so under
+/// `PrivateOnly` the registry is reset to the filtered memory lookup after gossip spawns.
+/// [`PrivateRelayDialPolicy`] refuses every connect until this has verified the registry
+/// holds exactly that one lookup.
+fn confine_address_lookup(
+    endpoint: &iroh::Endpoint,
+    memory_lookup: &iroh::address_lookup::memory::MemoryLookup,
+    confined: &LookupConfined,
+) -> crate::error::Result<()> {
+    let services = endpoint.address_lookup().map_err(|error| {
+        crate::error::Failure::Transport(format!("endpoint address lookup: {error}"))
+    })?;
+    services.clear();
+    services.add(memory_lookup.clone());
+    if services.len() != 1 {
+        return Err(crate::error::Failure::Transport(format!(
+            "private-only address lookup holds {} services, expected only the peer-address lookup",
+            services.len()
+        )));
+    }
+    confined.store(true, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+/// System-only DNS resolver for `PrivateOnly` relay host names.
+///
+/// Iroh's default resolver keeps Cloudflare, Google, and Quad9 (UDP 53 and DoH 443) as a
+/// deferred fallback tier queried whenever the system configuration is unreadable, empty,
+/// or times out. Disabling that tier keeps relay-name lookups on the host's configured
+/// nameservers, so a failed system lookup fails the relay rather than leaking the name.
+fn private_dns_resolver() -> iroh::dns::DnsResolver {
+    iroh::dns::DnsResolver::builder()
+        .with_system_defaults()
+        .disable_fallback()
+        .build()
+}
+
+/// Apply the fail-closed private relay policy, refusing ambient discovery.
+fn apply_private_relay_policy(
+    builder: iroh::endpoint::Builder,
+    discovery: crate::protocol::DiscoveryMode,
+    allowlist: &crate::protocol::PrivateRelayAllowlist,
+    confined: &LookupConfined,
+) -> crate::error::Result<iroh::endpoint::Builder> {
+    if discovery != crate::protocol::DiscoveryMode::OfflineLoopback {
+        return Err(crate::error::Failure::InvalidConfig(format!(
+            "private-only relays refuse ambient {discovery:?} discovery"
+        )));
+    }
+    let mut net_report = iroh::NetReportConfig::minimal();
+    net_report.https_probes = true;
+    Ok(builder
+        .net_report_config(net_report)
+        .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+        .dns_resolver(private_dns_resolver())
+        .hooks(PrivateRelayDialPolicy {
+            allowlist: allowlist.clone(),
+            confined: std::sync::Arc::clone(confined),
+        }))
+}
+
 async fn bind_iroh_endpoint(
     config: &SyncNodeConfig,
     memory_lookup: &iroh::address_lookup::memory::MemoryLookup,
     auth: &crate::protocol::CapabilityAuthorizer,
+    confined: &LookupConfined,
 ) -> crate::error::Result<iroh::Endpoint> {
     let mut builder = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
         .secret_key(config.secret_key.clone())
@@ -1895,6 +2034,9 @@ async fn bind_iroh_endpoint(
         .address_lookup(memory_lookup.clone());
     if auth.durable_policy.is_some() {
         builder = builder.hooks(GossipDialPolicy(auth.clone()));
+    }
+    if let Some(allowlist) = config.relay.private_allowlist() {
+        builder = apply_private_relay_policy(builder, config.discovery, allowlist, confined)?;
     }
     if matches!(
         config.discovery,
@@ -1914,4 +2056,222 @@ async fn bind_iroh_endpoint(
         .bind()
         .await
         .map_err(|error| crate::error::Failure::Transport(format!("endpoint bind: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
+    const SETTLE_WINDOW: std::time::Duration = std::time::Duration::from_millis(1500);
+
+    fn relay(text: &str) -> iroh::RelayUrl {
+        text.parse().expect("relay url")
+    }
+
+    /// TCP listener counting every accepted connection; the acceptor thread outlives the test.
+    fn counting_listener() -> (
+        iroh::RelayUrl,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind listener");
+        let port = listener.local_addr().expect("listener addr").port();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&accepted);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        (
+            relay(&format!("http://127.0.0.1:{port}/private/")),
+            accepted,
+        )
+    }
+
+    async fn bind_node(seed: u8, relay: crate::protocol::RelayPreference) -> SyncNode {
+        SyncNode::bind(SyncNodeConfig {
+            secret_key: iroh::SecretKey::from_bytes(&[seed; 32]),
+            allowlist: crate::trust::SharedAllowlist::new(crate::trust::PeerAllowlist::new()),
+            revocations: crate::capability::SharedRevocationSet::new(
+                crate::capability::RevocationSet::new(),
+            ),
+            trusted_roots: std::collections::BTreeSet::new(),
+            clock: std::sync::Arc::new(mneme_store::FixedClock::new(
+                mneme_core::Timestamp::from_nanos(1_700_000_000_000_000_000),
+            )),
+            discovery: crate::protocol::DiscoveryMode::OfflineLoopback,
+            relay,
+            bind_addrs: vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))],
+        })
+        .await
+        .expect("bind node")
+    }
+
+    fn lookup_services(node: &SyncNode) -> iroh::address_lookup::AddressLookupServices {
+        node.transport
+            .endpoint()
+            .address_lookup()
+            .expect("endpoint address lookup")
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn private_only_registry_holds_only_peer_addrs_and_refuses_unlisted_dials() {
+        let allowed = relay("http://127.0.0.1:9/private/");
+        let (unlisted, accepted) = counting_listener();
+        let allowlist = crate::protocol::PrivateRelayAllowlist::new([allowed.clone()])
+            .expect("private relay allowlist");
+        let node = bind_node(60, crate::protocol::RelayPreference::PrivateOnly(allowlist)).await;
+
+        let services = lookup_services(&node);
+        assert_eq!(
+            services.len(),
+            1,
+            "gossip's address lookup must be stripped"
+        );
+        let peer = iroh::SecretKey::from_bytes(&[61; 32]).public();
+        node.add_peer_addr(iroh::EndpointAddr::new(peer).with_relay_url(allowed.clone()));
+        let item = std::pin::pin!(services.resolve(peer))
+            .next()
+            .await
+            .expect("registered peer address")
+            .expect("address lookup")
+            .expect("peer-address lookup item");
+        assert_eq!(
+            item.relay_urls().cloned().collect::<Vec<_>>(),
+            vec![allowed],
+            "the sole registered lookup must be the node's peer-address lookup"
+        );
+
+        let advertised = iroh::EndpointAddr::new(peer).with_relay_url(unlisted);
+        let refusal = tokio::time::timeout(
+            DIAL_WINDOW,
+            node.connect(advertised, crate::protocol::SYNC_CONTROL_ALPN),
+        )
+        .await
+        .expect("the dial hook refuses before the dial window closes")
+        .expect_err("a dial carrying an unlisted relay must be refused");
+        assert!(
+            refusal.to_string().contains("rejected locally"),
+            "unexpected dial failure: {refusal}"
+        );
+        tokio::time::sleep(SETTLE_WINDOW).await;
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
+        node.shutdown().await.expect("shutdown private-only node");
+    }
+
+    #[tokio::test]
+    async fn custom_relay_registry_keeps_the_gossip_lookup_private_only_strips() {
+        let node = bind_node(
+            62,
+            crate::protocol::RelayPreference::Custom(relay("http://127.0.0.1:9/private/")),
+        )
+        .await;
+        assert_eq!(
+            lookup_services(&node).len(),
+            2,
+            "without confinement gossip registers its own address lookup"
+        );
+        node.shutdown().await.expect("shutdown custom-relay node");
+    }
+
+    /// Iroh's default public fallback nameservers (Cloudflare, Google, Quad9).
+    const PUBLIC_FALLBACK_IPS: [&str; 6] = [
+        "1.1.1.1",
+        "1.0.0.1",
+        "8.8.8.8",
+        "8.8.4.4",
+        "9.9.9.9",
+        "149.112.112.112",
+    ];
+
+    fn public_fallback_ips_in(resolver: &iroh::dns::DnsResolver) -> Vec<&'static str> {
+        let rendered = format!("{resolver:?}");
+        PUBLIC_FALLBACK_IPS
+            .into_iter()
+            .filter(|ip| rendered.contains(ip))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn private_only_endpoint_resolver_carries_no_public_fallback_nameservers() {
+        assert_eq!(
+            public_fallback_ips_in(&private_dns_resolver()),
+            Vec::<&str>::new()
+        );
+
+        let allowlist =
+            crate::protocol::PrivateRelayAllowlist::new([relay("http://127.0.0.1:9/private/")])
+                .expect("private relay allowlist");
+        let private = bind_node(63, crate::protocol::RelayPreference::PrivateOnly(allowlist)).await;
+        let custom = bind_node(
+            64,
+            crate::protocol::RelayPreference::Custom(relay("http://127.0.0.1:9/private/")),
+        )
+        .await;
+
+        let private_resolver = private
+            .transport
+            .endpoint()
+            .dns_resolver()
+            .expect("private-only endpoint resolver");
+        assert_eq!(
+            public_fallback_ips_in(private_resolver),
+            Vec::<&str>::new(),
+            "private-only relay names must never escalate to public resolvers"
+        );
+        let custom_resolver = custom
+            .transport
+            .endpoint()
+            .dns_resolver()
+            .expect("custom-relay endpoint resolver");
+        assert!(
+            !public_fallback_ips_in(custom_resolver).is_empty(),
+            "the default resolver keeps the public fallback tier this test must detect"
+        );
+        private
+            .shutdown()
+            .await
+            .expect("shutdown private-only node");
+        custom.shutdown().await.expect("shutdown custom-relay node");
+    }
+
+    #[tokio::test]
+    async fn private_relay_dial_policy_refuses_allowlisted_targets_until_confined() {
+        let allowed = relay("http://127.0.0.1:9/private/");
+        let policy = PrivateRelayDialPolicy {
+            allowlist: crate::protocol::PrivateRelayAllowlist::new([allowed.clone()])
+                .expect("private relay allowlist"),
+            confined: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let target = iroh::EndpointAddr::new(iroh::SecretKey::from_bytes(&[65; 32]).public())
+            .with_relay_url(allowed);
+
+        let before = iroh::endpoint::EndpointHooks::before_connect(
+            &policy,
+            &target,
+            crate::protocol::SYNC_CONTROL_ALPN,
+        )
+        .await;
+        assert!(
+            matches!(before, iroh::endpoint::BeforeConnectOutcome::Reject),
+            "an unconfined registry must refuse even allowlisted targets: {before:?}"
+        );
+
+        policy
+            .confined
+            .store(true, std::sync::atomic::Ordering::Release);
+        let after = iroh::endpoint::EndpointHooks::before_connect(
+            &policy,
+            &target,
+            crate::protocol::SYNC_CONTROL_ALPN,
+        )
+        .await;
+        assert!(
+            matches!(after, iroh::endpoint::BeforeConnectOutcome::Accept),
+            "a confined registry must accept an exactly allowlisted target: {after:?}"
+        );
+    }
 }
