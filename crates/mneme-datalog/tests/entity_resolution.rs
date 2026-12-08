@@ -1295,6 +1295,190 @@ fn cross_scope_isolation_prevents_same_entity_merge_or_fact_leakage() {
     }
 }
 
+#[test]
+fn multi_scope_access_never_merges_foreign_scope_entity_into_scope_a() {
+    let mut harness = Harness::new();
+    let sa = scope_a();
+    let sb = scope_b();
+
+    let e1 = rid(ENTITY_TAG, 1);
+    let e_foreign_1 = rid(ENTITY_TAG, 98);
+    let e_foreign_2 = rid(ENTITY_TAG, 99);
+
+    // Scope A owns `e1`; Scope B owns `e_foreign_1`.
+    harness.commit_in(
+        &sa,
+        vec![entity_draft(
+            &sa,
+            e1,
+            rev(ENTITY_TAG, 1, 1),
+            "person",
+            "Alice A",
+        )],
+        Vec::new(),
+    );
+    harness.commit_in(
+        &sb,
+        vec![entity_draft(
+            &sb,
+            e_foreign_1,
+            rev(ENTITY_TAG, 98, 1),
+            "person",
+            "Foreign B1",
+        )],
+        Vec::new(),
+    );
+
+    // Scope A commits cross-scope `same_entity` assertion, `same_entity` relation, and `alias_of` relation
+    // pointing to Scope B's `e_foreign_1`.
+    let src_a_cross_1 = harness.commit_source(&sa, 60, "scope A cross-scope merge 1");
+    let _ = harness.commit_accepted_assertion(
+        &sa,
+        60,
+        e1,
+        mneme_datalog::SAME_ENTITY_PREDICATE,
+        e_foreign_1.to_value(),
+        src_a_cross_1,
+    );
+    harness.commit_in(
+        &sa,
+        vec![
+            relation_draft(RelationSpec {
+                scope: &sa,
+                id: rid(RELATION_TAG, 60),
+                revision_id: rev(RELATION_TAG, 60, 1),
+                predecessor: None,
+                relation_type: mneme_datalog::SAME_ENTITY_PREDICATE,
+                from: e1,
+                to: e_foreign_1,
+                status: mneme_datalog::EpistemicStatus::Accepted,
+            }),
+            relation_draft(RelationSpec {
+                scope: &sa,
+                id: rid(RELATION_TAG, 61),
+                revision_id: rev(RELATION_TAG, 61, 1),
+                predecessor: None,
+                relation_type: mneme_datalog::ALIAS_OF_RELATION,
+                from: e1,
+                to: e_foreign_1,
+                status: mneme_datalog::EpistemicStatus::Accepted,
+            }),
+        ],
+        Vec::new(),
+    );
+
+    let bundle = er_bundle(mneme_datalog::AliasEquivalencePolicy::IncludeAliasProposals);
+    let multi_access = mneme_memory::Access::Scopes(BTreeSet::from([sa.clone(), sb.clone()]));
+
+    // Open a REPL session & StandingViews with multi-scope Access ([sa, sb]) BEFORE committing e_foreign_2.
+    let mut session = mneme_datalog::ReplSession::open(
+        &mut harness.workspace,
+        mneme_datalog::ReplSessionRequest {
+            actor: "er-multi-scope".to_owned(),
+            scope: sa.clone(),
+            revision: None,
+            limits: mneme_datalog::ReplLimits {
+                per_step: generous_limits(),
+                max_total_work: 5_000_000,
+                max_rules: 64,
+                max_total_rows: 100_000,
+            },
+            incomplete_extents: BTreeSet::new(),
+            complete_predicates: BTreeSet::new(),
+            access: multi_access.clone(),
+            at: None,
+        },
+    )
+    .expect("open multi-scope session");
+    for rule in &bundle.rules {
+        session.add_rule(rule.clone()).expect("add rule");
+    }
+
+    let mut views = mneme_datalog::StandingViews::new(mneme_datalog::StandingViewLimits::default());
+    let standing_req = mneme_datalog::StandingViewRequest {
+        actor: "er-multi-scope".to_owned(),
+        scope: sa.clone(),
+        revision: None,
+        bundle: bundle.clone(),
+        limits: generous_limits(),
+        incomplete_extents: BTreeSet::new(),
+        access: multi_access.clone(),
+        at: None,
+    };
+
+    // Commit a second foreign entity in Scope B + cross-scope assertion in Scope A to exercise
+    // incremental `advance_to_revision` over a multi-scope snapshot as well.
+    harness.commit_in(
+        &sb,
+        vec![entity_draft(
+            &sb,
+            e_foreign_2,
+            rev(ENTITY_TAG, 99, 1),
+            "person",
+            "Foreign B2",
+        )],
+        Vec::new(),
+    );
+    let src_a_cross_2 = harness.commit_source(&sa, 61, "scope A cross-scope merge 2");
+    let _ = harness.commit_accepted_assertion(
+        &sa,
+        61,
+        e1,
+        mneme_datalog::SAME_ENTITY_PREDICATE,
+        e_foreign_2.to_value(),
+        src_a_cross_2,
+    );
+
+    session
+        .advance_to_revision(&mut harness.workspace, None)
+        .expect("advance multi-scope session");
+
+    for access in [multi_access, mneme_memory::Access::Operator] {
+        let build_a = harness.build(&sa, access, bundle.clone(), None);
+        assert_eq!(build_a.status(), mneme_datalog::ExecutionStatus::Complete);
+        assert!(build_a.eclasses().merge_assertions().is_empty());
+        assert_eq!(
+            build_a
+                .resolve_entity(e1, mneme_datalog::EpistemicStatus::Proposed)
+                .members,
+            BTreeSet::from([e1])
+        );
+        assert_eq!(
+            harness
+                .query(&build_a, mneme_datalog::Query::all("same_entity", 32))
+                .rows
+                .len(),
+            0
+        );
+    }
+
+    assert!(session.eclasses().merge_assertions().is_empty());
+    assert_eq!(
+        session
+            .resolve_entity(e1, mneme_datalog::EpistemicStatus::Proposed)
+            .members,
+        BTreeSet::from([e1])
+    );
+    assert_eq!(
+        session
+            .query_relation(None, mneme_datalog::Query::all("same_entity", 32))
+            .expect("session query")
+            .rows
+            .len(),
+        0
+    );
+
+    let (_, standing_res) = views
+        .resolve_entity(
+            &mut harness.workspace,
+            &standing_req,
+            e1,
+            mneme_datalog::EpistemicStatus::Proposed,
+        )
+        .expect("standing resolve");
+    assert_eq!(standing_res.members, BTreeSet::from([e1]));
+}
+
 #[derive(Clone, Debug)]
 enum ErStep {
     /// Add or overwrite an evidence-backed `same_entity` assertion slot between two entities.
