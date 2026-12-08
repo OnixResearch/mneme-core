@@ -3006,7 +3006,7 @@ async fn private_only_relays_refuse_ambient_mdns_and_dht_discovery() {
         mneme_sync::DiscoveryMode::MdnsAndDht,
     ] {
         let relay_policy = private_only(relay("http://127.0.0.1:9/private/"));
-        let bound = bind_relay_node(41, relay_policy, discovery).await;
+        let bound = bind_relay_node(41, relay_policy, discovery.clone()).await;
         assert!(
             matches!(bound, Err(mneme_sync::Failure::InvalidConfig(_))),
             "{discovery:?} must be refused under PrivateOnly"
