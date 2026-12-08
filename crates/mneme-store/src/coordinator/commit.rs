@@ -146,14 +146,19 @@ impl super::Workspace {
     pub(super) fn commit_branch_merge_locked(
         &mut self,
         command: crate::requests::CommitCommand,
+        fingerprint: Option<mneme_core::ContentDigest>,
         merge_guard: &BranchMergeCommitGuard,
     ) -> crate::error::Result<super::CommitOutcome> {
         self.require_restore_suppression()?;
         super::validation::validate_command(&command)?;
         self.validate_retention_command(&command)?;
         let request_digest = command.request_digest();
-        let prepared =
-            self.prepare_commit(&command, request_digest, None, ValidationMode::Strict)?;
+        let prepared = self.prepare_commit(
+            &command,
+            request_digest,
+            fingerprint,
+            ValidationMode::Strict,
+        )?;
         let written =
             self.write_prepared_commit_with_branch(&command, &prepared, Some(merge_guard))?;
         match written {
