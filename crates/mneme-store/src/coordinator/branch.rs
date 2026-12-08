@@ -1,0 +1,2251 @@
+//! Copy-on-write epistemic memory branch storage and Memory PR coordinator.
+//!
+//! Branch creation writes a single metadata row anchored at `(base_revision,
+//! base_sequence, eligibility_generation)` with zero blob copying. Speculative
+//! commits append isolated branch records and source blobs without mutating the
+//! parent head or sibling branches. Every branch read, conflict check, rebase,
+//! and merge re-checks live parent erasure barriers, suppressions, and key
+//! punctures fail-closed.
+
+use rusqlite::OptionalExtension;
+
+/// Schema for copy-on-write branches and isolated speculative deltas.
+pub(super) const BRANCH_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS branches (
+    branch_id BLOB PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    scope TEXT NOT NULL,
+    base_revision BLOB NOT NULL,
+    base_sequence INTEGER NOT NULL,
+    base_eligibility_generation INTEGER NOT NULL,
+    head_sequence INTEGER NOT NULL,
+    created_at_ns INTEGER NOT NULL,
+    updated_at_ns INTEGER NOT NULL,
+    state TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS branch_commits (
+    branch_id BLOB NOT NULL,
+    branch_sequence INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    request_digest BLOB NOT NULL,
+    committed_at_ns INTEGER NOT NULL,
+    PRIMARY KEY (branch_id, branch_sequence),
+    UNIQUE (branch_id, actor, idempotency_key),
+    FOREIGN KEY (branch_id) REFERENCES branches(branch_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS branch_records (
+    branch_id BLOB NOT NULL,
+    branch_sequence INTEGER NOT NULL,
+    record_id BLOB NOT NULL,
+    revision_id BLOB NOT NULL,
+    predecessor BLOB,
+    kind TEXT NOT NULL,
+    schema_version INTEGER NOT NULL,
+    scope TEXT NOT NULL,
+    recorded_at_ns INTEGER NOT NULL,
+    recorded_order INTEGER NOT NULL,
+    envelope_digest BLOB NOT NULL,
+    payload_digest BLOB NOT NULL,
+    full_digest BLOB NOT NULL,
+    envelope_bytes BLOB NOT NULL,
+    PRIMARY KEY (branch_id, record_id, revision_id),
+    FOREIGN KEY (branch_id) REFERENCES branches(branch_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS branch_records_seq
+    ON branch_records(branch_id, branch_sequence);
+CREATE TABLE IF NOT EXISTS branch_source_blobs (
+    branch_id BLOB NOT NULL,
+    digest BLOB NOT NULL,
+    algorithm TEXT NOT NULL,
+    media_type TEXT NOT NULL,
+    byte_length INTEGER NOT NULL,
+    PRIMARY KEY (branch_id, digest),
+    FOREIGN KEY (branch_id) REFERENCES branches(branch_id) ON DELETE CASCADE
+);
+"#;
+
+/// Live retention suppressions, forgotten content digests, and key punctures
+/// read atomically from the parent workspace ledger.
+struct LiveBarriers {
+    forgotten: super::sweep::ForgottenSuppressions,
+    withdrawn_identities: std::collections::BTreeSet<mneme_core::RecordId>,
+    withdrawn_revisions: std::collections::BTreeSet<(mneme_core::RecordId, mneme_core::RevisionId)>,
+    forgotten_digests: std::collections::BTreeSet<Vec<u8>>,
+    punctures: Vec<crate::keytree::KeyPunctureBarrier>,
+    punctured_digests: std::collections::BTreeSet<[u8; 32]>,
+}
+
+impl LiveBarriers {
+    fn load(
+        connection: &rusqlite::Connection,
+        root: &std::path::Path,
+        scope: &mneme_core::ScopeId,
+    ) -> crate::error::Result<Self> {
+        super::custody::require_key_tree_in(connection, root, scope)?;
+        let all = super::sweep::all_suppressions(connection)?;
+        let mut forgotten_list = Vec::new();
+        let mut withdrawn_identities = std::collections::BTreeSet::new();
+        let mut withdrawn_revisions = std::collections::BTreeSet::new();
+        for entry in all {
+            match entry.mode {
+                crate::lifecycle::SuppressionMode::Forgotten => forgotten_list.push(entry),
+                crate::lifecycle::SuppressionMode::Withdrawn => match entry.revision {
+                    Some(revision) => {
+                        withdrawn_revisions.insert((entry.target, revision));
+                    }
+                    None => {
+                        withdrawn_identities.insert(entry.target);
+                    }
+                },
+            }
+        }
+        let forgotten = super::sweep::ForgottenSuppressions::from(forgotten_list);
+        let forgotten_digests = super::sweep::forgotten_content_digests(connection, scope)?;
+        let punctures = if super::table_exists(connection, "retention_punctures")? {
+            super::custody::load_puncture_barriers_in(connection, scope)?
+        } else {
+            Vec::new()
+        };
+        let punctured_digests = punctures
+            .iter()
+            .filter_map(|barrier| barrier.digest.map(|digest| *digest.as_bytes()))
+            .collect();
+        Ok(LiveBarriers {
+            forgotten,
+            withdrawn_identities,
+            withdrawn_revisions,
+            forgotten_digests,
+            punctures,
+            punctured_digests,
+        })
+    }
+
+    fn is_record_forgotten(
+        &self,
+        record_id: mneme_core::RecordId,
+        revision_id: mneme_core::RevisionId,
+    ) -> bool {
+        self.forgotten.matches(record_id, revision_id)
+    }
+
+    fn is_record_withdrawn(
+        &self,
+        record_id: mneme_core::RecordId,
+        revision_id: mneme_core::RevisionId,
+    ) -> bool {
+        self.withdrawn_identities.contains(&record_id)
+            || self.withdrawn_revisions.contains(&(record_id, revision_id))
+    }
+
+    fn is_digest_forgotten(&self, digest: mneme_core::ContentDigest) -> bool {
+        self.forgotten_digests
+            .contains(digest.as_bytes().as_slice())
+    }
+
+    fn puncture_for_digest(
+        &self,
+        digest: mneme_core::ContentDigest,
+    ) -> Option<&crate::keytree::KeyPunctureBarrier> {
+        self.punctures.iter().find(|barrier| {
+            barrier
+                .digest
+                .is_some_and(|d| d.as_bytes() == digest.as_bytes())
+        })
+    }
+
+    fn suppression_reason(&self, record: &mneme_core::RecordEnvelope) -> Option<&'static str> {
+        if self.is_record_forgotten(record.record_id, record.revision_id) {
+            return Some("record is forgotten by parent retention barrier");
+        }
+        if self.is_record_withdrawn(record.record_id, record.revision_id) {
+            return Some("record is withdrawn by parent retention barrier");
+        }
+        if let Some(digest) = super::validation::retained_source_digest(record) {
+            if self.is_digest_forgotten(digest) {
+                return Some("source content digest is forgotten by parent retention barrier");
+            }
+            if self.punctured_digests.contains(digest.as_bytes()) {
+                return Some("source content is cryptographically punctured in parent scope");
+            }
+        }
+        if self
+            .punctured_digests
+            .contains(record.full_digest().as_bytes())
+        {
+            return Some("record blob is cryptographically punctured in parent scope");
+        }
+        None
+    }
+
+    fn hides_from_snapshot(&self, record: &mneme_core::RecordEnvelope) -> bool {
+        if self.is_record_forgotten(record.record_id, record.revision_id) {
+            return true;
+        }
+        if let Some(digest) = super::validation::retained_source_digest(record)
+            && (self.is_digest_forgotten(digest)
+                || self.punctured_digests.contains(digest.as_bytes()))
+        {
+            return true;
+        }
+        self.punctured_digests
+            .contains(record.full_digest().as_bytes())
+    }
+}
+
+/// Stored metadata for one branch-local source blob.
+struct StoredBranchBlob {
+    digest: mneme_core::ContentDigest,
+    media_type: mneme_core::Symbol,
+    byte_length: u64,
+}
+
+/// Branch delta records collapsed to their latest revision per record id,
+/// preserving deterministic order.
+struct CollapsedDelta {
+    /// Latest branch envelope per `record_id`, ordered by `record_id`.
+    latest: std::collections::BTreeMap<mneme_core::RecordId, mneme_core::RecordEnvelope>,
+    /// All revisions recorded on this branch (for history & pinned refs).
+    all_revisions: Vec<mneme_core::RecordEnvelope>,
+}
+
+/// Inputs bundled for assembling a `MarkDisputed` merge commit.
+struct MergePlanInput<'a> {
+    branch: &'a crate::branch::BranchMetadata,
+    parent_snapshot: &'a super::Snapshot,
+    delta: &'a CollapsedDelta,
+    report: &'a crate::branch::ConflictReport,
+    policy: crate::branch::MergePolicy,
+}
+
+impl super::Workspace {
+    /// Run full read-only integrity verification on this workspace.
+    pub fn verify(&self) -> crate::error::Result<super::verify::VerifyReport> {
+        super::verify::verify_workspace(&self.root, super::verify::VerifyMode::Full)
+    }
+
+    /// Create an `O(1)` copy-on-write epistemic memory branch anchored at
+    /// `base_revision` with zero blob copying.
+    pub fn create_branch(
+        &mut self,
+        name: &str,
+        scope: mneme_core::ScopeId,
+        base_revision: mneme_core::WorkspaceRevisionId,
+    ) -> crate::error::Result<crate::branch::BranchMetadata> {
+        self.require_writable()?;
+        self.require_restore_suppression()?;
+        validate_branch_name(name)?;
+        let _guard = self.shared_commit_lock()?;
+        let now_ns = self.clock.now().nanos();
+        let branch_id = crate::branch::BranchId::from_bytes(crate::payload::random_bytes()?);
+        let transaction = self
+            .connection
+            .get_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(row) = super::revision_row_by_id(&transaction, base_revision)? else {
+            return Err(crate::error::Failure::InvalidCommand(format!(
+                "base revision {base_revision} does not exist in workspace"
+            )));
+        };
+        let duplicate: Option<i64> = transaction
+            .query_row(
+                "SELECT 1 FROM branches WHERE name = ?1",
+                rusqlite::params![name],
+                |found| found.get(0),
+            )
+            .optional()?;
+        if duplicate.is_some() {
+            return Err(crate::error::Failure::InvalidCommand(format!(
+                "branch {name:?} already exists"
+            )));
+        }
+        let generation = super::meta_u64(&transaction, super::META_GENERATION)?;
+        let metadata = crate::branch::BranchMetadata {
+            branch_id,
+            name: name.to_owned(),
+            scope,
+            base_revision,
+            base_sequence: row.sequence,
+            base_eligibility_generation: generation,
+            head_sequence: 0,
+            state: crate::branch::BranchState::Open,
+            created_at_ns: now_ns,
+            updated_at_ns: now_ns,
+        };
+        transaction.execute(
+            "INSERT INTO branches (branch_id, name, scope, base_revision, base_sequence,
+                 base_eligibility_generation, head_sequence, created_at_ns, updated_at_ns, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7, ?8)",
+            rusqlite::params![
+                metadata.branch_id.as_bytes().as_slice(),
+                metadata.name,
+                metadata.scope.to_string(),
+                metadata.base_revision.as_bytes().as_slice(),
+                super::db_i64(metadata.base_sequence, "base sequence")?,
+                super::db_i64(
+                    metadata.base_eligibility_generation,
+                    "base eligibility generation"
+                )?,
+                metadata.created_at_ns,
+                metadata.state.as_str(),
+            ],
+        )?;
+        transaction.commit()?;
+        debug_assert_eq!(metadata.head_sequence, 0);
+        Ok(metadata)
+    }
+
+    /// Look up one branch's metadata by identity.
+    pub fn branch(
+        &self,
+        branch_id: crate::branch::BranchId,
+    ) -> crate::error::Result<Option<crate::branch::BranchMetadata>> {
+        let db = self.ledger()?;
+        if !super::table_exists(&db, "branches")? {
+            return Ok(None);
+        }
+        load_branch_by_id(&db, branch_id)
+    }
+
+    /// Look up one branch's metadata by name.
+    pub fn branch_by_name(
+        &self,
+        name: &str,
+    ) -> crate::error::Result<Option<crate::branch::BranchMetadata>> {
+        let db = self.ledger()?;
+        if !super::table_exists(&db, "branches")? {
+            return Ok(None);
+        }
+        let row = db
+            .query_row(
+                "SELECT branch_id, name, scope, base_revision, base_sequence,
+                        base_eligibility_generation, head_sequence, created_at_ns,
+                        updated_at_ns, state
+                 FROM branches WHERE name = ?1",
+                rusqlite::params![name],
+                raw_branch_row,
+            )
+            .optional()?;
+        row.map(RawBranchRow::into_metadata).transpose()
+    }
+
+    /// List every branch in the workspace, ordered deterministically.
+    pub fn list_branches(&self) -> crate::error::Result<Vec<crate::branch::BranchMetadata>> {
+        let db = self.ledger()?;
+        if !super::table_exists(&db, "branches")? {
+            return Ok(Vec::new());
+        }
+        let mut statement = db.prepare(
+            "SELECT branch_id, name, scope, base_revision, base_sequence,
+                    base_eligibility_generation, head_sequence, created_at_ns,
+                    updated_at_ns, state
+             FROM branches ORDER BY created_at_ns, name, branch_id",
+        )?;
+        let rows = statement
+            .query_map([], raw_branch_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut branches = Vec::with_capacity(rows.len());
+        for row in rows {
+            branches.push(row.into_metadata()?);
+        }
+        Ok(branches)
+    }
+
+    /// Delete one branch and its isolated speculative delta files without
+    /// touching parent blobs or sibling branches.
+    pub fn delete_branch(
+        &mut self,
+        branch_id: crate::branch::BranchId,
+    ) -> crate::error::Result<bool> {
+        self.require_writable()?;
+        let _guard = self.shared_commit_lock()?;
+        let transaction = self
+            .connection
+            .get_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "DELETE FROM branch_source_blobs WHERE branch_id = ?1",
+            rusqlite::params![branch_id.as_bytes().as_slice()],
+        )?;
+        transaction.execute(
+            "DELETE FROM branch_records WHERE branch_id = ?1",
+            rusqlite::params![branch_id.as_bytes().as_slice()],
+        )?;
+        transaction.execute(
+            "DELETE FROM branch_commits WHERE branch_id = ?1",
+            rusqlite::params![branch_id.as_bytes().as_slice()],
+        )?;
+        let deleted = transaction.execute(
+            "DELETE FROM branches WHERE branch_id = ?1",
+            rusqlite::params![branch_id.as_bytes().as_slice()],
+        )?;
+        transaction.commit()?;
+        remove_branch_directory(&self.root, branch_id)?;
+        Ok(deleted > 0)
+    }
+
+    /// Append a speculative commit to an open branch without mutating the
+    /// parent workspace head, parent blobs, or sibling branches.
+    pub fn commit_on_branch(
+        &mut self,
+        branch_id: crate::branch::BranchId,
+        command: crate::branch::BranchCommitCommand,
+    ) -> crate::error::Result<crate::branch::BranchCommitOutcome> {
+        self.require_writable()?;
+        self.require_restore_suppression()?;
+        validate_branch_command(&command)?;
+        let branch = self.require_open_branch(branch_id)?;
+        validate_branch_record_scopes(&command, &branch.scope)?;
+        let request_digest = command.request_digest();
+        if let Some(existing) = self.lookup_branch_commit(branch_id, &command)? {
+            return replay_or_conflict_branch_commit(
+                &branch,
+                existing,
+                request_digest,
+                &command.idempotency_key,
+            );
+        }
+        let snapshot = self.branch_snapshot(branch_id)?;
+        let generation = snapshot.eligibility_generation;
+        let _guard = self.shared_commit_lock()?;
+        let current_generation = self.eligibility_generation()?;
+        if current_generation != generation {
+            return Err(crate::error::Failure::BarrierAdvanced {
+                pinned: generation,
+                current: current_generation,
+            });
+        }
+        self.ensure_branch_command_not_suppressed(&branch.scope, &command)?;
+        let next_branch_seq = branch.head_sequence.saturating_add(1);
+        let recorded_order = branch.base_sequence.saturating_add(next_branch_seq);
+        let now = self.clock.now();
+        let recorded = mneme_core::RecordedTime::new(now, recorded_order);
+        let new_records = self.validate_branch_batch(&branch, &snapshot, &command, recorded)?;
+        let staged_blobs =
+            stage_branch_source_blobs(&self.root, branch_id, &command.source_blobs, &new_records)?;
+        let outcome = self.write_branch_commit(
+            &branch,
+            &command,
+            request_digest,
+            BranchWriteInput {
+                branch_sequence: next_branch_seq,
+                recorded_order,
+                committed_at_ns: now.nanos(),
+                eligibility_generation: current_generation,
+                records: &new_records,
+                blobs: &staged_blobs,
+            },
+        )?;
+        Ok(outcome)
+    }
+
+    /// Read the merged snapshot of `branch_id` (`base_revision` overlayed with
+    /// branch delta) while strictly applying the parent workspace's live
+    /// erasure barriers, suppressions, and key punctures.
+    pub fn branch_snapshot(
+        &self,
+        branch_id: crate::branch::BranchId,
+    ) -> crate::error::Result<crate::branch::BranchSnapshot> {
+        let _fence = self.begin_read()?;
+        let branch = self.require_branch(branch_id)?;
+        let generation = self.eligibility_generation()?;
+        let base_snapshot = self.snapshot_at(branch.base_revision, None)?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
+        let barriers = LiveBarriers::load(&transaction, &self.root, &branch.scope)?;
+        let delta = load_branch_delta(&transaction, branch_id, branch.base_revision)?;
+        transaction.commit()?;
+        drop(db);
+        let after_generation = self.eligibility_generation()?;
+        if after_generation != generation {
+            return Err(crate::error::Failure::BarrierAdvanced {
+                pinned: generation,
+                current: after_generation,
+            });
+        }
+        assemble_branch_snapshot(branch, generation, base_snapshot, delta, &barriers)
+    }
+
+    /// Read retained source bytes visible to `branch_id`, checking live parent
+    /// erasure barriers and key punctures first and falling back to parent's
+    /// zero-copy content-addressed blob store.
+    pub fn branch_source_bytes(
+        &self,
+        branch_id: crate::branch::BranchId,
+        digest: mneme_core::ContentDigest,
+    ) -> crate::error::Result<Vec<u8>> {
+        let _fence = self.begin_read()?;
+        let branch = self.require_branch(branch_id)?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
+        let barriers = LiveBarriers::load(&transaction, &self.root, &branch.scope)?;
+        let local_blob = lookup_branch_source_blob(&transaction, branch_id, digest)?;
+        transaction.commit()?;
+        drop(db);
+        if barriers.is_digest_forgotten(digest) {
+            return Err(crate::error::Failure::RetentionSuppressed {
+                target: "forgotten-content".to_owned(),
+            });
+        }
+        if let Some(puncture) = barriers.puncture_for_digest(digest) {
+            return Err(crate::error::Failure::CryptographicallyErased {
+                scope: puncture.scope.to_string(),
+                key_slot: puncture.key_slot,
+                digest: digest.to_hex(),
+            });
+        }
+        if let Some(blob) = local_blob {
+            return read_verified_branch_blob(&self.root, branch_id, blob.digest, blob.byte_length);
+        }
+        crate::payload::read(&self.root, digest)
+    }
+
+    /// Compute the typed diff (`added`, `updated`, `retracted`) of `branch_id`
+    /// relative to its base anchor under live parent suppressions.
+    pub fn diff_branch(
+        &self,
+        branch_id: crate::branch::BranchId,
+    ) -> crate::error::Result<crate::branch::BranchDiff> {
+        let _fence = self.begin_read()?;
+        let branch = self.require_branch(branch_id)?;
+        let generation = self.eligibility_generation()?;
+        let base_snapshot = self.snapshot_at(branch.base_revision, None)?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
+        let barriers = LiveBarriers::load(&transaction, &self.root, &branch.scope)?;
+        let delta = load_branch_delta(&transaction, branch_id, branch.base_revision)?;
+        transaction.commit()?;
+        drop(db);
+        Ok(compute_branch_diff(
+            &branch,
+            generation,
+            &base_snapshot,
+            &delta,
+            &barriers,
+        ))
+    }
+
+    /// Inspect every conflict and downstream blast-radius impact of `branch_id`
+    /// against the parent workspace's current live head.
+    pub fn check_branch_conflicts(
+        &self,
+        branch_id: crate::branch::BranchId,
+    ) -> crate::error::Result<crate::branch::ConflictReport> {
+        let _fence = self.begin_read()?;
+        let branch = self.require_branch(branch_id)?;
+        let base_snapshot = self.snapshot_at(branch.base_revision, None)?;
+        let parent_snapshot = self.snapshot()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
+        let barriers = LiveBarriers::load(&transaction, &self.root, &branch.scope)?;
+        let delta = load_branch_delta(&transaction, branch_id, branch.base_revision)?;
+        transaction.commit()?;
+        drop(db);
+        Ok(evaluate_branch_conflicts(
+            &branch,
+            &base_snapshot,
+            &parent_snapshot,
+            &delta,
+            &barriers,
+        ))
+    }
+
+    /// Advance `branch_id`'s anchor to the parent workspace's current head when
+    /// conflict-free, or return exact conflicts fail-closed without mutating
+    /// the branch.
+    pub fn rebase_branch(
+        &mut self,
+        branch_id: crate::branch::BranchId,
+    ) -> crate::error::Result<crate::branch::RebaseOutcome> {
+        self.require_writable()?;
+        self.require_restore_suppression()?;
+        let branch = self.require_open_branch(branch_id)?;
+        let _guard = self.shared_commit_lock()?;
+        let base_snapshot = self.snapshot_at(branch.base_revision, None)?;
+        let parent_snapshot = self.snapshot()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
+        let barriers = LiveBarriers::load(&transaction, &self.root, &branch.scope)?;
+        let delta = load_branch_delta(&transaction, branch_id, branch.base_revision)?;
+        let local_blobs = load_branch_source_blobs(&transaction, branch_id)?;
+        transaction.commit()?;
+        drop(db);
+        let report =
+            evaluate_branch_conflicts(&branch, &base_snapshot, &parent_snapshot, &delta, &barriers);
+        if report.has_rebase_blockers() {
+            return Ok(crate::branch::RebaseOutcome::Conflicted(report));
+        }
+        validate_rebased_delta(
+            &self.root,
+            &branch,
+            &parent_snapshot,
+            &delta,
+            &local_blobs,
+            self.clock.now(),
+        )?;
+        let previous_base_revision = branch.base_revision;
+        let previous_eligibility_generation = branch.base_eligibility_generation;
+        let now_ns = self.clock.now().nanos();
+        let tx = self
+            .connection
+            .get_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current_head =
+            super::revision_from_blob(&super::meta_blob(&tx, super::META_CURRENT_REVISION)?)?;
+        let current_generation = super::meta_u64(&tx, super::META_GENERATION)?;
+        if current_head != parent_snapshot.revision {
+            return Err(crate::error::Failure::StaleBase {
+                base: parent_snapshot.revision,
+                current: current_head,
+            });
+        }
+        if current_generation != parent_snapshot.eligibility_generation {
+            return Err(crate::error::Failure::BarrierAdvanced {
+                pinned: parent_snapshot.eligibility_generation,
+                current: current_generation,
+            });
+        }
+        tx.execute(
+            "UPDATE branches
+             SET base_revision = ?1, base_sequence = ?2, base_eligibility_generation = ?3,
+                 updated_at_ns = ?4
+             WHERE branch_id = ?5",
+            rusqlite::params![
+                parent_snapshot.revision.as_bytes().as_slice(),
+                super::db_i64(parent_snapshot.sequence, "base sequence")?,
+                super::db_i64(
+                    parent_snapshot.eligibility_generation,
+                    "base eligibility generation"
+                )?,
+                now_ns,
+                branch_id.as_bytes().as_slice(),
+            ],
+        )?;
+        tx.commit()?;
+        let updated = self.require_branch(branch_id)?;
+        Ok(crate::branch::RebaseOutcome::Rebased {
+            branch: updated,
+            previous_base_revision,
+            previous_eligibility_generation,
+        })
+    }
+
+    /// Merge accepted records from `branch_id` into the parent workspace under
+    /// `policy`, re-checking live erasure barriers before committing.
+    pub fn merge_branch(
+        &mut self,
+        branch_id: crate::branch::BranchId,
+        policy: crate::branch::MergePolicy,
+    ) -> crate::error::Result<crate::branch::MergeOutcome> {
+        let branch = self.require_open_branch(branch_id)?;
+        let actor = self
+            .last_branch_actor(branch_id)?
+            .unwrap_or_else(|| "branch-merge".to_owned());
+        let idempotency_key = format!(
+            "branch-merge:{}:{}",
+            branch_id.to_hex(),
+            branch.head_sequence
+        );
+        self.merge_branch_as(branch_id, policy, &actor, &idempotency_key)
+    }
+
+    /// Merge accepted records from `branch_id` into the parent workspace with
+    /// explicit `actor` and `idempotency_key` attribution.
+    pub fn merge_branch_as(
+        &mut self,
+        branch_id: crate::branch::BranchId,
+        policy: crate::branch::MergePolicy,
+        actor: &str,
+        idempotency_key: &str,
+    ) -> crate::error::Result<crate::branch::MergeOutcome> {
+        self.require_writable()?;
+        self.require_restore_suppression()?;
+        let branch = self.require_open_branch(branch_id)?;
+        let base_snapshot = self.snapshot_at(branch.base_revision, None)?;
+        let parent_snapshot = self.snapshot()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
+        let custody_before = super::reads::custody_state_in(&transaction, &self.root)?;
+        let barriers = LiveBarriers::load(&transaction, &self.root, &branch.scope)?;
+        let delta = load_branch_delta(&transaction, branch_id, branch.base_revision)?;
+        let local_blobs = load_branch_source_blobs(&transaction, branch_id)?;
+        transaction.commit()?;
+        drop(db);
+        let report =
+            evaluate_branch_conflicts(&branch, &base_snapshot, &parent_snapshot, &delta, &barriers);
+        if should_refuse_merge(&report, policy) {
+            return Ok(crate::branch::MergeOutcome::Conflicted(report));
+        }
+        let (drafts, disputed_pairs) = build_merge_drafts(&MergePlanInput {
+            branch: &branch,
+            parent_snapshot: &parent_snapshot,
+            delta: &delta,
+            report: &report,
+            policy,
+        })?;
+        let source_blobs =
+            collect_merge_source_blobs(&self.root, branch_id, &drafts, &local_blobs, &barriers)?;
+        let current_generation = self.eligibility_generation()?;
+        let custody_after = super::reads::custody_state_in(&*self.ledger()?, &self.root)?;
+        if current_generation != parent_snapshot.eligibility_generation
+            || custody_after != custody_before
+        {
+            return Err(crate::error::Failure::BarrierAdvanced {
+                pinned: parent_snapshot.eligibility_generation,
+                current: current_generation,
+            });
+        }
+        let merged_record_count = u64::try_from(drafts.len())
+            .map_err(|_| crate::error::Failure::ValueOutOfRange("merged record count"))?;
+        let command = crate::requests::CommitCommand {
+            base: parent_snapshot.revision,
+            actor: actor.to_owned(),
+            scope: branch.scope.clone(),
+            idempotency_key: idempotency_key.to_owned(),
+            records: drafts,
+            source_blobs,
+            publications: Vec::new(),
+            import_candidates: Vec::new(),
+            retention: None,
+        };
+        let commit_outcome = self.commit(command)?;
+        self.mark_branch_merged(branch_id, &commit_outcome)?;
+        remove_branch_directory(&self.root, branch_id)?;
+        Ok(crate::branch::MergeOutcome::Merged(
+            crate::branch::MergedBranch {
+                branch_id,
+                commit: commit_outcome,
+                policy,
+                merged_record_count,
+                disputed_pairs,
+            },
+        ))
+    }
+
+    fn require_branch(
+        &self,
+        branch_id: crate::branch::BranchId,
+    ) -> crate::error::Result<crate::branch::BranchMetadata> {
+        self.branch(branch_id)?.ok_or_else(|| {
+            crate::error::Failure::InvalidCommand(format!("branch {branch_id} does not exist"))
+        })
+    }
+
+    fn require_open_branch(
+        &self,
+        branch_id: crate::branch::BranchId,
+    ) -> crate::error::Result<crate::branch::BranchMetadata> {
+        let branch = self.require_branch(branch_id)?;
+        if branch.state != crate::branch::BranchState::Open {
+            return Err(crate::error::Failure::InvalidCommand(format!(
+                "branch {} is already {}",
+                branch.name,
+                branch.state.as_str()
+            )));
+        }
+        Ok(branch)
+    }
+
+    fn last_branch_actor(
+        &self,
+        branch_id: crate::branch::BranchId,
+    ) -> crate::error::Result<Option<String>> {
+        self.ledger()?
+            .query_row(
+                "SELECT actor FROM branch_commits WHERE branch_id = ?1
+                 ORDER BY branch_sequence DESC LIMIT 1",
+                rusqlite::params![branch_id.as_bytes().as_slice()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(crate::error::Failure::from)
+    }
+
+    fn lookup_branch_commit(
+        &self,
+        branch_id: crate::branch::BranchId,
+        command: &crate::branch::BranchCommitCommand,
+    ) -> crate::error::Result<Option<(u64, Vec<u8>)>> {
+        let row = self
+            .ledger()?
+            .query_row(
+                "SELECT branch_sequence, request_digest FROM branch_commits
+                 WHERE branch_id = ?1 AND actor = ?2 AND idempotency_key = ?3",
+                rusqlite::params![
+                    branch_id.as_bytes().as_slice(),
+                    command.actor,
+                    command.idempotency_key,
+                ],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((seq, digest)) => Ok(Some((super::db_u64(seq, "branch sequence")?, digest))),
+            None => Ok(None),
+        }
+    }
+
+    fn ensure_branch_command_not_suppressed(
+        &self,
+        scope: &mneme_core::ScopeId,
+        command: &crate::branch::BranchCommitCommand,
+    ) -> crate::error::Result<()> {
+        let db = self.ledger()?;
+        let barriers = LiveBarriers::load(&db, &self.root, scope)?;
+        for draft in &command.records {
+            if barriers.is_record_forgotten(draft.record_id, draft.revision_id) {
+                return Err(crate::error::Failure::RetentionSuppressed {
+                    target: draft.record_id.to_string(),
+                });
+            }
+            if let Some((digest, _, _)) = super::validation::retained_source_draft(draft)?
+                && barriers.is_digest_forgotten(digest)
+            {
+                return Err(crate::error::Failure::RetentionSuppressed {
+                    target: "forgotten-content".to_owned(),
+                });
+            }
+        }
+        for blob in &command.source_blobs {
+            let digest = blob.digest();
+            if barriers.is_digest_forgotten(digest) {
+                return Err(crate::error::Failure::RetentionSuppressed {
+                    target: "forgotten-content".to_owned(),
+                });
+            }
+            if blob.file.is_none() {
+                let sha_digest = mneme_core::ContentDigest::of_source_bytes_with(
+                    &blob.bytes,
+                    mneme_core::HashAlgorithm::Sha256,
+                );
+                if barriers.is_digest_forgotten(sha_digest) {
+                    return Err(crate::error::Failure::RetentionSuppressed {
+                        target: "forgotten-content".to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_branch_batch(
+        &self,
+        branch: &crate::branch::BranchMetadata,
+        snapshot: &crate::branch::BranchSnapshot,
+        command: &crate::branch::BranchCommitCommand,
+        recorded: mneme_core::RecordedTime,
+    ) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
+        let envelopes: Vec<mneme_core::RecordEnvelope> = command
+            .records
+            .iter()
+            .cloned()
+            .map(|draft| draft.into_envelope(recorded))
+            .collect();
+        let values: Vec<mneme_core::Value> = envelopes
+            .iter()
+            .map(mneme_core::RecordEnvelope::to_value)
+            .collect();
+        let validated = mneme_core::validate_batch(
+            &values,
+            &mneme_core::SchemaRegistry::production(),
+            Some(&snapshot.index),
+        )
+        .map_err(crate::error::Failure::Validation)?;
+        let new_records = validated.records;
+        self.ensure_branch_revisions_unused(branch.branch_id, &new_records)?;
+        super::validation::validate_record_scopes(&branch.scope, &snapshot.records, &new_records)?;
+        let prior_bindings = collect_prior_bindings(&snapshot.records)?;
+        super::validation::validate_bindings(&prior_bindings, &snapshot.records, &new_records)?;
+        let bound_in_scope = collect_bound_source_digests(&snapshot.records, &branch.scope);
+        super::validation::validate_sources(
+            &command.source_blobs,
+            &[],
+            &bound_in_scope,
+            &new_records,
+        )?;
+        Ok(new_records)
+    }
+
+    fn ensure_branch_revisions_unused(
+        &self,
+        branch_id: crate::branch::BranchId,
+        records: &[mneme_core::RecordEnvelope],
+    ) -> crate::error::Result<()> {
+        let db = self.ledger()?;
+        for record in records {
+            let in_parent: Option<i64> = db
+                .query_row(
+                    "SELECT 1 FROM records WHERE revision_id = ?1",
+                    rusqlite::params![record.revision_id.as_bytes().as_slice()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if in_parent.is_some() {
+                return Err(crate::error::Failure::InvalidCommand(format!(
+                    "revision {} is already committed in parent workspace",
+                    record.revision_id
+                )));
+            }
+            let in_branch: Option<i64> = db
+                .query_row(
+                    "SELECT 1 FROM branch_records WHERE branch_id = ?1 AND revision_id = ?2",
+                    rusqlite::params![
+                        branch_id.as_bytes().as_slice(),
+                        record.revision_id.as_bytes().as_slice(),
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if in_branch.is_some() {
+                return Err(crate::error::Failure::InvalidCommand(format!(
+                    "revision {} is already committed on branch {}",
+                    record.revision_id, branch_id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn write_branch_commit(
+        &mut self,
+        branch: &crate::branch::BranchMetadata,
+        command: &crate::branch::BranchCommitCommand,
+        request_digest: mneme_core::ContentDigest,
+        input: BranchWriteInput<'_>,
+    ) -> crate::error::Result<crate::branch::BranchCommitOutcome> {
+        let transaction = self
+            .connection
+            .get_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current_generation = super::meta_u64(&transaction, super::META_GENERATION)?;
+        if current_generation != input.eligibility_generation {
+            return Err(crate::error::Failure::BarrierAdvanced {
+                pinned: input.eligibility_generation,
+                current: current_generation,
+            });
+        }
+        let branch_seq_i64 = super::db_i64(input.branch_sequence, "branch sequence")?;
+        transaction.execute(
+            "INSERT INTO branch_commits (branch_id, branch_sequence, actor, idempotency_key,
+                 request_digest, committed_at_ns)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                branch.branch_id.as_bytes().as_slice(),
+                branch_seq_i64,
+                command.actor,
+                command.idempotency_key,
+                request_digest.as_bytes().as_slice(),
+                input.committed_at_ns,
+            ],
+        )?;
+        for record in input.records {
+            let encoded = mneme_core::binary::encode(&record.to_value());
+            let full_digest = record.full_digest();
+            let payload_digest = record.payload_digest();
+            let predecessor_bytes = record.predecessor.map(|rev| rev.as_bytes().to_vec());
+            transaction.execute(
+                "INSERT INTO branch_records (branch_id, branch_sequence, record_id, revision_id,
+                     predecessor, kind, schema_version, scope, recorded_at_ns, recorded_order,
+                     envelope_digest, payload_digest, full_digest, envelope_bytes)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                rusqlite::params![
+                    branch.branch_id.as_bytes().as_slice(),
+                    branch_seq_i64,
+                    record.record_id.as_bytes().as_slice(),
+                    record.revision_id.as_bytes().as_slice(),
+                    predecessor_bytes,
+                    record.kind.symbol(),
+                    i64::from(record.schema_version),
+                    record.scope.to_string(),
+                    record.recorded.at().nanos(),
+                    super::db_i64(input.recorded_order, "recorded order")?,
+                    full_digest.as_bytes().as_slice(),
+                    payload_digest.as_bytes().as_slice(),
+                    full_digest.as_bytes().as_slice(),
+                    encoded,
+                ],
+            )?;
+        }
+        for blob in input.blobs {
+            transaction.execute(
+                "INSERT OR IGNORE INTO branch_source_blobs (branch_id, digest, algorithm,
+                     media_type, byte_length)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    branch.branch_id.as_bytes().as_slice(),
+                    blob.digest.as_bytes().as_slice(),
+                    blob.digest.algorithm().symbol(),
+                    blob.media_type.as_str(),
+                    super::db_i64(blob.byte_length, "branch source blob length")?,
+                ],
+            )?;
+        }
+        transaction.execute(
+            "UPDATE branches SET head_sequence = ?1, updated_at_ns = ?2 WHERE branch_id = ?3",
+            rusqlite::params![
+                branch_seq_i64,
+                input.committed_at_ns,
+                branch.branch_id.as_bytes().as_slice(),
+            ],
+        )?;
+        transaction.commit()?;
+        let record_count = u64::try_from(input.records.len())
+            .map_err(|_| crate::error::Failure::ValueOutOfRange("branch record count"))?;
+        Ok(crate::branch::BranchCommitOutcome {
+            branch_id: branch.branch_id,
+            branch_sequence: input.branch_sequence,
+            base_revision: branch.base_revision,
+            eligibility_generation: current_generation,
+            record_count,
+        })
+    }
+
+    fn mark_branch_merged(
+        &mut self,
+        branch_id: crate::branch::BranchId,
+        outcome: &super::CommitOutcome,
+    ) -> crate::error::Result<()> {
+        let now_ns = self.clock.now().nanos();
+        let transaction = self
+            .connection
+            .get_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "UPDATE branches
+             SET state = ?1, base_revision = ?2, base_sequence = ?3,
+                 base_eligibility_generation = ?4, updated_at_ns = ?5
+             WHERE branch_id = ?6",
+            rusqlite::params![
+                crate::branch::BranchState::Merged.as_str(),
+                outcome.revision.as_bytes().as_slice(),
+                super::db_i64(outcome.sequence, "merged sequence")?,
+                super::db_i64(outcome.eligibility_generation, "merged generation")?,
+                now_ns,
+                branch_id.as_bytes().as_slice(),
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+}
+
+struct BranchWriteInput<'a> {
+    branch_sequence: u64,
+    recorded_order: u64,
+    committed_at_ns: i64,
+    eligibility_generation: u64,
+    records: &'a [mneme_core::RecordEnvelope],
+    blobs: &'a [StoredBranchBlob],
+}
+
+struct RawBranchRow {
+    branch_id: Vec<u8>,
+    name: String,
+    scope: String,
+    base_revision: Vec<u8>,
+    base_sequence: i64,
+    base_eligibility_generation: i64,
+    head_sequence: i64,
+    created_at_ns: i64,
+    updated_at_ns: i64,
+    state: String,
+}
+
+fn raw_branch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawBranchRow> {
+    Ok(RawBranchRow {
+        branch_id: row.get(0)?,
+        name: row.get(1)?,
+        scope: row.get(2)?,
+        base_revision: row.get(3)?,
+        base_sequence: row.get(4)?,
+        base_eligibility_generation: row.get(5)?,
+        head_sequence: row.get(6)?,
+        created_at_ns: row.get(7)?,
+        updated_at_ns: row.get(8)?,
+        state: row.get(9)?,
+    })
+}
+
+impl RawBranchRow {
+    fn into_metadata(self) -> crate::error::Result<crate::branch::BranchMetadata> {
+        let branch_bytes: [u8; 16] = self.branch_id.try_into().map_err(|_| {
+            crate::error::Failure::UnsupportedLayout("branch id is not 16 bytes".to_owned())
+        })?;
+        let state = crate::branch::BranchState::parse(&self.state).ok_or_else(|| {
+            crate::error::Failure::UnsupportedLayout(format!("unknown branch state {}", self.state))
+        })?;
+        Ok(crate::branch::BranchMetadata {
+            branch_id: crate::branch::BranchId::from_bytes(branch_bytes),
+            name: self.name,
+            scope: super::recovery::scope_from_text(&self.scope)?,
+            base_revision: super::revision_from_blob(&self.base_revision)?,
+            base_sequence: super::db_u64(self.base_sequence, "base sequence")?,
+            base_eligibility_generation: super::db_u64(
+                self.base_eligibility_generation,
+                "base eligibility generation",
+            )?,
+            head_sequence: super::db_u64(self.head_sequence, "head sequence")?,
+            state,
+            created_at_ns: self.created_at_ns,
+            updated_at_ns: self.updated_at_ns,
+        })
+    }
+}
+
+fn load_branch_by_id(
+    connection: &rusqlite::Connection,
+    branch_id: crate::branch::BranchId,
+) -> crate::error::Result<Option<crate::branch::BranchMetadata>> {
+    let row = connection
+        .query_row(
+            "SELECT branch_id, name, scope, base_revision, base_sequence,
+                    base_eligibility_generation, head_sequence, created_at_ns,
+                    updated_at_ns, state
+             FROM branches WHERE branch_id = ?1",
+            rusqlite::params![branch_id.as_bytes().as_slice()],
+            raw_branch_row,
+        )
+        .optional()?;
+    row.map(RawBranchRow::into_metadata).transpose()
+}
+
+fn validate_branch_name(name: &str) -> crate::error::Result<()> {
+    if name.trim().is_empty()
+        || name.trim() != name
+        || name.len() > 128
+        || name.chars().any(char::is_control)
+    {
+        return Err(crate::error::Failure::InvalidCommand(
+            "branch name must be non-empty, trimmed, at most 128 bytes, and contain no control characters"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_branch_command(
+    command: &crate::branch::BranchCommitCommand,
+) -> crate::error::Result<()> {
+    if command.actor.trim().is_empty()
+        || command.actor.len() > 128
+        || command.actor.chars().any(char::is_control)
+    {
+        return Err(crate::error::Failure::InvalidCommand(
+            "actor must be non-empty, at most 128 bytes, and contain no control characters"
+                .to_owned(),
+        ));
+    }
+    if command.idempotency_key.trim().is_empty()
+        || command.idempotency_key.len() > 256
+        || command.idempotency_key.chars().any(char::is_control)
+    {
+        return Err(crate::error::Failure::InvalidCommand(
+            "idempotency key must be non-empty, at most 256 bytes, and contain no control characters"
+                .to_owned(),
+        ));
+    }
+    for record in &command.records {
+        if record.kind != mneme_core::RecordKind::SourceRevision {
+            continue;
+        }
+        if let Some(path) = record
+            .payload
+            .get("path-hint")
+            .and_then(mneme_core::Value::as_string)
+        {
+            crate::payload::validate_relative_path(path)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_branch_record_scopes(
+    command: &crate::branch::BranchCommitCommand,
+    branch_scope: &mneme_core::ScopeId,
+) -> crate::error::Result<()> {
+    for record in &command.records {
+        if record.scope != *branch_scope {
+            return Err(crate::error::Failure::ScopeMismatch {
+                record_scope: record.scope.to_string(),
+                command_scope: branch_scope.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn replay_or_conflict_branch_commit(
+    branch: &crate::branch::BranchMetadata,
+    existing: (u64, Vec<u8>),
+    request_digest: mneme_core::ContentDigest,
+    key: &str,
+) -> crate::error::Result<crate::branch::BranchCommitOutcome> {
+    let (branch_sequence, stored_digest) = existing;
+    if stored_digest.as_slice() != request_digest.as_bytes().as_slice() {
+        return Err(crate::error::Failure::IdempotencyConflict {
+            key: key.to_owned(),
+        });
+    }
+    Ok(crate::branch::BranchCommitOutcome {
+        branch_id: branch.branch_id,
+        branch_sequence,
+        base_revision: branch.base_revision,
+        eligibility_generation: branch.base_eligibility_generation,
+        record_count: 0,
+    })
+}
+
+fn load_branch_delta(
+    connection: &rusqlite::Connection,
+    branch_id: crate::branch::BranchId,
+    context: mneme_core::WorkspaceRevisionId,
+) -> crate::error::Result<CollapsedDelta> {
+    let mut statement = connection.prepare(
+        "SELECT envelope_bytes, full_digest FROM branch_records
+         WHERE branch_id = ?1
+         ORDER BY branch_sequence, recorded_order, revision_id",
+    )?;
+    let rows = statement
+        .query_map(rusqlite::params![branch_id.as_bytes().as_slice()], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut latest = std::collections::BTreeMap::new();
+    let mut all_revisions = Vec::with_capacity(rows.len());
+    for (bytes, full_digest) in rows {
+        let value = mneme_core::binary::decode(&bytes).map_err(|diagnostic| {
+            crate::error::Failure::Integrity {
+                revision: context,
+                reason: format!("branch record payload is not valid Preserves: {diagnostic}"),
+            }
+        })?;
+        let record = mneme_core::RecordEnvelope::from_value(&value).map_err(|diagnostics| {
+            crate::error::Failure::Integrity {
+                revision: context,
+                reason: format!(
+                    "branch record payload is not a valid envelope: {}",
+                    super::join(&diagnostics)
+                ),
+            }
+        })?;
+        if record.full_digest().as_bytes().as_slice() != full_digest.as_slice() {
+            return Err(crate::error::Failure::Integrity {
+                revision: context,
+                reason: format!(
+                    "branch record {} digest does not match ledger row",
+                    record.record_id
+                ),
+            });
+        }
+        latest.insert(record.record_id, record.clone());
+        all_revisions.push(record);
+    }
+    Ok(CollapsedDelta {
+        latest,
+        all_revisions,
+    })
+}
+
+fn assemble_branch_snapshot(
+    branch: crate::branch::BranchMetadata,
+    generation: u64,
+    base_snapshot: super::Snapshot,
+    delta: CollapsedDelta,
+    barriers: &LiveBarriers,
+) -> crate::error::Result<crate::branch::BranchSnapshot> {
+    let mut by_id: std::collections::BTreeMap<mneme_core::RecordId, mneme_core::RecordEnvelope> =
+        std::collections::BTreeMap::new();
+    let mut index = base_snapshot.index;
+    for record in base_snapshot.records {
+        if barriers.hides_from_snapshot(&record) {
+            continue;
+        }
+        by_id.insert(record.record_id, record);
+    }
+    let mut suppressed_count = 0_u64;
+    for record in delta.latest.into_values() {
+        if barriers.hides_from_snapshot(&record) {
+            by_id.remove(&record.record_id);
+            suppressed_count = suppressed_count.saturating_add(1);
+            continue;
+        }
+        index.upsert(record.record_id, record.kind, record.revision_id);
+        by_id.insert(record.record_id, record);
+    }
+    for rev in &delta.all_revisions {
+        if !barriers.hides_from_snapshot(rev) && by_id.contains_key(&rev.record_id) {
+            index.record_revision(rev.record_id, rev.revision_id);
+        }
+    }
+    let records: Vec<mneme_core::RecordEnvelope> = by_id.into_values().collect();
+    Ok(crate::branch::BranchSnapshot {
+        branch,
+        eligibility_generation: generation,
+        records,
+        index,
+        suppressed_branch_record_count: suppressed_count,
+    })
+}
+
+fn compute_branch_diff(
+    branch: &crate::branch::BranchMetadata,
+    generation: u64,
+    base_snapshot: &super::Snapshot,
+    delta: &CollapsedDelta,
+    barriers: &LiveBarriers,
+) -> crate::branch::BranchDiff {
+    let base_by_id: std::collections::BTreeMap<mneme_core::RecordId, &mneme_core::RecordEnvelope> =
+        base_snapshot
+            .records
+            .iter()
+            .filter(|record| !barriers.hides_from_snapshot(record))
+            .map(|record| (record.record_id, record))
+            .collect();
+    let mut added = Vec::new();
+    let mut updated = Vec::new();
+    let mut retracted = Vec::new();
+    for branch_record in delta.latest.values() {
+        if barriers.hides_from_snapshot(branch_record) {
+            continue;
+        }
+        match base_by_id.get(&branch_record.record_id) {
+            None => added.push(branch_record.clone()),
+            Some(&base_record) => {
+                let entry = crate::branch::UpdatedRecord {
+                    record_id: branch_record.record_id,
+                    base: base_record.clone(),
+                    branch: branch_record.clone(),
+                };
+                let is_retraction = branch_record.kind == mneme_core::RecordKind::Assertion
+                    && branch_record.assertion_lifecycle()
+                        == Some(mneme_core::Lifecycle::Retracted)
+                    && base_record.assertion_lifecycle() != Some(mneme_core::Lifecycle::Retracted);
+                if is_retraction {
+                    retracted.push(entry);
+                } else {
+                    updated.push(entry);
+                }
+            }
+        }
+    }
+    crate::branch::BranchDiff {
+        branch_id: branch.branch_id,
+        base_revision: branch.base_revision,
+        head_sequence: branch.head_sequence,
+        eligibility_generation: generation,
+        added,
+        updated,
+        retracted,
+    }
+}
+
+fn evaluate_branch_conflicts(
+    branch: &crate::branch::BranchMetadata,
+    base_snapshot: &super::Snapshot,
+    parent_snapshot: &super::Snapshot,
+    delta: &CollapsedDelta,
+    barriers: &LiveBarriers,
+) -> crate::branch::ConflictReport {
+    let mut conflicts = Vec::new();
+    if parent_snapshot.revision != branch.base_revision {
+        conflicts.push(crate::branch::BranchConflict::StaleBase {
+            base_revision: branch.base_revision,
+            base_sequence: branch.base_sequence,
+            current_revision: parent_snapshot.revision,
+            current_sequence: parent_snapshot.sequence,
+        });
+    }
+    if parent_snapshot.eligibility_generation != branch.base_eligibility_generation {
+        conflicts.push(crate::branch::BranchConflict::BarrierAdvanced {
+            base_generation: branch.base_eligibility_generation,
+            current_generation: parent_snapshot.eligibility_generation,
+        });
+    }
+    let base_by_id: std::collections::BTreeMap<mneme_core::RecordId, &mneme_core::RecordEnvelope> =
+        base_snapshot
+            .records
+            .iter()
+            .map(|record| (record.record_id, record))
+            .collect();
+    let parent_by_id: std::collections::BTreeMap<
+        mneme_core::RecordId,
+        &mneme_core::RecordEnvelope,
+    > = parent_snapshot
+        .records
+        .iter()
+        .map(|record| (record.record_id, record))
+        .collect();
+    let suppressed_branch_ids = collect_suppressed_branch_records(delta, barriers, &mut conflicts);
+    let invalidated_evidence =
+        collect_invalidated_evidence(&parent_by_id, delta, &suppressed_branch_ids, barriers);
+    check_branch_references(
+        delta,
+        &base_by_id,
+        &parent_by_id,
+        &suppressed_branch_ids,
+        &invalidated_evidence,
+        barriers,
+        &mut conflicts,
+    );
+    check_concurrent_and_competing(
+        delta,
+        &base_by_id,
+        &parent_by_id,
+        &suppressed_branch_ids,
+        &mut conflicts,
+    );
+    let changed_ids: std::collections::BTreeSet<mneme_core::RecordId> =
+        delta.latest.keys().copied().collect();
+    let blast_radius = crate::branch::compute_blast_radius(&parent_snapshot.records, &changed_ids);
+    crate::branch::ConflictReport {
+        branch_id: branch.branch_id,
+        base_revision: branch.base_revision,
+        current_revision: parent_snapshot.revision,
+        base_eligibility_generation: branch.base_eligibility_generation,
+        current_eligibility_generation: parent_snapshot.eligibility_generation,
+        conflicts,
+        blast_radius,
+    }
+}
+
+fn collect_suppressed_branch_records(
+    delta: &CollapsedDelta,
+    barriers: &LiveBarriers,
+    conflicts: &mut Vec<crate::branch::BranchConflict>,
+) -> std::collections::BTreeSet<mneme_core::RecordId> {
+    let mut suppressed = std::collections::BTreeSet::new();
+    for record in delta.latest.values() {
+        if let Some(reason) = barriers.suppression_reason(record) {
+            suppressed.insert(record.record_id);
+            conflicts.push(crate::branch::BranchConflict::SuppressedRecord {
+                record_id: record.record_id,
+                revision_id: record.revision_id,
+                reason: reason.to_owned(),
+            });
+        }
+    }
+    suppressed
+}
+
+fn collect_invalidated_evidence(
+    parent_by_id: &std::collections::BTreeMap<mneme_core::RecordId, &mneme_core::RecordEnvelope>,
+    delta: &CollapsedDelta,
+    suppressed_branch_ids: &std::collections::BTreeSet<mneme_core::RecordId>,
+    barriers: &LiveBarriers,
+) -> std::collections::BTreeSet<mneme_core::RecordId> {
+    let mut invalidated = std::collections::BTreeSet::new();
+    let mut check_evidence = |record: &mneme_core::RecordEnvelope| {
+        if record.kind != mneme_core::RecordKind::Evidence {
+            return;
+        }
+        let Some(source_val) = record.payload.get("source") else {
+            return;
+        };
+        let Ok(reference) =
+            mneme_core::Reference::from_value(source_val, &mneme_core::Path::root())
+        else {
+            return;
+        };
+        let Some(source_id) = reference.target() else {
+            return;
+        };
+        let source_suppressed = barriers.forgotten.identities.contains(&source_id)
+            || barriers.withdrawn_identities.contains(&source_id)
+            || suppressed_branch_ids.contains(&source_id);
+        let source_absent =
+            !parent_by_id.contains_key(&source_id) && !delta.latest.contains_key(&source_id);
+        let source_unavailable = parent_by_id
+            .get(&source_id)
+            .is_some_and(|source| is_source_unavailable(source));
+        if source_suppressed || source_absent || source_unavailable {
+            invalidated.insert(record.record_id);
+        }
+    };
+    for record in parent_by_id.values() {
+        check_evidence(record);
+    }
+    for record in delta.latest.values() {
+        check_evidence(record);
+    }
+    invalidated
+}
+
+fn is_source_unavailable(record: &mneme_core::RecordEnvelope) -> bool {
+    if record.kind != mneme_core::RecordKind::SourceRevision {
+        return false;
+    }
+    let Some(content) = record.payload.get("content") else {
+        return false;
+    };
+    matches!(
+        mneme_core::SourceContent::from_value(content, &mneme_core::Path::root()),
+        Ok(mneme_core::SourceContent::Unavailable { .. })
+    )
+}
+
+#[allow(unknown_lints, too_many_parameters)] // internal reference audit joins base, parent, branch, and live barriers
+fn check_branch_references(
+    delta: &CollapsedDelta,
+    base_by_id: &std::collections::BTreeMap<mneme_core::RecordId, &mneme_core::RecordEnvelope>,
+    parent_by_id: &std::collections::BTreeMap<mneme_core::RecordId, &mneme_core::RecordEnvelope>,
+    suppressed_branch_ids: &std::collections::BTreeSet<mneme_core::RecordId>,
+    invalidated_evidence: &std::collections::BTreeSet<mneme_core::RecordId>,
+    barriers: &LiveBarriers,
+    conflicts: &mut Vec<crate::branch::BranchConflict>,
+) {
+    let active_branch_ids: std::collections::BTreeSet<mneme_core::RecordId> = delta
+        .latest
+        .keys()
+        .filter(|id| !suppressed_branch_ids.contains(id))
+        .copied()
+        .collect();
+    for record in delta.latest.values() {
+        for parent_rev in record.parents() {
+            if barriers.is_record_forgotten(record.record_id, parent_rev)
+                || barriers.is_record_withdrawn(record.record_id, parent_rev)
+            {
+                conflicts.push(crate::branch::BranchConflict::InvalidatedReference {
+                    branch_record_id: record.record_id,
+                    branch_revision_id: record.revision_id,
+                    referenced_record_id: record.record_id,
+                    field: "predecessor".to_owned(),
+                    reason: "ancestor revision is suppressed by parent retention barrier"
+                        .to_owned(),
+                });
+            }
+        }
+        for reference in crate::branch::extract_record_references(record) {
+            if reference.target == record.record_id {
+                continue;
+            }
+            if let Some(reason) = reference_invalidation_reason(
+                record,
+                &reference,
+                base_by_id,
+                parent_by_id,
+                &active_branch_ids,
+                invalidated_evidence,
+                barriers,
+            ) {
+                conflicts.push(crate::branch::BranchConflict::InvalidatedReference {
+                    branch_record_id: record.record_id,
+                    branch_revision_id: record.revision_id,
+                    referenced_record_id: reference.target,
+                    field: reference.field,
+                    reason: reason.to_owned(),
+                });
+            }
+        }
+    }
+}
+
+#[allow(unknown_lints, too_many_parameters)] // internal reference predicate over live workspace maps
+fn reference_invalidation_reason(
+    branch_record: &mneme_core::RecordEnvelope,
+    reference: &crate::branch::RecordReference,
+    base_by_id: &std::collections::BTreeMap<mneme_core::RecordId, &mneme_core::RecordEnvelope>,
+    parent_by_id: &std::collections::BTreeMap<mneme_core::RecordId, &mneme_core::RecordEnvelope>,
+    active_branch_ids: &std::collections::BTreeSet<mneme_core::RecordId>,
+    invalidated_evidence: &std::collections::BTreeSet<mneme_core::RecordId>,
+    barriers: &LiveBarriers,
+) -> Option<&'static str> {
+    if barriers.forgotten.identities.contains(&reference.target)
+        || reference
+            .pinned_revision
+            .is_some_and(|rev| barriers.is_record_forgotten(reference.target, rev))
+    {
+        return Some("referenced record is forgotten on parent workspace");
+    }
+    if barriers.withdrawn_identities.contains(&reference.target)
+        || reference
+            .pinned_revision
+            .is_some_and(|rev| barriers.is_record_withdrawn(reference.target, rev))
+    {
+        return Some("referenced record is withdrawn on parent workspace");
+    }
+    if invalidated_evidence.contains(&reference.target) {
+        return Some("referenced evidence cites a forgotten, suppressed, or unavailable source");
+    }
+    if active_branch_ids.contains(&reference.target) {
+        return None;
+    }
+    let Some(parent_target) = parent_by_id.get(&reference.target) else {
+        return Some("referenced record is no longer present on parent head");
+    };
+    if is_source_unavailable(parent_target)
+        && base_by_id
+            .get(&reference.target)
+            .is_some_and(|base_target| !is_source_unavailable(base_target))
+    {
+        return Some("referenced source content became unavailable on parent head");
+    }
+    if parent_target.kind == mneme_core::RecordKind::Assertion
+        && parent_target.assertion_lifecycle() == Some(mneme_core::Lifecycle::Retracted)
+        && branch_record.kind != mneme_core::RecordKind::Decision
+    {
+        return Some("referenced assertion was retracted on parent head");
+    }
+    None
+}
+
+fn check_concurrent_and_competing(
+    delta: &CollapsedDelta,
+    base_by_id: &std::collections::BTreeMap<mneme_core::RecordId, &mneme_core::RecordEnvelope>,
+    parent_by_id: &std::collections::BTreeMap<mneme_core::RecordId, &mneme_core::RecordEnvelope>,
+    suppressed_branch_ids: &std::collections::BTreeSet<mneme_core::RecordId>,
+    conflicts: &mut Vec<crate::branch::BranchConflict>,
+) {
+    for branch_record in delta.latest.values() {
+        if suppressed_branch_ids.contains(&branch_record.record_id) {
+            continue;
+        }
+        if let Some(&parent_record) = parent_by_id.get(&branch_record.record_id) {
+            let base_rev = base_by_id
+                .get(&branch_record.record_id)
+                .map(|record| record.revision_id);
+            if Some(parent_record.revision_id) != base_rev
+                && parent_record.revision_id != branch_record.revision_id
+            {
+                if let Some(competing) =
+                    crate::branch::competing_assertion_conflict(parent_record, branch_record)
+                {
+                    conflicts.push(competing);
+                } else {
+                    conflicts.push(crate::branch::BranchConflict::ConcurrentRecordEdit {
+                        record_id: branch_record.record_id,
+                        kind: branch_record.kind,
+                        base_revision_id: base_rev,
+                        parent_revision_id: parent_record.revision_id,
+                        branch_revision_id: branch_record.revision_id,
+                    });
+                }
+            }
+        }
+        if branch_record.kind != mneme_core::RecordKind::Assertion {
+            continue;
+        }
+        for &parent_record in parent_by_id.values() {
+            if parent_record.record_id == branch_record.record_id {
+                continue;
+            }
+            if is_cleanly_deactivated_by_branch(parent_record, base_by_id, delta) {
+                continue;
+            }
+            if let Some(competing) =
+                crate::branch::competing_assertion_conflict(parent_record, branch_record)
+            {
+                conflicts.push(competing);
+            }
+        }
+    }
+}
+
+fn is_cleanly_deactivated_by_branch(
+    parent_record: &mneme_core::RecordEnvelope,
+    base_by_id: &std::collections::BTreeMap<mneme_core::RecordId, &mneme_core::RecordEnvelope>,
+    delta: &CollapsedDelta,
+) -> bool {
+    let Some(branch_update) = delta.latest.get(&parent_record.record_id) else {
+        return false;
+    };
+    let parent_unchanged = base_by_id
+        .get(&parent_record.record_id)
+        .is_some_and(|base| base.revision_id == parent_record.revision_id);
+    if !parent_unchanged {
+        return false;
+    }
+    branch_update
+        .assertion_lifecycle()
+        .is_some_and(|lifecycle| !crate::branch::is_active_lifecycle(lifecycle))
+}
+
+fn should_refuse_merge(
+    report: &crate::branch::ConflictReport,
+    policy: crate::branch::MergePolicy,
+) -> bool {
+    match policy {
+        crate::branch::MergePolicy::FailOnConflict => report.has_conflicts(),
+        crate::branch::MergePolicy::MarkDisputed => report.conflicts.iter().any(|conflict| {
+            matches!(
+                conflict,
+                crate::branch::BranchConflict::SuppressedRecord { .. }
+                    | crate::branch::BranchConflict::InvalidatedReference { .. }
+                    | crate::branch::BranchConflict::ConcurrentRecordEdit { .. }
+            )
+        }),
+    }
+}
+
+fn build_merge_drafts(
+    input: &MergePlanInput<'_>,
+) -> crate::error::Result<(
+    Vec<crate::requests::RecordDraft>,
+    Vec<crate::branch::DisputedMergePair>,
+)> {
+    let parent_by_id: std::collections::BTreeMap<
+        mneme_core::RecordId,
+        &mneme_core::RecordEnvelope,
+    > = input
+        .parent_snapshot
+        .records
+        .iter()
+        .map(|record| (record.record_id, record))
+        .collect();
+    if input.policy == crate::branch::MergePolicy::FailOnConflict {
+        let mut drafts = Vec::with_capacity(input.delta.latest.len());
+        for record in input.delta.latest.values() {
+            drafts.push(normalize_branch_draft_for_parent(record, &parent_by_id)?);
+        }
+        return Ok((drafts, Vec::new()));
+    }
+    build_mark_disputed_drafts(input, &parent_by_id)
+}
+
+fn build_mark_disputed_drafts(
+    input: &MergePlanInput<'_>,
+    parent_by_id: &std::collections::BTreeMap<mneme_core::RecordId, &mneme_core::RecordEnvelope>,
+) -> crate::error::Result<(
+    Vec<crate::requests::RecordDraft>,
+    Vec<crate::branch::DisputedMergePair>,
+)> {
+    let mut competing_by_branch: std::collections::BTreeMap<
+        mneme_core::RecordId,
+        Vec<(
+            mneme_core::RecordId,
+            mneme_core::RevisionId,
+            String,
+            mneme_core::RecordId,
+        )>,
+    > = std::collections::BTreeMap::new();
+    let mut split_same_id: std::collections::BTreeMap<mneme_core::RecordId, mneme_core::RecordId> =
+        std::collections::BTreeMap::new();
+    for conflict in &input.report.conflicts {
+        if let crate::branch::BranchConflict::CompetingAssertion {
+            subject,
+            predicate,
+            parent_record_id,
+            parent_revision_id,
+            branch_record_id,
+            ..
+        } = conflict
+        {
+            competing_by_branch
+                .entry(*branch_record_id)
+                .or_default()
+                .push((
+                    *parent_record_id,
+                    *parent_revision_id,
+                    predicate.clone(),
+                    *subject,
+                ));
+            if parent_record_id == branch_record_id && !split_same_id.contains_key(branch_record_id)
+            {
+                let fresh_id = mneme_core::RecordId::from_bytes(crate::payload::random_bytes()?);
+                split_same_id.insert(*branch_record_id, fresh_id);
+            }
+        }
+    }
+    let mut drafts_by_id: std::collections::BTreeMap<
+        mneme_core::RecordId,
+        crate::requests::RecordDraft,
+    > = std::collections::BTreeMap::new();
+    let mut parent_disputes: std::collections::BTreeMap<
+        mneme_core::RecordId,
+        Vec<(
+            mneme_core::RecordId,
+            mneme_core::RevisionId,
+            String,
+            mneme_core::RecordId,
+        )>,
+    > = std::collections::BTreeMap::new();
+    for record in input.delta.latest.values() {
+        if let Some(peers) = competing_by_branch.get(&record.record_id) {
+            let final_branch_id = split_same_id
+                .get(&record.record_id)
+                .copied()
+                .unwrap_or(record.record_id);
+            let predecessor = if split_same_id.contains_key(&record.record_id) {
+                None
+            } else {
+                parent_by_id.get(&final_branch_id).map(|p| p.revision_id)
+            };
+            let new_branch_rev =
+                mneme_core::RevisionId::from_bytes(crate::payload::random_bytes()?);
+            let mut draft = crate::requests::RecordDraft {
+                schema_version: record.schema_version,
+                kind: record.kind,
+                record_id: final_branch_id,
+                revision_id: new_branch_rev,
+                predecessor,
+                scope: record.scope.clone(),
+                payload: record.payload.clone(),
+            };
+            for (parent_rec_id, parent_rev_id, predicate, subject) in peers {
+                let disputed = crate::branch::build_disputed_assertion_draft(
+                    crate::branch::DisputedDraftInput {
+                        source: &draft.clone().into_envelope(record.recorded),
+                        origin_record_id: record.record_id,
+                        origin_revision_id: record.revision_id,
+                        record_id: final_branch_id,
+                        revision_id: new_branch_rev,
+                        predecessor,
+                        competing_record_id: *parent_rec_id,
+                        competing_revision_id: *parent_rev_id,
+                        branch_id: input.branch.branch_id,
+                        branch_name: &input.branch.name,
+                        side: "branch",
+                    },
+                );
+                draft = disputed;
+                parent_disputes.entry(*parent_rec_id).or_default().push((
+                    final_branch_id,
+                    new_branch_rev,
+                    predicate.clone(),
+                    *subject,
+                ));
+            }
+            if split_same_id.contains_key(&record.record_id) {
+                draft.payload.insert(
+                    mneme_core::Symbol::from("branch-origin-record"),
+                    record.record_id.to_value(),
+                );
+            }
+            drafts_by_id.insert(final_branch_id, draft);
+        } else {
+            let mut draft = normalize_branch_draft_for_parent(record, parent_by_id)?;
+            retarget_split_evidence(&mut draft, &split_same_id)?;
+            drafts_by_id.insert(draft.record_id, draft);
+        }
+    }
+    let mut disputed_pairs = Vec::new();
+    for (parent_rec_id, branch_peers) in parent_disputes {
+        let Some(&parent_record) = parent_by_id.get(&parent_rec_id) else {
+            continue;
+        };
+        let new_parent_rev = mneme_core::RevisionId::from_bytes(crate::payload::random_bytes()?);
+        let mut draft = crate::requests::RecordDraft {
+            schema_version: parent_record.schema_version,
+            kind: parent_record.kind,
+            record_id: parent_record.record_id,
+            revision_id: new_parent_rev,
+            predecessor: Some(parent_record.revision_id),
+            scope: parent_record.scope.clone(),
+            payload: parent_record.payload.clone(),
+        };
+        for (branch_rec_id, branch_rev_id, predicate, subject) in branch_peers {
+            draft =
+                crate::branch::build_disputed_assertion_draft(crate::branch::DisputedDraftInput {
+                    source: &draft.clone().into_envelope(parent_record.recorded),
+                    origin_record_id: parent_record.record_id,
+                    origin_revision_id: parent_record.revision_id,
+                    record_id: parent_record.record_id,
+                    revision_id: new_parent_rev,
+                    predecessor: Some(parent_record.revision_id),
+                    competing_record_id: branch_rec_id,
+                    competing_revision_id: branch_rev_id,
+                    branch_id: input.branch.branch_id,
+                    branch_name: &input.branch.name,
+                    side: "parent",
+                });
+            disputed_pairs.push(crate::branch::DisputedMergePair {
+                subject,
+                predicate,
+                parent_record_id: parent_record.record_id,
+                parent_revision_id: new_parent_rev,
+                branch_record_id: branch_rec_id,
+                branch_revision_id: branch_rev_id,
+            });
+        }
+        drafts_by_id.insert(parent_record.record_id, draft);
+    }
+    Ok((drafts_by_id.into_values().collect(), disputed_pairs))
+}
+
+fn retarget_split_evidence(
+    draft: &mut crate::requests::RecordDraft,
+    split_same_id: &std::collections::BTreeMap<mneme_core::RecordId, mneme_core::RecordId>,
+) -> crate::error::Result<()> {
+    if split_same_id.is_empty() || draft.kind != mneme_core::RecordKind::Evidence {
+        return Ok(());
+    }
+    let Some(assertion_val) = draft.payload.get("assertion") else {
+        return Ok(());
+    };
+    let Ok(reference) = mneme_core::Reference::from_value(assertion_val, &mneme_core::Path::root())
+    else {
+        return Ok(());
+    };
+    let Some(target) = reference.target() else {
+        return Ok(());
+    };
+    if let Some(&split_id) = split_same_id.get(&target) {
+        draft.payload.insert(
+            mneme_core::Symbol::from("assertion"),
+            mneme_core::Reference::local(split_id, mneme_core::RecordKind::Assertion).to_value(),
+        );
+        draft.revision_id = mneme_core::RevisionId::from_bytes(crate::payload::random_bytes()?);
+    }
+    Ok(())
+}
+
+fn normalize_branch_draft_for_parent(
+    record: &mneme_core::RecordEnvelope,
+    parent_by_id: &std::collections::BTreeMap<mneme_core::RecordId, &mneme_core::RecordEnvelope>,
+) -> crate::error::Result<crate::requests::RecordDraft> {
+    let expected_predecessor = parent_by_id.get(&record.record_id).map(|p| p.revision_id);
+    let mut payload = record.payload.clone();
+    payload.set_envelope_extra_parents(std::collections::BTreeSet::new());
+    let needs_fresh_revision = record.predecessor != expected_predecessor
+        || !record.payload.envelope_extra_parents().is_empty();
+    let revision_id = if needs_fresh_revision {
+        mneme_core::RevisionId::from_bytes(crate::payload::random_bytes()?)
+    } else {
+        record.revision_id
+    };
+    Ok(crate::requests::RecordDraft {
+        schema_version: record.schema_version,
+        kind: record.kind,
+        record_id: record.record_id,
+        revision_id,
+        predecessor: expected_predecessor,
+        scope: record.scope.clone(),
+        payload,
+    })
+}
+
+fn validate_rebased_delta(
+    root: &std::path::Path,
+    branch: &crate::branch::BranchMetadata,
+    parent_snapshot: &super::Snapshot,
+    delta: &CollapsedDelta,
+    local_blobs: &[StoredBranchBlob],
+    now: mneme_core::Timestamp,
+) -> crate::error::Result<()> {
+    if delta.latest.is_empty() {
+        return Ok(());
+    }
+    let parent_by_id: std::collections::BTreeMap<
+        mneme_core::RecordId,
+        &mneme_core::RecordEnvelope,
+    > = parent_snapshot
+        .records
+        .iter()
+        .map(|record| (record.record_id, record))
+        .collect();
+    let recorded = mneme_core::RecordedTime::new(now, parent_snapshot.sequence.saturating_add(1));
+    let mut envelopes = Vec::with_capacity(delta.latest.len());
+    for record in delta.latest.values() {
+        let draft = normalize_branch_draft_for_parent(record, &parent_by_id)?;
+        envelopes.push(draft.into_envelope(recorded));
+    }
+    let values: Vec<mneme_core::Value> = envelopes
+        .iter()
+        .map(mneme_core::RecordEnvelope::to_value)
+        .collect();
+    let validated = mneme_core::validate_batch(
+        &values,
+        &mneme_core::SchemaRegistry::production(),
+        Some(&parent_snapshot.index),
+    )
+    .map_err(crate::error::Failure::Validation)?;
+    super::validation::validate_record_scopes(
+        &branch.scope,
+        &parent_snapshot.records,
+        &validated.records,
+    )?;
+    let prior_bindings = collect_prior_bindings(&parent_snapshot.records)?;
+    super::validation::validate_bindings(
+        &prior_bindings,
+        &parent_snapshot.records,
+        &validated.records,
+    )?;
+    let mut bound_in_scope = collect_bound_source_digests(&parent_snapshot.records, &branch.scope);
+    for blob in local_blobs {
+        let _verified =
+            read_verified_branch_blob(root, branch.branch_id, blob.digest, blob.byte_length)?;
+        bound_in_scope.insert(blob.digest);
+    }
+    super::validation::validate_sources(&[], &[], &bound_in_scope, &validated.records)?;
+    Ok(())
+}
+
+fn collect_prior_bindings(
+    records: &[mneme_core::RecordEnvelope],
+) -> crate::error::Result<Vec<(String, mneme_core::RecordId)>> {
+    let mut bindings = Vec::new();
+    for record in records {
+        if let Some(binding) = super::validation::source_binding(record)? {
+            bindings.push(binding);
+        }
+    }
+    Ok(bindings)
+}
+
+fn collect_bound_source_digests(
+    records: &[mneme_core::RecordEnvelope],
+    scope: &mneme_core::ScopeId,
+) -> std::collections::BTreeSet<mneme_core::ContentDigest> {
+    records
+        .iter()
+        .filter(|record| record.scope == *scope)
+        .filter_map(super::validation::retained_source_digest)
+        .collect()
+}
+
+fn branch_blob_directory(
+    root: &std::path::Path,
+    branch_id: crate::branch::BranchId,
+) -> std::path::PathBuf {
+    root.join(crate::payload::BRANCH_DIRECTORY)
+        .join(branch_id.to_hex())
+}
+
+fn branch_blob_path(
+    root: &std::path::Path,
+    branch_id: crate::branch::BranchId,
+    digest: mneme_core::ContentDigest,
+) -> std::path::PathBuf {
+    branch_blob_directory(root, branch_id).join(digest.to_hex())
+}
+
+fn remove_branch_directory(
+    root: &std::path::Path,
+    branch_id: crate::branch::BranchId,
+) -> crate::error::Result<()> {
+    let dir = branch_blob_directory(root, branch_id);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|error| crate::error::Failure::io(&dir, error))?;
+    }
+    Ok(())
+}
+
+fn stage_branch_source_blobs(
+    root: &std::path::Path,
+    branch_id: crate::branch::BranchId,
+    sources: &[crate::requests::SourceBlobDraft],
+    new_records: &[mneme_core::RecordEnvelope],
+) -> crate::error::Result<Vec<StoredBranchBlob>> {
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dir = branch_blob_directory(root, branch_id);
+    crate::payload::create_directory_chain_flushed(&dir)?;
+    let referenced: std::collections::BTreeSet<mneme_core::ContentDigest> = new_records
+        .iter()
+        .filter_map(super::validation::retained_source_digest)
+        .collect();
+    let mut staged = Vec::with_capacity(sources.len());
+    for source in sources {
+        let bytes = read_source_draft_bytes(source)?;
+        let mut target_digests = Vec::new();
+        let default_digest = source.digest();
+        if referenced.contains(&default_digest) {
+            target_digests.push(default_digest);
+        }
+        if source.file.is_none() {
+            let sha_digest = mneme_core::ContentDigest::of_source_bytes_with(
+                &bytes,
+                mneme_core::HashAlgorithm::Sha256,
+            );
+            if sha_digest != default_digest && referenced.contains(&sha_digest) {
+                target_digests.push(sha_digest);
+            }
+        }
+        for digest in target_digests {
+            let path = branch_blob_path(root, branch_id, digest);
+            if !path.exists() {
+                crate::payload::write_flushed(&path, &bytes)?;
+            }
+            staged.push(StoredBranchBlob {
+                digest,
+                media_type: source.media_type.clone(),
+                byte_length: source.byte_length(),
+            });
+        }
+    }
+    Ok(staged)
+}
+
+fn read_source_draft_bytes(
+    source: &crate::requests::SourceBlobDraft,
+) -> crate::error::Result<Vec<u8>> {
+    match &source.file {
+        Some(file) => {
+            let bytes = std::fs::read(&file.path)
+                .map_err(|error| crate::error::Failure::io(&file.path, error))?;
+            let actual =
+                mneme_core::ContentDigest::of_source_bytes_with(&bytes, file.digest.algorithm());
+            if actual != file.digest || bytes.len() as u64 != file.size_bytes {
+                return Err(crate::error::Failure::InvalidCommand(format!(
+                    "source file {} changed concurrently before branch staging",
+                    file.path.display()
+                )));
+            }
+            Ok(bytes)
+        }
+        None => Ok(source.bytes.clone()),
+    }
+}
+
+fn read_verified_branch_blob(
+    root: &std::path::Path,
+    branch_id: crate::branch::BranchId,
+    digest: mneme_core::ContentDigest,
+    expected_length: u64,
+) -> crate::error::Result<Vec<u8>> {
+    let path = branch_blob_path(root, branch_id, digest);
+    let bytes = std::fs::read(&path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            crate::error::Failure::MissingBlob {
+                digest: digest.to_hex(),
+            }
+        } else {
+            crate::error::Failure::io(&path, error)
+        }
+    })?;
+    if bytes.len() as u64 != expected_length {
+        return Err(crate::error::Failure::CorruptBlob {
+            digest: digest.to_hex(),
+            reason: format!(
+                "branch source blob length {} disagrees with recorded length {expected_length}",
+                bytes.len()
+            ),
+        });
+    }
+    let computed = mneme_core::ContentDigest::of_source_bytes_with(&bytes, digest.algorithm());
+    if computed != digest {
+        return Err(crate::error::Failure::CorruptBlob {
+            digest: digest.to_hex(),
+            reason: "branch source blob bytes do not match recorded digest".to_owned(),
+        });
+    }
+    Ok(bytes)
+}
+
+fn lookup_branch_source_blob(
+    connection: &rusqlite::Connection,
+    branch_id: crate::branch::BranchId,
+    digest: mneme_core::ContentDigest,
+) -> crate::error::Result<Option<StoredBranchBlob>> {
+    let row = connection
+        .query_row(
+            "SELECT algorithm, media_type, byte_length FROM branch_source_blobs
+             WHERE branch_id = ?1 AND digest = ?2",
+            rusqlite::params![
+                branch_id.as_bytes().as_slice(),
+                digest.as_bytes().as_slice(),
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    match row {
+        Some((algorithm, media_type, byte_length)) => {
+            let parsed_algo = mneme_core::HashAlgorithm::parse(&algorithm).ok_or_else(|| {
+                crate::error::Failure::UnsupportedLayout(format!(
+                    "unknown branch blob algorithm {algorithm}"
+                ))
+            })?;
+            let stored_digest = mneme_core::ContentDigest::from_parts(
+                parsed_algo,
+                mneme_core::EncodingProfile::RawBytesV1,
+                mneme_core::ValueBoundary::SourceBytes,
+                *digest.as_bytes(),
+            )
+            .map_err(|reason| crate::error::Failure::UnsupportedLayout(reason.to_owned()))?;
+            Ok(Some(StoredBranchBlob {
+                digest: stored_digest,
+                media_type: mneme_core::Symbol::from(media_type),
+                byte_length: super::db_u64(byte_length, "branch source blob length")?,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+fn load_branch_source_blobs(
+    connection: &rusqlite::Connection,
+    branch_id: crate::branch::BranchId,
+) -> crate::error::Result<Vec<StoredBranchBlob>> {
+    let mut statement = connection.prepare(
+        "SELECT digest, algorithm, media_type, byte_length FROM branch_source_blobs
+         WHERE branch_id = ?1 ORDER BY digest",
+    )?;
+    let rows = statement
+        .query_map(rusqlite::params![branch_id.as_bytes().as_slice()], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut blobs = Vec::with_capacity(rows.len());
+    for (digest_bytes, algorithm, media_type, byte_length) in rows {
+        let raw = super::digest_32(&digest_bytes)?;
+        let parsed_algo = mneme_core::HashAlgorithm::parse(&algorithm).ok_or_else(|| {
+            crate::error::Failure::UnsupportedLayout(format!(
+                "unknown branch blob algorithm {algorithm}"
+            ))
+        })?;
+        let digest = mneme_core::ContentDigest::from_parts(
+            parsed_algo,
+            mneme_core::EncodingProfile::RawBytesV1,
+            mneme_core::ValueBoundary::SourceBytes,
+            raw,
+        )
+        .map_err(|reason| crate::error::Failure::UnsupportedLayout(reason.to_owned()))?;
+        blobs.push(StoredBranchBlob {
+            digest,
+            media_type: mneme_core::Symbol::from(media_type),
+            byte_length: super::db_u64(byte_length, "branch source blob length")?,
+        });
+    }
+    Ok(blobs)
+}
+
+fn collect_merge_source_blobs(
+    root: &std::path::Path,
+    branch_id: crate::branch::BranchId,
+    drafts: &[crate::requests::RecordDraft],
+    local_blobs: &[StoredBranchBlob],
+    barriers: &LiveBarriers,
+) -> crate::error::Result<Vec<crate::requests::SourceBlobDraft>> {
+    if local_blobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut referenced = std::collections::BTreeSet::new();
+    for draft in drafts {
+        if let Some((digest, _, _)) = super::validation::retained_source_draft(draft)? {
+            referenced.insert(digest);
+        }
+    }
+    let mut result = Vec::new();
+    let mut seen_bytes = std::collections::BTreeSet::new();
+    for blob in local_blobs {
+        if !referenced.contains(&blob.digest) {
+            continue;
+        }
+        if barriers.is_digest_forgotten(blob.digest) {
+            return Err(crate::error::Failure::RetentionSuppressed {
+                target: "forgotten-content".to_owned(),
+            });
+        }
+        let bytes = read_verified_branch_blob(root, branch_id, blob.digest, blob.byte_length)?;
+        let default_digest = mneme_core::ContentDigest::of_source_bytes(&bytes);
+        if !seen_bytes.insert(default_digest) {
+            continue;
+        }
+        result.push(crate::requests::SourceBlobDraft::inline(
+            bytes,
+            blob.media_type.clone(),
+        ));
+    }
+    Ok(result)
+}

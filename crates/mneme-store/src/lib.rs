@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod branch;
 pub mod catalog;
 pub mod coordinator;
 pub mod dedup;
@@ -24,6 +25,11 @@ pub mod timekeeper;
 #[cfg(feature = "trace-spec")]
 pub mod trace;
 
+pub use branch::{
+    BlastRadiusEntry, BranchCommitCommand, BranchCommitOutcome, BranchConflict, BranchDiff,
+    BranchId, BranchMetadata, BranchSnapshot, BranchState, ConflictReport, DisputedMergePair,
+    MergeOutcome, MergePolicy, MergedBranch, RebaseOutcome, UpdatedRecord, valid_time_overlaps,
+};
 pub use catalog::{Manifest, ManifestMapRoots, ManifestProfile, ManifestRecord, ManifestV2};
 pub use coordinator::verify::{
     IssueKind, OrphanBlob, OrphanReason, ScrubControl, ScrubOutcome, ScrubProgress, ScrubReport,

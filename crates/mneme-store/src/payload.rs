@@ -97,6 +97,9 @@ pub const TRANSFER_DIRECTORY: &str = "transfers";
 /// Store-owned directory holding peer synchronization state (`identity.key`,
 /// capability leases, and revocations).
 pub const SYNC_DIRECTORY: &str = "sync";
+/// Store-owned directory holding isolated copy-on-write branch source blobs
+/// prior to merge or deletion.
+pub const BRANCH_DIRECTORY: &str = "branches";
 /// Workspace-root file naming a working tree other than `working/`: `..` for
 /// the directory containing the workspace root, or the absolute path of a
 /// folder elsewhere.
