@@ -878,6 +878,7 @@ fn finalize_rule_change(
     AdvanceViewResult {
         next_view: state.next_view,
         next_facts,
+        relation_deltas: std::collections::BTreeMap::new(),
         coverage,
         status,
         work: budget.work,
@@ -1062,6 +1063,7 @@ pub(crate) struct AdvanceViewResult {
     pub(crate) next_view: ViewState,
     pub(crate) next_facts:
         std::collections::BTreeMap<String, std::collections::BTreeMap<FactKey, crate::FactData>>,
+    pub(crate) relation_deltas: EpistemicFactDeltaMap,
     pub(crate) coverage: Vec<crate::Coverage>,
     pub(crate) status: crate::ExecutionStatus,
     pub(crate) work: u64,
@@ -1395,6 +1397,7 @@ fn limit_reached_result(
     AdvanceViewResult {
         next_view,
         next_facts: std::collections::BTreeMap::new(),
+        relation_deltas: std::collections::BTreeMap::new(),
         coverage: Vec::new(),
         status: budget.status,
         work: budget.work,
@@ -1459,6 +1462,7 @@ fn finish_advance_view(
     Ok(AdvanceViewResult {
         next_view: state.next_view,
         next_facts,
+        relation_deltas: state.all_deltas,
         coverage,
         status,
         work: budget.work,

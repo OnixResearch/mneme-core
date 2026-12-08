@@ -100,6 +100,59 @@ impl<'w> Engine<'w> {
         self.view()?.conflicts(view)
     }
 
+    /// List all visible procedural playbooks in `scope` with live eligibility.
+    pub fn playbooks(
+        &self,
+        scope: &mneme_core::ScopeId,
+    ) -> crate::failure::Result<Vec<crate::playbook::PlaybookView>> {
+        self.view()?.playbooks(scope)
+    }
+
+    /// Inspect one procedural playbook in `scope` with live eligibility.
+    pub fn playbook(
+        &self,
+        scope: &mneme_core::ScopeId,
+        playbook_id: mneme_core::RecordId,
+    ) -> crate::failure::Result<Option<crate::playbook::PlaybookView>> {
+        self.view()?.playbook(scope, playbook_id)
+    }
+
+    /// Return the preserved historical audit trail of retained versions for one playbook.
+    ///
+    /// Returns an empty vector if the playbook has been forgotten or does not belong to `scope`.
+    pub fn playbook_history(
+        &self,
+        scope: &mneme_core::ScopeId,
+        playbook_id: mneme_core::RecordId,
+    ) -> crate::failure::Result<Vec<crate::playbook::ProceduralPlaybook>> {
+        if !self.access.allows(scope) {
+            return Err(crate::failure::EvidenceError::policy(
+                "caller is not authorized for the requested playbook scope",
+            ));
+        }
+        let suppressions = self.workspace.active_suppressions()?;
+        let revisions = match self.workspace.record_revisions(playbook_id) {
+            Ok(revisions) => revisions,
+            Err(mneme_store::Failure::RetentionSuppressed { .. }) => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut history = Vec::new();
+        for envelope in revisions {
+            if envelope.scope != *scope || !crate::playbook::is_playbook_record(&envelope) {
+                continue;
+            }
+            if crate::playbook::is_record_forgotten(
+                &suppressions,
+                envelope.record_id,
+                envelope.revision_id,
+            ) {
+                return Ok(Vec::new());
+            }
+            history.push(crate::playbook::ProceduralPlaybook::parse(envelope)?);
+        }
+        Ok(history)
+    }
+
     /// Validate and commit a memory batch.
     pub fn commit(&mut self, batch: Batch) -> crate::failure::Result<mneme_store::CommitOutcome> {
         self.commit_inner(batch, None)
@@ -684,6 +737,15 @@ fn validate_record(
         mneme_core::RecordKind::RecognitionRun => validate_recognition_run(envelope, context),
         mneme_core::RecordKind::RecognitionSegment => {
             validate_recognition_segment(envelope, context)
+        }
+        mneme_core::RecordKind::Entity if crate::playbook::is_playbook_record(envelope) => {
+            crate::playbook::validate_playbook_commit(
+                envelope,
+                &context.combined,
+                context.snapshot,
+                context.view.suppressions(),
+                context.access,
+            )
         }
         _ => Ok(()),
     }

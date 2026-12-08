@@ -104,6 +104,11 @@ pub(crate) fn canonical_schema(predicate: &str) -> Option<&'static [CanonicalKin
             CanonicalKind::String,
             CanonicalKind::String,
         ]),
+        "playbook" => Some(&[
+            CanonicalKind::RecordId,
+            CanonicalKind::Any,
+            CanonicalKind::Symbol,
+        ]),
         _ => vault_canonical_schema(predicate),
     }
 }
@@ -159,6 +164,12 @@ fn vault_canonical_schema(predicate: &str) -> Option<&'static [CanonicalKind]> {
             CanonicalKind::String,
             CanonicalKind::String,
             CanonicalKind::String,
+        ]),
+        "vault_playbook" => Some(&[
+            CanonicalKind::String,
+            CanonicalKind::RecordId,
+            CanonicalKind::Any,
+            CanonicalKind::Symbol,
         ]),
         "vault_record" => Some(&[CanonicalKind::String, CanonicalKind::RecordId]),
         _ => None,

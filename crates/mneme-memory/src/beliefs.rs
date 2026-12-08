@@ -373,6 +373,10 @@ impl View {
         &self.access
     }
 
+    pub(crate) fn suppressions(&self) -> &[mneme_store::RetentionSuppression] {
+        &self.suppressions
+    }
+
     /// Whether content held in `scope` may be shown to a caller working in
     /// `base`. The kernel owns the rule; the base scope is always readable.
     pub(crate) fn content_readable_in(
@@ -720,6 +724,128 @@ impl View {
             .filter_map(|record| crate::model::DecisionView::parse(record).ok())
             .filter(|decision| decision.target == target)
             .collect())
+    }
+
+    /// List all visible procedural playbooks in `scope` with live eligibility.
+    ///
+    /// Forgotten playbooks are never returned, and callers must be authorized for `scope`.
+    pub fn playbooks(
+        &self,
+        scope: &mneme_core::ScopeId,
+    ) -> crate::failure::Result<Vec<crate::playbook::PlaybookView>> {
+        if !self.access.allows(scope) {
+            return Err(crate::failure::EvidenceError::policy(
+                "caller is not authorized for the requested playbook scope",
+            ));
+        }
+        let same_scope_records: std::collections::BTreeMap<
+            mneme_core::RecordId,
+            &mneme_core::RecordEnvelope,
+        > = self
+            .records
+            .values()
+            .filter(|record| record.scope == *scope)
+            .map(|record| (record.record_id, record))
+            .collect();
+        let mut results = Vec::new();
+        for record in same_scope_records.values().copied() {
+            if !crate::playbook::is_playbook_record(record) {
+                continue;
+            }
+            if crate::playbook::is_record_forgotten(
+                &self.suppressions,
+                record.record_id,
+                record.revision_id,
+            ) {
+                continue;
+            }
+            let playbook = crate::playbook::ProceduralPlaybook::parse(record.clone())?;
+            let eligibility = crate::playbook::evaluate_playbook_against_map(
+                &playbook,
+                scope,
+                &same_scope_records,
+                &self.suppressions,
+                &self.access,
+                None,
+            )?;
+            results.push(crate::playbook::PlaybookView {
+                playbook,
+                eligibility,
+            });
+        }
+        Ok(results)
+    }
+
+    /// Inspect one procedural playbook in `scope` with live eligibility.
+    ///
+    /// Returns `Ok(None)` when the playbook does not exist in `scope` or has been forgotten.
+    pub fn playbook(
+        &self,
+        scope: &mneme_core::ScopeId,
+        playbook_id: mneme_core::RecordId,
+    ) -> crate::failure::Result<Option<crate::playbook::PlaybookView>> {
+        if !self.access.allows(scope) {
+            return Err(crate::failure::EvidenceError::policy(
+                "caller is not authorized for the requested playbook scope",
+            ));
+        }
+        let Some(record) = self.records.get(&playbook_id) else {
+            return Ok(None);
+        };
+        if record.scope != *scope || !crate::playbook::is_playbook_record(record) {
+            return Ok(None);
+        }
+        if crate::playbook::is_record_forgotten(
+            &self.suppressions,
+            record.record_id,
+            record.revision_id,
+        ) {
+            return Ok(None);
+        }
+        let playbook = crate::playbook::ProceduralPlaybook::parse(record.clone())?;
+        let eligibility = self.evaluate_playbook(&playbook, scope)?;
+        Ok(Some(crate::playbook::PlaybookView {
+            playbook,
+            eligibility,
+        }))
+    }
+
+    /// Evaluate live eligibility for one parsed playbook against this view.
+    pub fn evaluate_playbook(
+        &self,
+        playbook: &crate::playbook::ProceduralPlaybook,
+        scope: &mneme_core::ScopeId,
+    ) -> crate::failure::Result<crate::playbook::PlaybookEligibility> {
+        self.evaluate_playbook_with_sources(playbook, scope, None)
+    }
+
+    /// Evaluate live eligibility for one parsed playbook with an optional
+    /// head-relative source availability overlay.
+    pub fn evaluate_playbook_with_sources(
+        &self,
+        playbook: &crate::playbook::ProceduralPlaybook,
+        scope: &mneme_core::ScopeId,
+        source_overlay: Option<
+            &std::collections::BTreeMap<mneme_core::RecordId, crate::model::SourceAvailability>,
+        >,
+    ) -> crate::failure::Result<crate::playbook::PlaybookEligibility> {
+        let same_scope_records: std::collections::BTreeMap<
+            mneme_core::RecordId,
+            &mneme_core::RecordEnvelope,
+        > = self
+            .records
+            .values()
+            .filter(|record| record.scope == *scope)
+            .map(|record| (record.record_id, record))
+            .collect();
+        crate::playbook::evaluate_playbook_against_map(
+            playbook,
+            scope,
+            &same_scope_records,
+            &self.suppressions,
+            &self.access,
+            source_overlay,
+        )
     }
 
     /// Read the exact source bytes and their availability.

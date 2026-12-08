@@ -244,6 +244,7 @@ pub(crate) fn canonical_extents() -> &'static [&'static str] {
         "derivation",
         "source",
         "verdict",
+        "playbook",
     ]
 }
 
@@ -1219,6 +1220,31 @@ fn load_entity_fact(
         terms,
         plain_row(ctx, record),
     );
+    if mneme_memory::is_playbook_record(record)
+        && let Ok(playbook) = mneme_memory::ProceduralPlaybook::parse(record.clone())
+        && let Ok(version) = i64::try_from(playbook.version)
+        && let Ok(eligibility) = ctx.view.evaluate_playbook_with_sources(
+            &playbook,
+            &record.scope,
+            Some(ctx.current_sources),
+        )
+    {
+        let playbook_terms = vec![
+            playbook.playbook_id.to_value(),
+            mneme_core::Value::integer(version),
+            mneme_core::Value::symbol(eligibility.name()),
+        ];
+        add_canonical_pair(
+            ctx,
+            evaluation,
+            PredicatePair {
+                base: "playbook",
+                vault: "vault_playbook",
+            },
+            playbook_terms,
+            plain_row(ctx, record),
+        );
+    }
 }
 
 fn load_relation_fact(
@@ -4147,8 +4173,8 @@ pub(crate) fn record_dependencies(
         mneme_core::RecordKind::Evidence => collect_evidence_deps(record, &mut deps),
         mneme_core::RecordKind::Assertion => collect_assertion_deps(record, &mut deps),
         mneme_core::RecordKind::Derivation => collect_derivation_deps(record, &mut deps),
-        mneme_core::RecordKind::Entity
-        | mneme_core::RecordKind::SourceRevision
+        mneme_core::RecordKind::Entity => collect_playbook_deps(record, &mut deps),
+        mneme_core::RecordKind::SourceRevision
         | mneme_core::RecordKind::Episode
         | mneme_core::RecordKind::Checkpoint
         | mneme_core::RecordKind::Proposal
@@ -4212,6 +4238,23 @@ fn collect_derivation_deps(
     if let Ok(derivation) = mneme_memory::DerivationView::parse(record.clone()) {
         deps.push(derivation.conclusion);
         deps.extend(derivation.premises);
+    }
+}
+
+fn collect_playbook_deps(
+    record: &mneme_core::RecordEnvelope,
+    deps: &mut Vec<mneme_core::RecordId>,
+) {
+    if mneme_memory::is_playbook_record(record)
+        && let Ok(playbook) = mneme_memory::ProceduralPlaybook::parse(record.clone())
+    {
+        for dep in &playbook.pinned_dependencies {
+            deps.push(dep.record_id);
+        }
+        deps.extend(playbook.outcome_evidence.iter().copied());
+        if let Some(superseded_by) = playbook.superseded_by {
+            deps.push(superseded_by);
+        }
     }
 }
 
