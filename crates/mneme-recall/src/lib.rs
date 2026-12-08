@@ -17,7 +17,9 @@ pub mod inference;
 pub mod lookup;
 pub mod model;
 pub mod ppr;
+pub mod rerank;
 pub mod semantic;
+pub mod shards;
 pub mod temporal;
 
 pub use budget::{
@@ -36,9 +38,24 @@ pub use model::{
     MediaCitation, Mode, ModeReport, ModeStatus, Omission, PlannedResponse, RecallDiagnostics,
     RecallOptions, Request, Response, SemanticObservation, StructuredRequest, TemporalMode,
 };
+pub use rerank::{
+    BELOW_RERANKER_MIN_SCORE, RERANKER_CONTRACT_VERSION, RerankCandidate, RerankDiagnostics,
+    RerankError, RerankScore, RerankStatus, Reranker, RerankerBinding, RerankerConfig,
+    RerankerIdentity,
+};
 pub use semantic::{
     DocumentAggregation, EmbeddingNormalization, EmbeddingPooling, EmbeddingSettings,
     SemanticModelIdentity, SemanticRequest, SimilarityMetric,
+};
+pub use shards::{
+    ChunkingConfig, Float32Retention, HierarchicalChunk, MAX_SHARD_CHUNKS, MAX_SHARD_DIMENSIONS,
+    MAX_SHARD_FILE_BYTES, QuantizationMode, QuantizedChunk, QuantizedVector, ScopeVectorShard,
+    ShardDiagnostics, ShardError, ShardFence, ShardHeader, ShardLoadOutcome, ShardSearchConfig,
+    ShardSearchHit, ShardStatus, VECTOR_SHARD_INDEX_VERSION, VECTOR_SHARD_INVENTORY_LOCATOR,
+    VECTOR_SHARD_SCHEMA_VERSION, VECTOR_SHARD_STORAGE_ROLE, VectorChunkInput,
+    chunk_document_hierarchical, load_scope_shard, purge_scope_shard, quantize_vector_f32,
+    quantize_vector_f64, save_scope_shard, scope_projection_name, scope_shard_hash,
+    scope_shard_path,
 };
 pub use temporal::{
     BitemporalIndex, DocumentTemporal, IntervalQueryResult, RelativeTemporalPolicy,
