@@ -177,8 +177,10 @@ impl super::Workspace {
     /// while that file is still in place. A retention commit advances the erasure
     /// generation first, so nothing decoded under the old generation survives it.
     fn remember_committed_records(&self, prepared: &super::PreparedCommit) {
+        if !self.realign_facts(prepared.next_generation) {
+            return;
+        }
         let facts = self.facts();
-        facts.align(prepared.next_generation);
         for record in &prepared.new_records {
             let digest = record.full_digest();
             let Some((_, length, _, _)) = prepared.staged.get(digest.as_bytes()) else {
@@ -407,9 +409,17 @@ impl super::Workspace {
     /// blob for presence at its recorded length, the commit hashes every blob it
     /// stages, and the commit transaction re-checks presence once more before the
     /// rows that require them are written.
+    ///
+    /// A full snapshot of the current revision that a read already verified is
+    /// reused instead: it was hashed (not only sized) and every payload it served
+    /// still has its verified file identity, so the commit performs no full
+    /// build of its prior revision.
     fn prior_snapshot_for_commit(&self) -> crate::error::Result<super::Snapshot> {
+        if let Some(snapshot) = self.reusable_current_snapshot()? {
+            return Ok(snapshot);
+        }
         let revision = self.current_revision()?;
-        let row = super::revision_row_by_id(&self.connection, revision)?.ok_or_else(|| {
+        let row = super::revision_row_by_id(&*self.ledger()?, revision)?.ok_or_else(|| {
             crate::error::Failure::Integrity {
                 revision,
                 reason: "current revision is not present in the ledger".to_owned(),
@@ -507,7 +517,7 @@ impl super::Workspace {
             let value = record.to_value();
             let bytes = mneme_core::binary::encode(&value);
             let digest = mneme_core::ContentDigest::of_full_record(&value);
-            let staged_blob = if crate::keytree::is_scope_encrypted(&self.root, &record.scope) {
+            let staged_blob = if self.prepare_scope_encryption(&record.scope)? {
                 let (blob, _slot) = crate::payload::stage_encrypted(
                     &self.root,
                     digest,
@@ -551,7 +561,7 @@ impl super::Workspace {
         staged: &mut super::BlobIndex,
     ) -> crate::error::Result<()> {
         let policy = self.storage_policy();
-        let is_encrypted = crate::keytree::is_scope_encrypted(&self.root, scope);
+        let is_encrypted = self.prepare_scope_encryption(scope)?;
         let referenced: std::collections::BTreeSet<mneme_core::ContentDigest> = new_records
             .iter()
             .filter_map(super::validation::retained_source_digest)
@@ -667,7 +677,7 @@ impl super::Workspace {
         staged: &mut super::BlobIndex,
     ) -> crate::error::Result<()> {
         let policy = self.storage_policy();
-        let is_encrypted = crate::keytree::is_scope_encrypted(&self.root, scope);
+        let is_encrypted = self.prepare_scope_encryption(scope)?;
         debug_assert!(!self.root.as_os_str().is_empty());
         for candidate in candidates {
             crate::payload::validate_relative_path(&candidate.path)?;
@@ -722,7 +732,7 @@ impl super::Workspace {
         staged: &mut super::BlobIndex,
     ) -> crate::error::Result<()> {
         let policy = self.storage_policy();
-        let is_encrypted = crate::keytree::is_scope_encrypted(&self.root, scope);
+        let is_encrypted = self.prepare_scope_encryption(scope)?;
         for publication in publications {
             crate::payload::validate_relative_path(&publication.path)?;
             let digest = publication.desired_digest();
@@ -795,7 +805,7 @@ impl super::Workspace {
             })
             .collect();
         let prior_blobs =
-            super::manifest_blob_set(&self.connection, prior.sequence, prior.revision)?;
+            super::manifest_blob_set(&*self.ledger()?, prior.sequence, prior.revision)?;
         let mut required_blobs = std::collections::BTreeSet::new();
         let mut digest_scratch = mneme_core::hashing::FullRecordDigestScratch::new();
         for record in snapshot_records.values() {
@@ -853,7 +863,7 @@ impl super::Workspace {
             .iter()
             .map(|digest| *digest.as_bytes())
             .collect::<std::collections::BTreeSet<_>>();
-        let mut blob_lengths = super::publishing::blob_lengths_for(&self.connection, &keys)?;
+        let mut blob_lengths = super::publishing::blob_lengths_for(&*self.ledger()?, &keys)?;
         for (key, (digest, length, profile, boundary)) in staged {
             if let Some(existing) = blob_lengths.get(key) {
                 if existing.1 != *length || existing.2 != *profile || existing.3 != *boundary {
@@ -889,6 +899,7 @@ impl super::Workspace {
         debug_assert!(!self.root.as_os_str().is_empty());
         let transaction = self
             .connection
+            .get_mut()
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let current_now = super::meta_blob(&transaction, super::META_CURRENT_REVISION)?;
         let generation_now = super::meta_u64(&transaction, super::META_GENERATION)?;
@@ -937,7 +948,7 @@ impl super::Workspace {
             }
         }
         debug_assert_eq!(current_now.as_slice(), prepared.base.as_bytes());
-        Self::ensure_commit_blobs_present(&self.root, command, prepared, policy)?;
+        Self::ensure_commit_blobs_present(&self.root, &transaction, command, prepared, policy)?;
         let intent_ids = Self::insert_prepared_commit(&self.root, &transaction, command, prepared)?;
         transaction.commit()?;
         Ok(super::CommitWrite::New(intent_ids))
@@ -952,18 +963,13 @@ impl super::Workspace {
     /// command's own bytes; an inherited blob that is absent fails closed.
     fn ensure_commit_blobs_present(
         root: &std::path::Path,
+        connection: &rusqlite::Connection,
         command: &crate::requests::CommitCommand,
         prepared: &super::PreparedCommit,
         policy: crate::payload::StoragePolicy,
     ) -> crate::error::Result<()> {
         debug_assert!(!root.as_os_str().is_empty());
-        super::publishing::restore_staged_blobs(
-            root,
-            command,
-            &prepared.new_records,
-            &prepared.staged,
-            policy,
-        )?;
+        super::publishing::restore_staged_blobs(root, connection, command, prepared, policy)?;
         for digest in &prepared.manifest.blobs {
             if prepared.staged.contains_key(digest.as_bytes()) {
                 continue;
@@ -1428,7 +1434,7 @@ impl super::Workspace {
     ) -> crate::error::Result<()> {
         for record in records {
             let exists: Option<i64> = self
-                .connection
+                .ledger()?
                 .query_row(
                     "SELECT 1 FROM records WHERE revision_id = ?1",
                     rusqlite::params![record.revision_id.as_bytes().as_slice()],
@@ -1510,7 +1516,7 @@ impl super::Workspace {
             return Ok(());
         }
         debug_assert!(!digests.is_empty());
-        let forbidden = super::sweep::forgotten_content_digests(&self.connection, &command.scope)?;
+        let forbidden = super::sweep::forgotten_content_digests(&*self.ledger()?, &command.scope)?;
         if forbidden.is_empty() {
             return Ok(());
         }
@@ -1528,7 +1534,7 @@ impl super::Workspace {
         &self,
         command: &crate::requests::CommitCommand,
     ) -> crate::error::Result<Option<super::StoredCommand>> {
-        super::publishing::lookup_command_in(&self.connection, command)
+        super::publishing::lookup_command_in(&*self.ledger()?, command)
     }
 
     /// Read the outcome recorded for one request fingerprint.
@@ -1545,7 +1551,7 @@ impl super::Workspace {
         fingerprint: &mneme_core::ContentDigest,
     ) -> crate::error::Result<Option<super::CommitOutcome>> {
         let stored = super::publishing::lookup_stored_command(
-            &self.connection,
+            &*self.ledger()?,
             actor,
             scope,
             idempotency_key,
@@ -1572,7 +1578,7 @@ impl super::Workspace {
         &self,
         stored: &super::StoredCommand,
     ) -> crate::error::Result<super::CommitOutcome> {
-        let row = super::revision_row_by_id(&self.connection, stored.outcome_revision)?
+        let row = super::revision_row_by_id(&*self.ledger()?, stored.outcome_revision)?
             .ok_or_else(|| crate::error::Failure::Integrity {
                 revision: stored.outcome_revision,
                 reason: "idempotent outcome revision is missing".to_owned(),
@@ -1583,7 +1589,7 @@ impl super::Workspace {
                 reason: "idempotent outcome sequence does not match the revision row".to_owned(),
             });
         }
-        let publications = super::publishing::publication_outcomes(&self.connection, row.sequence)?;
+        let publications = super::publishing::publication_outcomes(&*self.ledger()?, row.sequence)?;
         Ok(super::CommitOutcome {
             revision: row.revision,
             sequence: row.sequence,

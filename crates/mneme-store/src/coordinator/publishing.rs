@@ -15,9 +15,9 @@ impl super::Workspace {
     /// diverged or suppressed intent is final and keeps its recorded outcome.
     pub fn publish_pending(&mut self) -> crate::error::Result<Vec<super::PublicationOutcome>> {
         self.require_restore_suppression()?;
-        let mut statement = self
-            .connection
-            .prepare("SELECT intent_id, state FROM publication_intents ORDER BY rowid")?;
+        let db = self.ledger()?;
+        let mut statement =
+            db.prepare("SELECT intent_id, state FROM publication_intents ORDER BY rowid")?;
         let rows = statement
             .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -53,14 +53,21 @@ impl super::Workspace {
         Ok(outcomes)
     }
 
-    /// Startup recovery: remove orphans, verify the current manifest, and
-    /// resume pending publication intents.
+    /// Startup recovery: remove orphans and working temporaries, check the
+    /// head's identity and manifest, and resume pending publication intents.
     ///
     /// The orphan sweep reads the ledger's blob set and deletes files inside one
     /// immediate transaction, so it cannot interleave with a commit between that
-    /// commit's blob staging and its own ledger write. The verification re-hashes
-    /// every payload from disk: recovery exists to observe corruption this handle
-    /// may already have decoded from a good copy.
+    /// commit's blob staging and its own ledger write.
+    ///
+    /// The work is proportional to pending state, never to the vault: no record
+    /// payload is read. The head revision's manifest is rebuilt from its ledger
+    /// rows and must match its committed digest before any publication resumes,
+    /// so a corrupted head never publishes. Each payload is still hashed on its
+    /// first read in the process and refused there when it fails, and
+    /// [`super::Workspace::scrub_workspace`] checks every payload in the
+    /// background, reports damaged digests and the records that need them, and
+    /// repairs the derived metadata projection.
     pub fn recover(&mut self) -> crate::error::Result<super::RecoveryReport> {
         let (staged, orphan_blobs) = {
             // The exclusive lock is held across the sweep, so no commit is
@@ -69,6 +76,7 @@ impl super::Workspace {
             let _guard = self.exclusive_sweep_lock()?;
             let transaction = self
                 .connection
+                .get_mut()
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let known = known_blob_digests(&transaction)?;
             let removed = crate::payload::cleanup_orphans(&self.root, &known)?;
@@ -76,8 +84,8 @@ impl super::Workspace {
             removed
         };
         let temporaries = crate::payload::cleanup_working_temporaries(&self.root)?;
-        let snapshot = self.snapshot_from_disk()?;
-        self.rebuild_metadata_projection(&snapshot)?;
+        let revision = self.require_head_identity()?;
+        self.require_head_manifest(revision)?;
         let publications = self.publish_pending()?;
         #[cfg(feature = "trace-spec")]
         if let Ok(orphans_removed) = u64::try_from(orphan_blobs) {
@@ -87,9 +95,59 @@ impl super::Workspace {
             staged_files_removed: staged,
             orphan_blobs_removed: orphan_blobs,
             working_temporaries_removed: temporaries,
-            revision: snapshot.revision,
+            revision,
             publications,
         })
+    }
+
+    /// The current revision, after checking that the head the ledger names is a
+    /// committed revision row at the recorded sequence.
+    fn require_head_identity(&self) -> crate::error::Result<mneme_core::WorkspaceRevisionId> {
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
+        let revision = super::revision_from_blob(&super::meta_blob(
+            &transaction,
+            super::META_CURRENT_REVISION,
+        )?)?;
+        let sequence = super::meta_u64(&transaction, super::META_CURRENT_SEQUENCE)?;
+        let row = super::require_revision_row(&transaction, revision)?;
+        transaction.commit()?;
+        if row.sequence != sequence {
+            return Err(crate::error::Failure::Integrity {
+                revision,
+                reason: format!(
+                    "head revision is committed at sequence {} but the ledger records {sequence}",
+                    row.sequence
+                ),
+            });
+        }
+        Ok(revision)
+    }
+
+    /// Require the head revision's manifest, rebuilt from its membership and
+    /// blob-journal rows, to match the digest its revision row committed.
+    ///
+    /// Only ledger rows are read; payloads stay with the scrub.
+    fn require_head_manifest(
+        &self,
+        revision: mneme_core::WorkspaceRevisionId,
+    ) -> crate::error::Result<()> {
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
+        let checked = super::require_revision_row(&transaction, revision).and_then(|row| {
+            let records = super::manifest_record_set(&transaction, row.sequence, revision)?;
+            super::reconstructed_manifest(&transaction, &row, records).map(drop)
+        });
+        match checked {
+            Ok(()) => {
+                transaction.commit()?;
+                Ok(())
+            }
+            Err(error) => {
+                drop(transaction);
+                Err(error)
+            }
+        }
     }
 
     pub(super) fn publish_intent(
@@ -342,10 +400,10 @@ impl super::Workspace {
         observed: Option<mneme_core::ContentDigest>,
         detail: Option<String>,
     ) -> crate::error::Result<()> {
-        self.connection.execute(
+        self.ledger()?.execute(
             "UPDATE publication_intents SET state = ?1, observed_digest = ?2,
-                 observed_algorithm = ?3, detail = ?4, updated_at_ns = ?5
-             WHERE intent_id = ?6",
+             observed_algorithm = ?3, detail = ?4, updated_at_ns = ?5
+         WHERE intent_id = ?6",
             rusqlite::params![
                 state.as_str(),
                 observed.map(|digest| digest.as_bytes().to_vec()),
@@ -360,11 +418,11 @@ impl super::Workspace {
 
     fn publication_intent(&self, intent_id: &str) -> crate::error::Result<Option<StoredIntent>> {
         let row = self
-            .connection
+            .ledger()?
             .query_row(
                 "SELECT revision_sequence, target_path, expected_digest, expected_algorithm,
-                        desired_digest, eligibility_generation, state
-                 FROM publication_intents WHERE intent_id = ?1",
+                desired_digest, eligibility_generation, state
+         FROM publication_intents WHERE intent_id = ?1",
                 rusqlite::params![intent_id],
                 |row| {
                     Ok((
@@ -398,14 +456,14 @@ impl super::Workspace {
             expected_digest: expected_digest
                 .map(|bytes| {
                     intent_digest(
-                        &self.connection,
+                        &*self.ledger()?,
                         &bytes,
                         expected_algorithm.as_deref(),
                         revision,
                     )
                 })
                 .transpose()?,
-            desired_digest: stored_digest(&self.connection, &desired_digest, revision)?,
+            desired_digest: stored_digest(&*self.ledger()?, &desired_digest, revision)?,
             eligibility_generation: super::db_u64(
                 eligibility_generation,
                 "eligibility generation",
@@ -419,10 +477,10 @@ impl super::Workspace {
         intent_id: &str,
     ) -> crate::error::Result<Option<super::PublicationOutcome>> {
         let row = self
-            .connection
+            .ledger()?
             .query_row(
                 "SELECT target_path, state, observed_digest, observed_algorithm, detail
-                 FROM publication_intents WHERE intent_id = ?1",
+         FROM publication_intents WHERE intent_id = ?1",
                 rusqlite::params![intent_id],
                 |row| {
                     Ok((
@@ -446,7 +504,7 @@ impl super::Workspace {
             observed: observed
                 .map(|bytes| {
                     intent_digest(
-                        &self.connection,
+                        &*self.ledger()?,
                         &bytes,
                         observed_algorithm.as_deref(),
                         revision,
@@ -470,9 +528,10 @@ impl super::Workspace {
 
     /// All publication intents and their current outcomes.
     pub fn publication_intents(&self) -> crate::error::Result<Vec<super::PublicationOutcome>> {
-        let mut statement = self.connection.prepare(
+        let db = self.ledger()?;
+        let mut statement = db.prepare(
             "SELECT intent_id, target_path, state, observed_digest, observed_algorithm, detail
-             FROM publication_intents ORDER BY rowid",
+                 FROM publication_intents ORDER BY rowid",
         )?;
         let rows = statement
             .query_map([], |row| {
@@ -497,7 +556,7 @@ impl super::Workspace {
                         observed: observed
                             .map(|bytes| {
                                 intent_digest(
-                                    &self.connection,
+                                    &*self.ledger()?,
                                     &bytes,
                                     observed_algorithm.as_deref(),
                                     revision,
@@ -818,21 +877,22 @@ fn record_source_media_type(
     })
 }
 
-/// Re-stage every blob of the prepared revision that is no longer on disk.
+/// Re-stage every blob `prepared` staged that is no longer on disk.
 ///
 /// A concurrent recovery sweep removes blobs the ledger does not yet name, so a
 /// commit restores its own staged payloads before it writes the rows that make
 /// them required.
 pub(super) fn restore_staged_blobs(
     root: &std::path::Path,
+    connection: &rusqlite::Connection,
     command: &crate::requests::CommitCommand,
-    records: &[mneme_core::RecordEnvelope],
-    staged: &super::BlobIndex,
+    prepared: &super::PreparedCommit,
     policy: crate::payload::StoragePolicy,
 ) -> crate::error::Result<()> {
+    let records = &prepared.new_records;
     debug_assert!(!root.as_os_str().is_empty());
     debug_assert!(records.len() <= command.records.len());
-    for (digest, length, _, boundary) in staged.values() {
+    for (digest, length, _, boundary) in prepared.staged.values() {
         if crate::payload::blob_is_present(root, *digest, *length)? {
             continue;
         }
@@ -853,7 +913,11 @@ pub(super) fn restore_staged_blobs(
                 },
             )?;
         } else if let Some(bytes) = &rebuilt.bytes {
-            if crate::keytree::is_scope_encrypted(root, &command.scope) {
+            // The ledger's record of the scope's key tree decides, as for the
+            // first staging, so a removed key file never makes the rewrite
+            // plaintext; a recorded key tree that is gone is refused.
+            if super::custody::is_scope_encrypted_in(connection, root, &command.scope)? {
+                super::custody::require_key_tree_in(connection, root, &command.scope)?;
                 let _ = crate::payload::stage_encrypted_with_policy(
                     root,
                     *digest,

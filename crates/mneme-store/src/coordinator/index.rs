@@ -213,19 +213,6 @@ pub(super) fn apply_suppressions(
     Ok(())
 }
 
-/// Clear and deterministically repopulate all projection tables from an already
-/// verified snapshot record slice.
-pub(super) fn replace_all_from_records(
-    transaction: &rusqlite::Transaction<'_>,
-    records: &[mneme_core::RecordEnvelope],
-) -> crate::error::Result<()> {
-    clear_tables(transaction)?;
-    for record in records {
-        upsert_record(transaction, record)?;
-    }
-    Ok(())
-}
-
 fn select_active_metadata_rows(
     transaction: &rusqlite::Transaction<'_>,
 ) -> crate::error::Result<Vec<ActiveMetadataRow>> {
@@ -340,25 +327,14 @@ pub(super) fn rebuild_from_ledger_in(
 }
 
 impl super::Workspace {
-    /// Rebuild the metadata projection from a verified snapshot, falling back to
-    /// reading active blobs from disk if a concurrent commit moved the ledger.
-    pub(super) fn rebuild_metadata_projection(
-        &mut self,
-        snapshot: &super::Snapshot,
-    ) -> crate::error::Result<()> {
+    /// Rebuild the metadata projection from the active ledger records, verifying
+    /// each record blob it reads, inside one immediate transaction.
+    pub(super) fn repair_metadata_projection(&mut self) -> crate::error::Result<()> {
         let transaction = self
             .connection
+            .get_mut()
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let current = super::revision_from_blob(&super::meta_blob(
-            &transaction,
-            super::META_CURRENT_REVISION,
-        )?)?;
-        let generation = super::meta_u64(&transaction, super::META_GENERATION)?;
-        if current == snapshot.revision && generation == snapshot.eligibility_generation {
-            replace_all_from_records(&transaction, &snapshot.records)?;
-        } else {
-            rebuild_from_ledger_in(&transaction, &self.root)?;
-        }
+        rebuild_from_ledger_in(&transaction, &self.root)?;
         transaction.commit()?;
         Ok(())
     }
@@ -369,10 +345,11 @@ impl super::Workspace {
         &self,
         query: &EntityQuery,
     ) -> crate::error::Result<MetadataPage<EntityMetadata>> {
-        self.require_restore_suppression()?;
+        let _fence = self.begin_read()?;
         let max_rows = bounded_page_rows(query.limit)?;
         let context = self.current_revision()?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let page = query_entities_in(&transaction, query, max_rows, context)?;
         transaction.commit()?;
         Ok(page)
@@ -384,10 +361,11 @@ impl super::Workspace {
         &self,
         query: &RelationQuery,
     ) -> crate::error::Result<MetadataPage<RelationMetadata>> {
-        self.require_restore_suppression()?;
+        let _fence = self.begin_read()?;
         let max_rows = bounded_page_rows(query.limit)?;
         let context = self.current_revision()?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let page = query_relations_in(&transaction, query, max_rows, context)?;
         transaction.commit()?;
         Ok(page)
@@ -399,10 +377,11 @@ impl super::Workspace {
         &self,
         query: &DocumentQuery,
     ) -> crate::error::Result<MetadataPage<DocumentMetadata>> {
-        self.require_restore_suppression()?;
+        let _fence = self.begin_read()?;
         let max_rows = bounded_page_rows(query.limit)?;
         let context = self.current_revision()?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let page = query_documents_in(&transaction, query, max_rows, context)?;
         transaction.commit()?;
         Ok(page)
@@ -414,18 +393,21 @@ impl super::Workspace {
         &self,
         record_id: mneme_core::RecordId,
     ) -> crate::error::Result<Option<mneme_core::RecordEnvelope>> {
-        self.require_restore_suppression()?;
+        let _fence = self.begin_read()?;
         let context = self.current_revision()?;
         let generation = self.eligibility_generation()?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         match self.current_record_in(&transaction, record_id, context, generation) {
             Ok(record) => {
                 transaction.commit()?;
+                drop(db);
                 self.require_unchanged_generation(generation)?;
                 Ok(record)
             }
             Err(error) => {
                 drop(transaction);
+                drop(db);
                 Err(self.explain_barrier(error, generation))
             }
         }
@@ -449,7 +431,7 @@ impl super::Workspace {
         context: mneme_core::WorkspaceRevisionId,
         generation: u64,
     ) -> crate::error::Result<Option<mneme_core::RecordEnvelope>> {
-        self.facts().align(generation);
+        self.align_facts_in(connection, generation)?;
         let forgotten = super::sweep::forgotten_suppressions_in(connection)?;
         if forgotten.identities.contains(&record_id) {
             return Err(crate::error::Failure::RetentionSuppressed {
@@ -1128,7 +1110,7 @@ mod tests {
             super::super::Workspace::create(temp.path(), config(1_000)).expect("create");
 
         let plan = query_plan_details(
-            &workspace.connection,
+            &workspace.ledger().expect("ledger"),
             "SELECT record_id FROM entities WHERE external_id = ?1 ORDER BY record_id LIMIT ?2",
             &[
                 rusqlite::types::Value::Text("ext-1".to_owned()),
@@ -1146,7 +1128,7 @@ mod tests {
         );
 
         let scoped_plan = query_plan_details(
-            &workspace.connection,
+            &workspace.ledger().expect("ledger"),
             "SELECT record_id FROM entities WHERE scope = ?1 AND external_id = ?2 ORDER BY record_id LIMIT ?3",
             &[
                 rusqlite::types::Value::Text(scope().to_string()),
@@ -1162,7 +1144,7 @@ mod tests {
         );
 
         let type_plan = query_plan_details(
-            &workspace.connection,
+            &workspace.ledger().expect("ledger"),
             "SELECT record_id FROM entities WHERE scope = ?1 AND entity_type = ?2 ORDER BY record_id LIMIT ?3",
             &[
                 rusqlite::types::Value::Text(scope().to_string()),
@@ -1178,7 +1160,7 @@ mod tests {
         );
 
         let from_plan = query_plan_details(
-            &workspace.connection,
+            &workspace.ledger().expect("ledger"),
             "SELECT record_id FROM relations WHERE from_id = ?1 ORDER BY record_id LIMIT ?2",
             &[
                 rusqlite::types::Value::Blob(vec![1_u8; 16]),
@@ -1193,7 +1175,7 @@ mod tests {
         );
 
         let doc_plan = query_plan_details(
-            &workspace.connection,
+            &workspace.ledger().expect("ledger"),
             "SELECT record_id FROM documents WHERE scope = ?1 ORDER BY record_id LIMIT ?2",
             &[
                 rusqlite::types::Value::Text(scope().to_string()),
@@ -1318,14 +1300,16 @@ mod tests {
 
         workspace
             .connection
+            .get_mut()
             .execute_batch(
                 "DROP TABLE entities;
-                 DROP TABLE relations;
-                 DROP TABLE documents;",
+         DROP TABLE relations;
+         DROP TABLE documents;",
             )
             .expect("drop projection tables");
         workspace
             .connection
+            .get_mut()
             .execute(
                 "DELETE FROM meta WHERE key = ?1",
                 rusqlite::params![super::super::META_METADATA_PROJECTION_FORMAT],
@@ -1357,7 +1341,7 @@ mod tests {
     }
 
     #[test]
-    fn recover_rebuilds_corrupted_projection_tables_from_ledger() {
+    fn scrub_rebuilds_corrupted_projection_tables_from_ledger() {
         let temp = tempfile::tempdir().expect("temp");
         let mut workspace =
             super::super::Workspace::create(temp.path(), config(1_000)).expect("create");
@@ -1404,6 +1388,7 @@ mod tests {
 
         workspace
             .connection
+            .get_mut()
             .execute_batch("DELETE FROM entities;")
             .expect("corrupt projection");
         assert!(
@@ -1414,7 +1399,12 @@ mod tests {
                 .is_empty()
         );
 
-        workspace.recover().expect("recover");
+        let report = workspace
+            .scrub_workspace(&crate::ScrubControl::new(), &mut |_| {})
+            .expect("scrub")
+            .into_report()
+            .expect("an uncancelled scrub completes");
+        assert!(report.is_projection_repaired);
         let entities = workspace
             .query_entities(&EntityQuery {
                 scope: None,

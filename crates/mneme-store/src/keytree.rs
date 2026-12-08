@@ -202,9 +202,153 @@ fn parse_optional_string(value: &mneme_core::Value, field: &str) -> Result<Optio
 
 /// Filesystem path of the mutable SQLite key tree for `scope` under `root`.
 pub fn db_path(root: &std::path::Path, scope: &mneme_core::ScopeId) -> std::path::PathBuf {
+    root.join(KEYTREE_DIRECTORY).join(key_file_name(scope))
+}
+
+/// The file name of `scope`'s key tree inside [`KEYTREE_DIRECTORY`].
+pub(crate) fn key_file_name(scope: &mneme_core::ScopeId) -> String {
     let scope_hash = blake3::hash(scope.to_string().as_bytes());
-    root.join(KEYTREE_DIRECTORY)
-        .join(format!("{}.db", scope_hash.to_hex()))
+    format!("{}.db", scope_hash.to_hex())
+}
+
+/// Whether `name` is a key-tree database file name (not a SQLite sidecar).
+pub(crate) fn is_key_file_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|text| text.ends_with(".db"))
+}
+
+/// The refusal for a key-tree path that is not the plain file it must be.
+fn unsafe_key_path(path: &std::path::Path, reason: &str) -> crate::error::Failure {
+    crate::error::Failure::UnsupportedLayout(format!("{}: {reason}", path.display()))
+}
+
+/// The key-tree file of `scope`, when one exists, after refusing every path
+/// that is not a plain directory holding a plain regular file.
+///
+/// Neither the directory nor the file is followed through a symbolic link: the
+/// directory and the file are checked with `symlink_metadata`, and the file is
+/// then opened with `O_NOFOLLOW` and must be the same regular file. A symbolic
+/// link or a special file therefore fails closed instead of redirecting key
+/// material to another location.
+pub(crate) fn existing_key_file(
+    root: &std::path::Path,
+    scope: &mneme_core::ScopeId,
+) -> crate::error::Result<Option<std::path::PathBuf>> {
+    let directory = root.join(KEYTREE_DIRECTORY);
+    match std::fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(unsafe_key_path(
+                &directory,
+                "key-tree directory is not a directory",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(crate::error::Failure::io(&directory, error)),
+    }
+    let path = db_path(root, scope);
+    let listed = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(crate::error::Failure::io(&path, error)),
+    };
+    if !listed.is_file() {
+        return Err(unsafe_key_path(
+            &path,
+            "key-tree file is not a regular file",
+        ));
+    }
+    let descriptor = rustix::fs::open(
+        &path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|error| crate::error::Failure::io(&path, error.into()))?;
+    let opened = std::fs::File::from(descriptor)
+        .metadata()
+        .map_err(|error| crate::error::Failure::io(&path, error))?;
+    if !opened.is_file() || !same_file(&listed, &opened) {
+        return Err(unsafe_key_path(
+            &path,
+            "key-tree file changed while it was opened",
+        ));
+    }
+    Ok(Some(path))
+}
+
+fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+/// Most key-tree entries one directory digest lists; a directory beyond it
+/// hashes to its own value, so it still invalidates every verified fact.
+const MAX_KEY_FILES: usize = 65_536;
+
+/// A digest of every key-tree file of `root`: its name, kind, device, inode,
+/// length, and modification and change times.
+///
+/// SQLite sidecars are not key files and are left out. A missing directory, a
+/// directory that is not a directory and an unreadable one each hash to their
+/// own value, so any change to the key material on disk changes the digest.
+pub(crate) fn directory_digest(root: &std::path::Path) -> [u8; 32] {
+    use std::os::unix::fs::MetadataExt;
+    let directory = root.join(KEYTREE_DIRECTORY);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"mneme.keytree.directory.v1\0");
+    match std::fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return *hasher.update(b"not-a-directory").finalize().as_bytes(),
+        Err(_) => return *hasher.update(b"absent").finalize().as_bytes(),
+    }
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return *hasher.update(b"unreadable").finalize().as_bytes();
+    };
+    let mut files = std::collections::BTreeMap::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            hasher.update(b"unreadable-entry");
+            continue;
+        };
+        let name = entry.file_name();
+        if !is_key_file_name(&name) {
+            continue;
+        }
+        if files.len() >= MAX_KEY_FILES {
+            return *hasher.update(b"too-many-key-files").finalize().as_bytes();
+        }
+        files.insert(name, std::fs::symlink_metadata(entry.path()).ok());
+    }
+    for (name, metadata) in files {
+        hasher.update(name.as_encoded_bytes());
+        hasher.update(b"\0");
+        let Some(metadata) = metadata else {
+            hasher.update(b"vanished");
+            continue;
+        };
+        let kind: u8 = if metadata.file_type().is_symlink() {
+            2
+        } else if metadata.is_file() {
+            1
+        } else {
+            3
+        };
+        hasher.update(&[kind]);
+        for field in [
+            metadata.dev(),
+            metadata.ino(),
+            metadata.len(),
+            metadata.mtime().cast_unsigned(),
+            metadata.mtime_nsec().cast_unsigned(),
+            metadata.ctime().cast_unsigned(),
+            metadata.ctime_nsec().cast_unsigned(),
+        ] {
+            hasher.update(&field.to_le_bytes());
+        }
+    }
+    *hasher.finalize().as_bytes()
 }
 
 /// Parse a canonical `"<class>:<local>"` scope string.
@@ -220,14 +364,18 @@ pub(crate) fn parse_scope_str(text: &str) -> Option<mneme_core::ScopeId> {
 /// prefixed with `"confidential/"` / `"confidential:"`), and opt-in for any
 /// other scope whose key tree has been initialized.
 pub fn is_scope_encrypted(root: &std::path::Path, scope: &mneme_core::ScopeId) -> bool {
+    is_confidential_scope(scope) || db_path(root, scope).symlink_metadata().is_ok()
+}
+
+/// Whether `scope`'s name makes it encrypted by default.
+pub(crate) fn is_confidential_scope(scope: &mneme_core::ScopeId) -> bool {
     let local = scope.local();
-    let is_confidential = local == "confidential"
+    local == "confidential"
         || local.starts_with("confidential/")
         || local.starts_with("confidential:")
         || local.starts_with("confidential-")
         || local.starts_with("confidential_")
-        || local.starts_with("confidential.");
-    is_confidential || db_path(root, scope).exists()
+        || local.starts_with("confidential.")
 }
 
 /// Mutable per-scope 32-depth BLAKE3 GGM puncturable symmetric key tree.
@@ -244,8 +392,18 @@ impl PuncturableTree {
     ) -> crate::error::Result<Self> {
         let dir = root.join(KEYTREE_DIRECTORY);
         std::fs::create_dir_all(&dir).map_err(|error| crate::error::Failure::io(&dir, error))?;
+        // A key-tree path that is a symbolic link or a special file is refused
+        // before SQLite could follow it, and SQLite itself refuses to open a
+        // path that a symbolic link replaced in between.
+        let _existing = existing_key_file(root, scope)?;
         let path = db_path(root, scope);
-        let connection = rusqlite::Connection::open(&path)?;
+        let connection = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
         connection.execute_batch(KEYTREE_DDL)?;
         let tree = Self {
             scope: scope.clone(),
@@ -256,16 +414,64 @@ impl PuncturableTree {
     }
 
     /// Open an existing GGM key tree for `scope` without creating a new one.
+    ///
+    /// A key-tree path that is a symbolic link or not a regular file is refused,
+    /// and SQLite opens it without following a link or creating a file.
     pub fn open_existing(
         root: &std::path::Path,
         scope: &mneme_core::ScopeId,
     ) -> crate::error::Result<Option<Self>> {
-        let path = db_path(root, scope);
-        if !path.exists() {
+        let Some(path) = existing_key_file(root, scope)? else {
             return Ok(None);
-        }
-        let connection = rusqlite::Connection::open(&path)?;
+        };
+        let connection = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
         connection.execute_batch("PRAGMA secure_delete = ON; PRAGMA synchronous = FULL;")?;
+        Ok(Some(Self {
+            scope: scope.clone(),
+            connection,
+        }))
+    }
+
+    /// Open an existing GGM key tree for `scope` for key derivation only.
+    ///
+    /// The connection is read-only and never writes the key tree. Without a
+    /// non-empty write-ahead log, wherever the key tree lives, the file is
+    /// opened as immutable, so no `-wal` or `-shm` sidecar is created; with one,
+    /// it is opened read-only so its committed frames are read. A key-tree path
+    /// that is a symbolic link or not a regular file is refused, and SQLite
+    /// opens it without following a link.
+    pub fn open_existing_read_only(
+        root: &std::path::Path,
+        scope: &mneme_core::ScopeId,
+    ) -> crate::error::Result<Option<Self>> {
+        let Some(path) = existing_key_file(root, scope)? else {
+            return Ok(None);
+        };
+        let mut wal = path.clone().into_os_string();
+        wal.push("-wal");
+        let has_wal = std::fs::symlink_metadata(&wal).is_ok_and(|metadata| metadata.len() > 0);
+        let connection = if has_wal {
+            rusqlite::Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?
+        } else {
+            rusqlite::Connection::open_with_flags(
+                crate::coordinator::immutable_sqlite_uri(&path)?,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?
+        };
+        connection.pragma_update(None, "query_only", true)?;
         Ok(Some(Self {
             scope: scope.clone(),
             connection,

@@ -26,17 +26,18 @@ pub mod trace;
 
 pub use catalog::{Manifest, ManifestRecord};
 pub use coordinator::verify::{
-    IssueKind, OrphanBlob, OrphanReason, VerifyIssue, VerifyMode, VerifyReport, verify_workspace,
+    IssueKind, OrphanBlob, OrphanReason, ScrubControl, ScrubOutcome, ScrubProgress, ScrubReport,
+    VerifyIssue, VerifyMode, VerifyReport, verify_workspace,
 };
 pub use coordinator::{
-    CommitOutcome, ConsistencyProof, DocumentMetadata, DocumentQuery, EntityMetadata, EntityQuery,
-    FOLDER_WORKSPACE_DIRECTORY, HistoryTreeDb, HistoryTreeHead, InclusionProof, JobClaim,
-    LAYOUT_VERSION, LEDGER_FILE, MAX_METADATA_PAGE_SIZE, MergeDecisionPresence, MetadataPage,
-    ProjectionRegistration, ProjectionResolution, ProjectionState, PublicationOutcome,
-    PublicationState, RecordRevisionCommit, RecordRevisionCommitPage, RecoveryReport,
-    RelationMetadata, RelationQuery, RevisionCommit, RevisionDelta, SharedRecordCache, Snapshot,
-    Workspace, WorkspaceConfig, WorkspaceStatus, digest_to_kernel, hash_history_interior,
-    hash_history_leaf,
+    CommitOutcome, ConsistencyProof, CustodyGuard, CustodyState, DocumentMetadata, DocumentQuery,
+    EntityMetadata, EntityQuery, FOLDER_WORKSPACE_DIRECTORY, HistoryTreeDb, HistoryTreeHead,
+    InclusionProof, JobClaim, LAYOUT_VERSION, LEDGER_FILE, MAX_METADATA_PAGE_SIZE,
+    MergeDecisionPresence, MetadataPage, ProjectionRegistration, ProjectionResolution,
+    ProjectionState, PublicationOutcome, PublicationState, ReadTrace, RecordRevisionCommit,
+    RecordRevisionCommitPage, RecoveryReport, RelationMetadata, RelationQuery, RevisionCommit,
+    RevisionDelta, ScanBudget, SharedRecordCache, Snapshot, SnapshotHandle, Workspace,
+    WorkspaceConfig, WorkspaceStatus, digest_to_kernel, hash_history_interior, hash_history_leaf,
 };
 pub use dedup::{BlobChunking, FastCdcConfig};
 pub use error::{Failure, Result};

@@ -1127,15 +1127,13 @@ pub fn media_arrival(
     source: mneme_core::RecordId,
     revision: mneme_core::RevisionId,
 ) -> Result<MediaArrival, super::Error> {
-    let snapshot = workspace.snapshot()?;
-    if let Some(record) = snapshot
-        .records
-        .iter()
-        .find(|record| record.record_id == source)
-    {
-        let view = crate::model::SourceView::parse(record.clone())?;
-        let is_retained = record.revision_id == revision
-            && matches!(view.content, mneme_core::SourceContent::Retained(_));
+    // Only the asked-for source record is loaded and verified.
+    let current = workspace.current_snapshot_handle()?.get(source)?;
+    if let Some(record) = current {
+        let is_current_revision = record.revision_id == revision;
+        let view = crate::model::SourceView::parse(record)?;
+        let is_retained =
+            is_current_revision && matches!(view.content, mneme_core::SourceContent::Retained(_));
         return Ok(if is_retained {
             MediaArrival::Retained
         } else {

@@ -167,7 +167,7 @@ fn history_bound_refuses_before_decoding_an_over_budget_payload() {
     let total = expected.values().map(Vec::len).sum::<usize>();
     let exact = workspace
         .record_histories_in(
-            &workspace.connection,
+            &workspace.ledger().expect("ledger"),
             &snapshot,
             snapshot.revision,
             snapshot.eligibility_generation,
@@ -189,7 +189,7 @@ fn history_bound_refuses_before_decoding_an_over_budget_payload() {
     .expect("remove last blob");
     let over = workspace
         .record_histories_in(
-            &workspace.connection,
+            &workspace.ledger().expect("ledger"),
             &snapshot,
             snapshot.revision,
             snapshot.eligibility_generation,
@@ -199,7 +199,7 @@ fn history_bound_refuses_before_decoding_an_over_budget_payload() {
     assert!(matches!(over, crate::error::Failure::HistoryLimitExceeded));
     let within = workspace
         .record_histories_in(
-            &workspace.connection,
+            &workspace.ledger().expect("ledger"),
             &snapshot,
             snapshot.revision,
             snapshot.eligibility_generation,
@@ -324,11 +324,11 @@ fn a_record_payload_purged_after_a_barrier_is_a_barrier_change() {
     let mut workspace = committed_workspace(temp.path());
     let revision = workspace.current_revision().expect("current");
     let generation = workspace.eligibility_generation().expect("generation");
-    let row = super::revision_row_by_id(&workspace.connection, revision)
+    let row = super::revision_row_by_id(&workspace.ledger().expect("ledger"), revision)
         .expect("row")
         .expect("present");
     let snapshot = workspace
-        .load_snapshot_checked(row.clone(), generation, super::PayloadCheck::FromDisk)
+        .load_snapshot_checked(row.clone(), generation)
         .expect("snapshot");
     let assertion = snapshot
         .records
@@ -344,13 +344,13 @@ fn a_record_payload_purged_after_a_barrier_is_a_barrier_change() {
     // Nothing moved during the read, so the absence is still the payload's
     // own integrity failure.
     let unchanged = workspace
-        .load_snapshot_checked(row.clone(), generation, super::PayloadCheck::FromDisk)
+        .load_snapshot_checked(row.clone(), generation)
         .expect_err("missing record payload");
     assert!(matches!(unchanged, crate::error::Failure::Integrity { .. }));
 
     workspace.advance_eligibility_barrier().expect("barrier");
     let stale = workspace
-        .load_snapshot_checked(row, generation, super::PayloadCheck::FromDisk)
+        .load_snapshot_checked(row, generation)
         .expect_err("barrier moved during the read");
     assert!(matches!(
         stale,
@@ -368,6 +368,7 @@ fn generation_barrier_takes_file_lock_before_waiting_for_sqlite_writer() {
     let mut sqlite_blocker = super::Workspace::open(&root, config()).expect("second handle");
     let transaction = sqlite_blocker
         .connection
+        .get_mut()
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .expect("hold SQLite writer lock");
     let (locked_sender, locked_receiver) = std::sync::mpsc::sync_channel(1);
@@ -412,11 +413,11 @@ fn a_source_payload_purged_after_a_barrier_is_a_barrier_change() {
     let mut workspace = committed_workspace(temp.path());
     let revision = workspace.current_revision().expect("current");
     let generation = workspace.eligibility_generation().expect("generation");
-    let row = super::revision_row_by_id(&workspace.connection, revision)
+    let row = super::revision_row_by_id(&workspace.ledger().expect("ledger"), revision)
         .expect("row")
         .expect("present");
     let snapshot = workspace
-        .load_snapshot_checked(row.clone(), generation, super::PayloadCheck::FromDisk)
+        .load_snapshot_checked(row.clone(), generation)
         .expect("snapshot");
     let digest = snapshot
         .records
@@ -428,13 +429,13 @@ fn a_source_payload_purged_after_a_barrier_is_a_barrier_change() {
         .expect("purge the committed source blob");
 
     let unchanged = workspace
-        .load_snapshot_checked(row.clone(), generation, super::PayloadCheck::FromDisk)
+        .load_snapshot_checked(row.clone(), generation)
         .expect_err("missing source payload");
     assert!(matches!(unchanged, crate::error::Failure::Integrity { .. }));
 
     workspace.advance_eligibility_barrier().expect("barrier");
     let stale = workspace
-        .load_snapshot_checked(row, generation, super::PayloadCheck::FromDisk)
+        .load_snapshot_checked(row, generation)
         .expect_err("barrier moved during the read");
     assert!(matches!(
         stale,
@@ -548,7 +549,6 @@ fn a_cached_envelope_that_disagrees_with_its_ledger_row_fails_closed() {
                 &identity,
                 record.payload_digest(),
                 snapshot.revision,
-                super::PayloadCheck::Cached,
             )
             .expect("cached lookup")
             .is_some()
@@ -559,7 +559,6 @@ fn a_cached_envelope_that_disagrees_with_its_ledger_row_fails_closed() {
             &identity,
             mneme_core::ContentDigest::of_source_bytes(b"another payload"),
             snapshot.revision,
-            super::PayloadCheck::Cached,
         )
         .expect_err("a payload digest the ledger row does not record");
     assert!(matches!(
@@ -572,6 +571,7 @@ fn cached_file_identity(byte_length: usize) -> super::FileIdentity {
     super::FileIdentity {
         byte_length: u64::try_from(byte_length).expect("length"),
         modified: std::time::SystemTime::UNIX_EPOCH,
+        changed: (0, 0),
         device: 0,
         inode: 0,
     }
@@ -671,14 +671,12 @@ fn a_snapshot_load_keeps_one_revision_while_another_handle_commits() {
     let first = committed_workspace(temp.path());
     let mut second = super::Workspace::open(temp.path(), config()).expect("open");
     let pinned = first.snapshot().expect("pinned");
-    let row = super::revision_row_by_id(&first.connection, pinned.revision)
+    let row = super::revision_row_by_id(&first.ledger().expect("ledger"), pinned.revision)
         .expect("row")
         .expect("present");
 
-    let transaction = first
-        .connection
-        .unchecked_transaction()
-        .expect("read transaction");
+    let db = first.ledger().expect("ledger");
+    let transaction = db.unchecked_transaction().expect("read transaction");
     // The first statement of a load pins the ledger state every later statement
     // must see.
     let head = super::sweep::forgotten_suppressions_in(&transaction).expect("suppressions");
@@ -839,5 +837,29 @@ fn revision_delta_tracks_inserts_replacements_reverse_steps_and_forgets() {
         forget_delta
             .forgotten_identities
             .contains(&mneme_core::fixtures::assertion_id())
+    );
+}
+
+#[test]
+fn a_revision_delta_reads_closed_intervals_through_the_last_sequence_index() {
+    let temp = tempfile::tempdir().expect("temp");
+    let workspace = committed_workspace(temp.path());
+    let explain = format!(
+        "EXPLAIN QUERY PLAN {}",
+        super::SQL_MEMBERSHIP_CLOSED_BETWEEN
+    );
+    let db = workspace.ledger().expect("ledger");
+    let mut statement = db.prepare(&explain).expect("plan");
+    let plan = statement
+        .query_map(rusqlite::params![0_i64, 1_i64], |row| {
+            row.get::<_, String>(3)
+        })
+        .expect("plan rows")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("plan details");
+    assert!(
+        plan.iter()
+            .any(|detail| detail.contains("record_membership_closed")),
+        "closed intervals are found by range on last_sequence: {plan:?}"
     );
 }

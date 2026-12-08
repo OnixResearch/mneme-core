@@ -542,19 +542,19 @@ pub(super) fn read_tree_head(
 impl super::Workspace {
     /// Current committed Crosby-Wallach Merkle history tree head.
     pub fn history_tree_head(&self) -> crate::error::Result<HistoryTreeHead> {
-        read_tree_head(&self.connection)
+        read_tree_head(&*self.ledger()?)
     }
 
     /// Merkle root hash for the prefix of `tree_size` committed revisions.
     pub fn history_tree_root_at(&self, tree_size: u64) -> crate::error::Result<[u8; DIGEST_LEN]> {
-        let head = read_tree_head(&self.connection)?;
+        let head = read_tree_head(&*self.ledger()?)?;
         if tree_size == 0 || tree_size > head.tree_size {
             return Err(crate::error::Failure::InvalidCommand(format!(
                 "requested tree size {tree_size} outside 1..={}",
                 head.tree_size
             )));
         }
-        root_at(&self.connection, tree_size)
+        root_at(&*self.ledger()?, tree_size)
     }
 
     /// Generate an `O(log N)` Merkle inclusion proof for `seq` within `tree_size`.
@@ -563,14 +563,14 @@ impl super::Workspace {
         seq: u64,
         tree_size: u64,
     ) -> crate::error::Result<InclusionProof> {
-        let head = read_tree_head(&self.connection)?;
+        let head = read_tree_head(&*self.ledger()?)?;
         if tree_size == 0 || tree_size > head.tree_size || seq >= tree_size {
             return Err(crate::error::Failure::InvalidCommand(format!(
                 "invalid inclusion proof request seq={seq} tree_size={tree_size} (current={})",
                 head.tree_size
             )));
         }
-        build_inclusion_proof(&self.connection, seq, tree_size)
+        build_inclusion_proof(&*self.ledger()?, seq, tree_size)
     }
 
     /// Generate an `O(log N)` RFC 6962 append-only consistency proof from `old_size` to `new_size`.
@@ -579,14 +579,14 @@ impl super::Workspace {
         old_size: u64,
         new_size: u64,
     ) -> crate::error::Result<ConsistencyProof> {
-        let head = read_tree_head(&self.connection)?;
+        let head = read_tree_head(&*self.ledger()?)?;
         if old_size == 0 || old_size > new_size || new_size > head.tree_size {
             return Err(crate::error::Failure::InvalidCommand(format!(
                 "invalid consistency proof request {old_size}..{new_size} (current={})",
                 head.tree_size
             )));
         }
-        build_consistency_proof(&self.connection, old_size, new_size)
+        build_consistency_proof(&*self.ledger()?, old_size, new_size)
     }
 }
 

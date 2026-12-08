@@ -30,7 +30,7 @@ impl super::Workspace {
         self.require_restore_suppression()?;
         let forgotten = self.forgotten_suppressions()?;
         let mut blocked_content = std::collections::BTreeSet::new();
-        for suppression in super::sweep::all_suppressions(&self.connection)? {
+        for suppression in super::sweep::all_suppressions(&*self.ledger()?)? {
             if suppression.mode == crate::lifecycle::SuppressionMode::Forgotten
                 && let Some(digest) = suppression.content_digest
             {
@@ -94,7 +94,7 @@ impl super::Workspace {
     pub(super) fn ledger_prunings(&self) -> crate::error::Result<Vec<RestoredPruning>> {
         let revision = self.current_revision()?;
         let bindings =
-            current_source_bindings(&self.connection, &self.root, revision, self.facts())?;
+            current_source_bindings(&*self.ledger()?, &self.root, revision, self.facts())?;
         Ok(bindings.prunings)
     }
 
@@ -108,17 +108,20 @@ impl super::Workspace {
     /// decision suppresses the pre-prune revision so its bytes are not served
     /// again.
     pub fn apply_restore_suppression_ledger(&mut self, bytes: &[u8]) -> crate::error::Result<()> {
+        // The sweep lock is taken before the generation is read, so no barrier
+        // committed in between can be overwritten with a lower generation.
+        let _sweep = self.exclusive_sweep_lock()?;
         let old_generation = self.eligibility_generation()?;
         let (ledger, next, operation_id) = self.require_applicable_ledger(bytes)?;
         let revision = self.current_revision()?;
         let sequence = self.current_sequence()?;
         let now_ns = self.clock.now().nanos();
-        let _sweep = self.exclusive_sweep_lock()?;
         // The requirement read runs under the ledger transaction, so the fact
         // access is built from the fields the transaction does not borrow.
         let facts = super::facts_from(&self.shared, &self.records);
         let transaction = self
             .connection
+            .get_mut()
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let application = RestoreApplication {
             operation_id: &operation_id,
@@ -148,10 +151,9 @@ impl super::Workspace {
             rusqlite::params![super::META_RESTORE_PENDING],
         )?;
         transaction.commit()?;
-        self.is_restore_required = false;
         // The applied ledger advances the generation and purges restored
         // payloads, so anything this handle decoded before is unauthorized now.
-        self.facts().align(next);
+        self.realign_facts(next);
         #[cfg(feature = "trace-spec")]
         crate::trace::emit(crate::trace::Event::LedgerApplied(
             crate::trace::LedgerAppliedData {
@@ -173,7 +175,7 @@ impl super::Workspace {
         &self,
         bytes: &[u8],
     ) -> crate::error::Result<(RestoredLedger, u64, String)> {
-        if !self.is_restore_required {
+        if !self.is_restore_pending()? {
             return Err(crate::error::Failure::InvalidCommand(
                 "this workspace is not awaiting a restore suppression ledger".to_owned(),
             ));
@@ -220,11 +222,11 @@ impl super::Workspace {
     pub(super) fn forgotten_suppressions(
         &self,
     ) -> crate::error::Result<super::sweep::ForgottenSuppressions> {
-        super::sweep::forgotten_suppressions_in(&self.connection)
+        super::sweep::forgotten_suppressions_in(&*self.ledger()?)
     }
 
     pub(super) fn require_restore_suppression(&self) -> crate::error::Result<()> {
-        let marker = if self.is_restore_required {
+        let marker = if self.is_restore_pending()? {
             mneme_kernel::restore::Marker::Pending
         } else {
             mneme_kernel::restore::Marker::Clear
@@ -255,6 +257,78 @@ impl super::Workspace {
         let bindings = current_source_bindings(connection, &self.root, revision, self.facts())?;
         Ok(bindings.states)
     }
+
+    /// The current source states of the sources `records` retain bytes for.
+    ///
+    /// It answers [`Self::source_states_in`] for those records only: each
+    /// record's current source revision is looked up by identity at the head, so
+    /// an on-demand read pays for the sources it serves, not for every source.
+    pub(super) fn source_states_of_in(
+        &self,
+        connection: &rusqlite::Connection,
+        records: &[mneme_core::RecordEnvelope],
+    ) -> crate::error::Result<std::collections::BTreeMap<mneme_core::RecordId, super::SourcePresence>>
+    {
+        let wanted = records
+            .iter()
+            .filter(|record| super::validation::retained_source_digest(record).is_some())
+            .map(|record| record.record_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        if wanted.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        let current = super::meta_blob(connection, super::META_CURRENT_REVISION)?;
+        let revision = super::revision_from_blob(&current)?;
+        let row = super::require_revision_row(connection, revision)?;
+        let forgotten = super::sweep::forgotten_suppressions_in(connection)?;
+        let mut statement = connection.prepare_cached(
+            "SELECT r.revision_id, r.envelope_digest
+             FROM record_membership m
+             JOIN records r ON r.record_id = m.record_id AND r.revision_id = m.revision_id
+             WHERE m.record_id = ?1
+               AND m.first_sequence <= ?2
+               AND (m.last_sequence IS NULL OR m.last_sequence >= ?2)
+               AND r.kind = 'source-revision'",
+        )?;
+        let sequence = super::db_i64(row.sequence, "sequence")?;
+        let bound = wanted.len();
+        let mut states = std::collections::BTreeMap::new();
+        for record_id in wanted {
+            let mut rows =
+                statement.query(rusqlite::params![record_id.as_bytes().as_slice(), sequence])?;
+            while let Some(found) = rows.next()? {
+                let revision_bytes = found.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
+                let revision_id = super::revision_id_from_blob(revision_bytes, revision)?;
+                if forgotten.matches(record_id, revision_id) {
+                    continue;
+                }
+                let envelope_digest = found.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
+                let algorithm = super::blob_algorithm(connection, envelope_digest)?;
+                let digest = super::digest_with(
+                    envelope_digest,
+                    algorithm.symbol(),
+                    "preserves-canonical-binary-v1",
+                    "full-record",
+                    revision,
+                )?;
+                let facts = source_envelope_facts(&self.root, digest, self.facts());
+                // One state per wanted source identity; a concurrent frontier
+                // overwrites its own key, so the map never outgrows the request.
+                if states.len() > bound {
+                    return Err(source_state_bound_exceeded());
+                }
+                states.insert(record_id, facts.presence);
+            }
+        }
+        Ok(states)
+    }
+}
+
+/// The refusal for a source state index that outgrew the request it answers.
+fn source_state_bound_exceeded() -> crate::error::Failure {
+    crate::error::Failure::UnsupportedLayout(
+        "source state index exceeds its requested bound".to_owned(),
+    )
 }
 
 /// Record the offered suppressions, purge every derived location and report the

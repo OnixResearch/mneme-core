@@ -29,7 +29,8 @@ impl super::Workspace {
         // Pruning decisions are derived from current source bindings, which the
         // recovery reader owns; read them before opening this transaction.
         let prunings = self.ledger_prunings()?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
         let loaded =
             self.export_portable_retention_in(&transaction, scope, context, generation, &prunings);
         match loaded {
@@ -134,6 +135,13 @@ impl super::Workspace {
     /// projections inside the same transaction, and advances the eligibility
     /// generation barrier monotonically. Returns `true` if any suppression or
     /// generation advanced.
+    ///
+    /// Like [`super::Workspace::apply_key_puncture_barrier`], the exclusive
+    /// workspace lock is taken before the ledger's writer lock and held until
+    /// the merge commits, so a reader holding the shared lock through
+    /// [`super::Workspace::custody_guard`] either finishes before a key is
+    /// punctured or the generation advances, or observes the change. Every
+    /// handle of this process then drops what it verified before the merge.
     pub(crate) fn merge_portable_retention(
         &mut self,
         scope: &mneme_core::ScopeId,
@@ -146,6 +154,7 @@ impl super::Workspace {
             ));
         }
         let rows = installation_rows(state)?;
+        let _guard = self.exclusive_sweep_lock()?;
         let current_sequence = self.current_sequence()?;
         let current_generation = self.eligibility_generation()?;
         let genesis = self.genesis_revision()?;
@@ -153,6 +162,7 @@ impl super::Workspace {
 
         let transaction = self
             .connection
+            .get_mut()
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let strongest_existing = collect_strongest_existing_suppressions(&transaction)?;
         let (merged_rows, applied_suppressions, has_strengthened) =
@@ -179,8 +189,13 @@ impl super::Workspace {
         transaction.commit()?;
 
         let has_changed = has_strengthened || is_generation_advanced || has_punctured;
+        // Recording a puncture advances the durable invalidation epoch even when
+        // the slot was already punctured, so the in-process epoch follows it.
+        if has_changed || !state.key_punctures.is_empty() {
+            self.announce_invalidation();
+        }
         if has_changed {
-            self.facts().align(next_generation);
+            self.realign_facts(next_generation);
             *self.requirements.borrow_mut() = None;
         }
         Ok(has_changed)
@@ -191,8 +206,8 @@ impl super::Workspace {
         &self,
         scope: &mneme_core::ScopeId,
     ) -> crate::error::Result<ForgottenFilter> {
-        let suppressions = super::sweep::forgotten_suppressions_in(&self.connection)?;
-        let content_digests = forgotten_digests(&self.connection, scope)?;
+        let suppressions = super::sweep::forgotten_suppressions_in(&*self.ledger()?)?;
+        let content_digests = forgotten_digests(&*self.ledger()?, scope)?;
         Ok(ForgottenFilter {
             identities: suppressions.identities,
             revisions: suppressions.revisions,
@@ -722,27 +737,184 @@ fn apply_portable_key_punctures(
         }
         record_puncture_barrier_in(transaction, barrier)?;
     }
+    // Every handle drops what it decrypted before these punctures.
+    super::reads::advance_invalidation_epoch_in(transaction)?;
     Ok(has_punctured)
+}
+
+/// The ledger's record of every scope whose key tree was initialized.
+///
+/// A key file is mutable and lives outside the ledger, so removing it must not
+/// make an encrypted scope read as plaintext: the scope stays encrypted while
+/// this row exists, and a read or commit that needs its missing key fails
+/// closed. Rows are keyed by the key file's name; the scope text is kept when
+/// it is known.
+const ENCRYPTED_SCOPES_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS encrypted_scopes (
+    key_file TEXT PRIMARY KEY,
+    scope TEXT
+);
+"#;
+
+/// Create the encrypted-scope table on a writable open and record every key
+/// file already present, so a ledger written before the table existed keeps
+/// treating those scopes as encrypted after their key files are removed.
+pub(super) fn ensure_encrypted_scopes(
+    connection: &rusqlite::Connection,
+    root: &std::path::Path,
+) -> crate::error::Result<()> {
+    connection.execute_batch(ENCRYPTED_SCOPES_DDL)?;
+    let directory = root.join(crate::keytree::KEYTREE_DIRECTORY);
+    if !std::fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) {
+        return Ok(());
+    }
+    let entries = std::fs::read_dir(&directory)
+        .map_err(|error| crate::error::Failure::io(&directory, error))?;
+    let mut insert = connection
+        .prepare("INSERT OR IGNORE INTO encrypted_scopes (key_file, scope) VALUES (?1, NULL)")?;
+    for entry in entries {
+        let entry = entry.map_err(|error| crate::error::Failure::io(&directory, error))?;
+        let name = entry.file_name();
+        if !crate::keytree::is_key_file_name(&name) {
+            continue;
+        }
+        if let Some(text) = name.to_str() {
+            insert.execute(rusqlite::params![text])?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the ledger records `scope`'s key tree as initialized.
+fn is_scope_recorded_in(
+    connection: &rusqlite::Connection,
+    scope: &mneme_core::ScopeId,
+) -> crate::error::Result<bool> {
+    if !super::table_exists(connection, "encrypted_scopes")? {
+        return Ok(false);
+    }
+    let found: Option<i64> = rusqlite::OptionalExtension::optional(connection.query_row(
+        "SELECT 1 FROM encrypted_scopes WHERE key_file = ?1",
+        rusqlite::params![crate::keytree::key_file_name(scope)],
+        |row| row.get(0),
+    ))?;
+    Ok(found.is_some())
+}
+
+/// Whether `scope` is encrypted in the workspace at `root`: by its name, by
+/// the ledger's record of its initialized key tree, or by a key file on disk.
+pub(super) fn is_scope_encrypted_in(
+    connection: &rusqlite::Connection,
+    root: &std::path::Path,
+    scope: &mneme_core::ScopeId,
+) -> crate::error::Result<bool> {
+    Ok(crate::keytree::is_scope_encrypted(root, scope) || is_scope_recorded_in(connection, scope)?)
+}
+
+/// The refusal for an encrypted scope whose key tree is gone.
+fn missing_key_tree(scope: &mneme_core::ScopeId) -> crate::error::Failure {
+    crate::error::Failure::MissingRetentionState {
+        reason: format!("the key tree of encrypted scope {scope} is missing"),
+    }
+}
+
+/// Require an encrypted scope's key file to be present as a plain regular
+/// file. A scope that is not encrypted passes.
+pub(super) fn require_key_tree_in(
+    connection: &rusqlite::Connection,
+    root: &std::path::Path,
+    scope: &mneme_core::ScopeId,
+) -> crate::error::Result<()> {
+    if !is_scope_encrypted_in(connection, root, scope)? {
+        return Ok(());
+    }
+    let is_recorded = is_scope_recorded_in(connection, scope)?;
+    match crate::keytree::existing_key_file(root, scope)? {
+        Some(_) => Ok(()),
+        // A confidential scope whose key tree was never initialized has no key
+        // to lose yet; once the ledger records it, its absence is a refusal.
+        None if is_recorded => Err(missing_key_tree(scope)),
+        None => Ok(()),
+    }
 }
 
 impl super::Workspace {
     /// Enable `MNENC01\0` GGM puncturable cryptographic erasure for `scope`.
     ///
     /// Confidential scopes enable encryption automatically; other scopes may
-    /// opt in explicitly with this call.
+    /// opt in explicitly with this call. The ledger records the scope, so it
+    /// stays encrypted even if its key file is later removed.
     pub fn enable_scope_encryption(&self, scope: &mneme_core::ScopeId) -> crate::error::Result<()> {
+        self.require_writable()?;
+        self.initialize_key_tree(scope)
+    }
+
+    /// Whether `scope` is encrypted in this workspace: by its name, by the
+    /// ledger's record of its initialized key tree, or by a key file on disk.
+    pub fn is_scope_encrypted(&self, scope: &mneme_core::ScopeId) -> crate::error::Result<bool> {
+        is_scope_encrypted_in(&*self.ledger()?, &self.root, scope)
+    }
+
+    /// Decide whether a commit stages `scope`'s blobs encrypted, initializing
+    /// and recording its key tree when it is encrypted.
+    ///
+    /// An encrypted scope whose recorded key tree was removed is refused, so a
+    /// commit never writes its content as plaintext and never silently starts
+    /// a new key tree in place of the lost one.
+    pub(super) fn prepare_scope_encryption(
+        &self,
+        scope: &mneme_core::ScopeId,
+    ) -> crate::error::Result<bool> {
+        if !is_scope_encrypted_in(&*self.ledger()?, &self.root, scope)? {
+            return Ok(false);
+        }
+        self.initialize_key_tree(scope)?;
+        Ok(true)
+    }
+
+    /// Open or create `scope`'s key tree and record it in the ledger, refusing
+    /// a recorded key tree that was removed.
+    fn initialize_key_tree(&self, scope: &mneme_core::ScopeId) -> crate::error::Result<()> {
+        require_key_tree_in(&*self.ledger()?, &self.root, scope)?;
         let _tree = crate::keytree::PuncturableTree::open_or_init(&self.root, scope)?;
+        let is_named: Option<i64> =
+            rusqlite::OptionalExtension::optional(self.ledger()?.query_row(
+                "SELECT 1 FROM encrypted_scopes WHERE key_file = ?1 AND scope IS NOT NULL",
+                rusqlite::params![crate::keytree::key_file_name(scope)],
+                |row| row.get(0),
+            ))?;
+        if is_named.is_some() {
+            return Ok(());
+        }
+        self.ledger()?.execute(
+            "INSERT INTO encrypted_scopes (key_file, scope) VALUES (?1, ?2)
+         ON CONFLICT(key_file) DO UPDATE SET scope = COALESCE(scope, excluded.scope)",
+            rusqlite::params![crate::keytree::key_file_name(scope), scope.to_string()],
+        )?;
         Ok(())
     }
 
     /// Apply a [`crate::keytree::KeyPunctureBarrier`] to this workspace's
     /// per-scope GGM key tree and record it in `retention_punctures`.
+    ///
+    /// The exclusive workspace lock is held from before the key tree changes
+    /// until the barrier row is committed, so a reader holding the shared lock
+    /// through [`super::Workspace::eligibility_guard`] or
+    /// [`super::Workspace::custody_guard`] either finishes first or observes the
+    /// durable puncture. The durable invalidation epoch advances in the same
+    /// transaction and the in-process epoch right after it, so no handle of any
+    /// process serves a record or source it decrypted before the puncture.
     pub fn apply_key_puncture_barrier(
         &mut self,
         barrier: &crate::keytree::KeyPunctureBarrier,
     ) -> crate::error::Result<crate::keytree::PunctureReport> {
         self.require_writable()?;
-        ensure_retention_punctures_table(&self.connection)?;
+        let _guard = self.exclusive_sweep_lock()?;
+        let transaction = self
+            .connection
+            .get_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure_retention_punctures_table(&transaction)?;
         let report = if let Some(mut tree) =
             crate::keytree::PuncturableTree::open_existing(&self.root, &barrier.scope)?
         {
@@ -755,7 +927,10 @@ impl super::Workspace {
                 was_already_punctured: true,
             }
         };
-        record_puncture_barrier_in(&self.connection, barrier)?;
+        record_puncture_barrier_in(&transaction, barrier)?;
+        super::reads::advance_invalidation_epoch_in(&transaction)?;
+        transaction.commit()?;
+        self.announce_invalidation();
         Ok(report)
     }
 
@@ -764,10 +939,10 @@ impl super::Workspace {
         &self,
         scope: &mneme_core::ScopeId,
     ) -> crate::error::Result<Vec<crate::keytree::KeyPunctureBarrier>> {
-        if !super::table_exists(&self.connection, "retention_punctures")? {
+        if !super::table_exists(&*self.ledger()?, "retention_punctures")? {
             return Ok(Vec::new());
         }
-        load_puncture_barriers_in(&self.connection, scope)
+        load_puncture_barriers_in(&*self.ledger()?, scope)
     }
 
     /// Active maximal frontier revisions for `record_id` in `snapshot`, sorted
@@ -793,9 +968,9 @@ impl super::Workspace {
         &self,
         record_id: mneme_core::RecordId,
     ) -> crate::error::Result<mneme_kernel::calm::SuppressionLevel> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT mode FROM retention_suppressions WHERE target_id = ?1")?;
+        let db = self.ledger()?;
+        let mut statement =
+            db.prepare("SELECT mode FROM retention_suppressions WHERE target_id = ?1")?;
         let modes = statement
             .query_map(rusqlite::params![record_id.as_bytes().as_slice()], |row| {
                 row.get::<_, String>(0)

@@ -29,6 +29,15 @@ fn open(root: &std::path::Path, at: i64) -> mneme_store::Workspace {
     common::open(root, at)
 }
 
+/// Run one uncancelled full scrub and return its report.
+fn scrub(workspace: &mut mneme_store::Workspace) -> mneme_store::ScrubReport {
+    workspace
+        .scrub_workspace(&mneme_store::ScrubControl::new(), &mut |_| {})
+        .expect("scrub runs")
+        .into_report()
+        .expect("an uncancelled scrub completes")
+}
+
 fn retained_source_record(
     record_id: mneme_core::RecordId,
     revision_id: mneme_core::RevisionId,
@@ -455,10 +464,13 @@ fn missing_or_corrupt_record_blob_is_an_explicit_integrity_failure() {
         reopened.snapshot().expect_err("integrity"),
         mneme_store::Failure::Integrity { .. }
     ));
-    assert!(
-        reopened.recover().is_err(),
-        "recovery reports integrity failure"
-    );
+    // Startup recovery reads no payload; the scrub reports the lost blob and
+    // the record that needs it.
+    reopened.recover().expect("bounded recovery");
+    let report = scrub(&mut reopened);
+    assert_eq!(report.affected_digests, vec![digest.to_hex()]);
+    let owner = format!("{}@{}", assertion.record_id, assertion.revision_id);
+    assert!(report.affected_records.contains(&owner));
 }
 
 #[test]
@@ -4545,7 +4557,7 @@ fn workspace_zstd_dictionary_and_fastcdc_deduplication() {
     let has_any_err = has_v1_err || has_v2_err;
     assert!(has_any_err);
     if has_v2_err {
-        assert!(cdc_ws.recover().is_err());
+        assert!(!scrub(&mut cdc_ws).verify.is_healthy());
     }
 }
 
