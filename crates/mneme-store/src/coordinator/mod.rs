@@ -57,6 +57,7 @@ use crate::timekeeper::Clock;
 
 use crate::injectors::FaultInjector;
 
+mod branch;
 mod commit;
 pub use commit::BoundBase;
 pub(crate) mod custody;
@@ -1614,6 +1615,7 @@ impl Workspace {
         transaction.execute_batch(merkle::HISTORY_TREE_DDL)?;
         transaction.execute_batch(searchtree::MANIFEST_MAP_DDL)?;
         transaction.execute_batch(planning::BASE_PUBLICATIONS_DDL)?;
+        transaction.execute_batch(branch::BRANCH_DDL)?;
         let revision = mneme_core::WorkspaceRevisionId::from_bytes(crate::payload::random_bytes()?);
         let manifest = crate::catalog::Manifest::genesis(revision);
         let manifest_digest = manifest.digest();
@@ -1720,6 +1722,7 @@ impl Workspace {
         merkle::ensure_history_tree(&mut connection)?;
         connection.execute_batch(searchtree::MANIFEST_MAP_DDL)?;
         connection.execute_batch(planning::BASE_PUBLICATIONS_DDL)?;
+        connection.execute_batch(branch::BRANCH_DDL)?;
         custody::ensure_encrypted_scopes(&connection, &root)?;
         // A restore that was interrupted before its ledger was applied leaves
         // the restore marker behind; every read checks it live in the ledger, so
@@ -4394,6 +4397,7 @@ fn is_workspace_directory(name: &std::ffi::OsStr) -> bool {
                 || name == crate::payload::JOB_DIRECTORY
                 || name == crate::payload::TRANSFER_DIRECTORY
                 || name == crate::payload::SYNC_DIRECTORY
+                || name == crate::payload::BRANCH_DIRECTORY
         }
         None => false,
     }
