@@ -83,6 +83,20 @@ pub struct StandingViewOutcome {
     pub context: crate::BuildContext,
 }
 
+/// Delta or post-rebuild snapshot of one watched relation returned by a refresh.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StandingRelationDelta {
+    /// The standing view was reused at the same revision; no tuples changed.
+    Empty,
+    /// Exact `O(Delta)` added and removed tuples from an incremental DBSP advance.
+    Incremental(crate::repl::RelationTupleDelta),
+    /// Full post-rebuild active tuples after initial open or a custody/erasure rebuild.
+    Snapshot {
+        tuples: Vec<Vec<mneme_core::Value>>,
+        custody_changed: bool,
+    },
+}
+
 /// A refresh followed by one query against the refreshed view.
 #[derive(Clone, Debug)]
 pub struct StandingQuery {
@@ -460,6 +474,20 @@ impl StandingViews {
         Ok(outcome)
     }
 
+    /// Refresh the view `request` names and capture the `O(Delta)` tuple delta
+    /// (or post-rebuild active snapshot) for `target_relation`.
+    pub(crate) fn refresh_with_relation_delta(
+        &mut self,
+        workspace: &mut mneme_store::Workspace,
+        request: &StandingViewRequest,
+        target_relation: &str,
+    ) -> Result<(StandingViewOutcome, StandingRelationDelta), crate::Error> {
+        let (outcome, view, delta) =
+            self.take_refreshed_with_delta(workspace, request, Some(target_relation))?;
+        self.views = kept(std::mem::take(&mut self.views), view, &self.limits);
+        Ok((outcome, delta))
+    }
+
     /// Refresh the view `request` names, then answer `query` from it.
     pub fn query(
         &mut self,
@@ -518,6 +546,16 @@ impl StandingViews {
         workspace: &mut mneme_store::Workspace,
         request: &StandingViewRequest,
     ) -> Result<(StandingViewOutcome, StandingView), crate::Error> {
+        let (outcome, view, _delta) = self.take_refreshed_with_delta(workspace, request, None)?;
+        Ok((outcome, view))
+    }
+
+    fn take_refreshed_with_delta(
+        &mut self,
+        workspace: &mut mneme_store::Workspace,
+        request: &StandingViewRequest,
+        target_relation: Option<&str>,
+    ) -> Result<(StandingViewOutcome, StandingView, StandingRelationDelta), crate::Error> {
         self.clock = self.clock.saturating_add(1);
         let key = ViewKey::of(workspace, request)?;
         let live = live_custody(workspace)?;
@@ -526,13 +564,29 @@ impl StandingViews {
             .iter()
             .position(|view| view.key == key)
             .map(|index| self.views.swap_remove(index));
+        let mut custody_changed = false;
         if let Some(mut view) = cached {
             view.last_used = self.clock;
-            if let Some(refreshed) = brought_forward(view, workspace, live.as_ref(), request)? {
-                return Ok(refreshed);
+            match brought_forward(view, workspace, live.as_ref(), request, target_relation)? {
+                BringForwardResult::Current(current) => {
+                    let (outcome, view, delta) = *current;
+                    return Ok((outcome, view, delta));
+                }
+                BringForwardResult::CustodyChanged => {
+                    custody_changed = true;
+                }
+                BringForwardResult::Rebuild => {}
             }
         }
-        rebuild(workspace, live.as_ref(), request, key, self.clock)
+        let (outcome, view) = rebuild(workspace, live.as_ref(), request, key, self.clock)?;
+        let delta = match target_relation {
+            Some(predicate) => StandingRelationDelta::Snapshot {
+                tuples: active_tuples_in(&view.evaluated, predicate),
+                custody_changed,
+            },
+            None => StandingRelationDelta::Empty,
+        };
+        Ok((outcome, view, delta))
     }
 }
 
@@ -640,37 +694,75 @@ fn requested_scopes(
     scopes
 }
 
-/// Reuse or advance a cached view, or `None` when it must be rebuilt.
+enum BringForwardResult {
+    Current(Box<(StandingViewOutcome, StandingView, StandingRelationDelta)>),
+    CustodyChanged,
+    Rebuild,
+}
+
+fn active_tuples_in(evaluated: &Evaluated, predicate: &str) -> Vec<Vec<mneme_core::Value>> {
+    match evaluated {
+        Evaluated::Session(session) => session.active_relation_tuples(predicate),
+        Evaluated::Build(build) => build
+            .facts
+            .get(predicate)
+            .map(|rows| {
+                rows.iter()
+                    .filter(|(_, data)| data.is_active())
+                    .map(|(terms, _)| terms.clone())
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
+/// Reuse or advance a cached view, or signal that it must be rebuilt.
 fn brought_forward(
     mut view: StandingView,
     workspace: &mut mneme_store::Workspace,
     live: Option<&mneme_store::Workspace>,
     request: &StandingViewRequest,
-) -> Result<Option<(StandingViewOutcome, StandingView)>, crate::Error> {
+    target_relation: Option<&str>,
+) -> Result<BringForwardResult, crate::Error> {
     let barrier = Barrier::read(live.unwrap_or(workspace), &view.barrier.scopes())?;
     if barrier != view.barrier {
-        return Ok(None);
+        return Ok(BringForwardResult::CustodyChanged);
     }
     let served = view.evaluated.context().served_revision;
     gate(workspace, served, barrier.generation)?;
-    if !view.sources.is_current(workspace, served)? {
-        return Ok(None);
-    }
     let target = target_revision(workspace, request)?;
     if served == target {
+        if !view.sources.is_current(workspace, served)? {
+            return Ok(BringForwardResult::CustodyChanged);
+        }
         let outcome = StandingViewOutcome {
             refresh: StandingViewRefresh::Reused,
             work: 0,
             context: view.evaluated.context().clone(),
         };
-        return Ok(Some((outcome, view)));
+        return Ok(BringForwardResult::Current(Box::new((
+            outcome,
+            view,
+            StandingRelationDelta::Empty,
+        ))));
     }
     let Evaluated::Session(mut session) = view.evaluated else {
-        return Ok(None);
+        return Ok(BringForwardResult::Rebuild);
     };
     // A failed advance may leave the session half-stepped: drop it.
-    let Ok(summary) = session.advance_to_revision(workspace, Some(target)) else {
-        return Ok(None);
+    let (summary, delta) = match target_relation {
+        Some(predicate) => match session.advance_to_revision_with_deltas(workspace, Some(target)) {
+            Ok((summary, mut deltas)) => {
+                let rel_delta = deltas.remove(predicate).unwrap_or_default();
+                (summary, StandingRelationDelta::Incremental(rel_delta))
+            }
+            Err(error @ crate::Error::LimitExceeded(_)) => return Err(error),
+            Err(_) => return Ok(BringForwardResult::Rebuild),
+        },
+        None => match session.advance_to_revision(workspace, Some(target)) {
+            Ok(summary) => (summary, StandingRelationDelta::Empty),
+            Err(_) => return Ok(BringForwardResult::Rebuild),
+        },
     };
     view.barrier
         .watch(live.unwrap_or(workspace), &session.record_scopes())?;
@@ -682,7 +774,9 @@ fn brought_forward(
         work: summary.step_work,
         context: summary.context,
     };
-    Ok(Some((outcome, view)))
+    Ok(BringForwardResult::Current(Box::new((
+        outcome, view, delta,
+    ))))
 }
 
 /// Evaluate the view from scratch at the requested revision.

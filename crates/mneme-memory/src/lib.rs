@@ -23,6 +23,7 @@ pub mod failure;
 #[path = "authenticated/import.rs"]
 mod inbound;
 pub mod model;
+pub mod playbook;
 pub mod service;
 
 pub use authorization::Access;
@@ -56,6 +57,16 @@ pub use model::{
     AssertionView, ClaimType, CommentView, DecisionKind, DecisionView, DerivationView, EpisodeType,
     EpisodeView, EvidenceView, RecognitionRunView, RecognitionSegmentView, SourceAvailability,
     SourceView, Stance, SupportRelation,
+};
+pub use playbook::{
+    InvalidationReason, MAX_PLAYBOOK_DEPENDENCIES, MAX_PLAYBOOK_OUTCOMES,
+    MAX_PLAYBOOK_PRECONDITION_BYTES, MAX_PLAYBOOK_PRECONDITIONS, MAX_PLAYBOOK_STEP_BYTES,
+    MAX_PLAYBOOK_STEPS, MAX_PLAYBOOK_TITLE_BYTES, MAX_TAG_BYTES, MAX_TRIGGER_ENTITIES,
+    MAX_TRIGGER_FILE_TAGS, MAX_TRIGGER_PREDICATES, PLAYBOOK_ENTITY_TYPE, PLAYBOOK_PROFILE_VERSION,
+    PinnedDependency, PlaybookEligibility, PlaybookLifecycle, PlaybookOptions, PlaybookStep,
+    PlaybookView, ProceduralPlaybook, ReverifyPlaybookOptions, TriggerPattern, build_playbook,
+    build_retracted_playbook, build_reverified_playbook, build_superseded_playbook,
+    evaluate_playbook_eligibility, is_playbook_record,
 };
 pub use service::{
     Batch, CheckpointOptions, CommentOptions, DecisionOptions, DerivationOptions, Engine,

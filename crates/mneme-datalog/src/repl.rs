@@ -48,6 +48,13 @@ pub struct ReplSessionRequest {
     pub at: Option<mneme_core::Timestamp>,
 }
 
+/// Exact added and removed active tuples for one predicate across an incremental step.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RelationTupleDelta {
+    pub(crate) added: Vec<Vec<mneme_core::Value>>,
+    pub(crate) removed: Vec<Vec<mneme_core::Value>>,
+}
+
 /// Summary returned after opening a session or applying a rule change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplStepSummary {
@@ -1145,6 +1152,37 @@ impl ReplSession {
         workspace: &mut mneme_store::Workspace,
         revision: Option<mneme_core::WorkspaceRevisionId>,
     ) -> Result<ReplStepSummary, crate::Error> {
+        let (summary, _deltas) = self.advance_to_revision_with_deltas(workspace, revision)?;
+        Ok(summary)
+    }
+
+    /// Return all currently active tuples for one predicate in this session.
+    pub(crate) fn active_relation_tuples(&self, predicate: &str) -> Vec<Vec<mneme_core::Value>> {
+        self.build
+            .facts
+            .get(predicate)
+            .map(|rows| {
+                rows.iter()
+                    .filter(|(_, data)| data.is_active())
+                    .map(|(terms, _)| terms.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Step this session to `revision` (or current workspace head when `None`)
+    /// and return exact `O(Delta)` added/removed tuples per changed predicate.
+    pub(crate) fn advance_to_revision_with_deltas(
+        &mut self,
+        workspace: &mut mneme_store::Workspace,
+        revision: Option<mneme_core::WorkspaceRevisionId>,
+    ) -> Result<
+        (
+            ReplStepSummary,
+            std::collections::BTreeMap<String, RelationTupleDelta>,
+        ),
+        crate::Error,
+    > {
         let remaining_work = self.remaining_total_work()?;
         let start = crate::engine::evaluation_start();
         let mut prepared = self.prepare_advance(workspace, revision, remaining_work)?;
@@ -1176,11 +1214,25 @@ impl ReplSession {
         if crate::egraph::bundle_has_rules(&self.program.bundle)
             && !has_temporal_rules(&self.program.bundle)
         {
-            return self.advance_egraph_session(base_advance, prepared, start);
+            let before_facts = self.build.facts.clone();
+            let summary = self.advance_egraph_session(base_advance, prepared, start)?;
+            let deltas = compute_touched_tuple_deltas(
+                &before_facts,
+                &self.build.facts,
+                &summary.affected_predicates,
+            );
+            return Ok((summary, deltas));
         }
 
         let ivm_result = self.run_advance_ivm(&base_advance, &prepared, start)?;
-        self.commit_advance_state(base_advance.next_base, ivm_result, prepared.next_context)
+        let deltas = compute_ivm_tuple_deltas(
+            &self.build.facts,
+            &ivm_result.next_facts,
+            &ivm_result.relation_deltas,
+        );
+        let summary =
+            self.commit_advance_state(base_advance.next_base, ivm_result, prepared.next_context)?;
+        Ok((summary, deltas))
     }
 
     fn advance_egraph_session(
@@ -1519,6 +1571,93 @@ impl ReplSession {
             reused_predicates: ivm_result.reused_predicates,
         })
     }
+}
+
+/// Extract exact `O(Delta)` added and removed active tuples using only keys present in `relation_deltas`.
+fn compute_ivm_tuple_deltas(
+    before_facts: &std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<crate::engine::FactKey, crate::FactData>,
+    >,
+    after_facts: &std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<crate::engine::FactKey, crate::FactData>,
+    >,
+    relation_deltas: &std::collections::BTreeMap<
+        String,
+        crate::zset::EpistemicZSet<crate::engine::FactKey>,
+    >,
+) -> std::collections::BTreeMap<String, RelationTupleDelta> {
+    let mut out = std::collections::BTreeMap::new();
+    for (pred, zdelta) in relation_deltas {
+        if zdelta.is_empty() {
+            continue;
+        }
+        let before_rows = before_facts.get(pred);
+        let after_rows = after_facts.get(pred);
+        let mut tuple_delta = RelationTupleDelta::default();
+        for (terms, weight) in zdelta.iter() {
+            if weight.is_zero() {
+                continue;
+            }
+            let was_active = before_rows
+                .is_some_and(|rows| rows.get(terms).is_some_and(crate::FactData::is_active));
+            let is_active = after_rows
+                .is_some_and(|rows| rows.get(terms).is_some_and(crate::FactData::is_active));
+            if !was_active && is_active {
+                tuple_delta.added.push(terms.clone());
+            } else if was_active && !is_active {
+                tuple_delta.removed.push(terms.clone());
+            }
+        }
+        if !tuple_delta.added.is_empty() || !tuple_delta.removed.is_empty() {
+            out.insert(pred.clone(), tuple_delta);
+        }
+    }
+    out
+}
+
+fn compute_touched_tuple_deltas(
+    before_facts: &std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<crate::engine::FactKey, crate::FactData>,
+    >,
+    after_facts: &std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<crate::engine::FactKey, crate::FactData>,
+    >,
+    touched: &[String],
+) -> std::collections::BTreeMap<String, RelationTupleDelta> {
+    let mut out = std::collections::BTreeMap::new();
+    for pred in touched {
+        let before_rows = before_facts.get(pred);
+        let after_rows = after_facts.get(pred);
+        let mut tuple_delta = RelationTupleDelta::default();
+        if let Some(after) = after_rows {
+            for (terms, data) in after {
+                if data.is_active()
+                    && !before_rows
+                        .is_some_and(|rows| rows.get(terms).is_some_and(crate::FactData::is_active))
+                {
+                    tuple_delta.added.push(terms.clone());
+                }
+            }
+        }
+        if let Some(before) = before_rows {
+            for (terms, data) in before {
+                if data.is_active()
+                    && !after_rows
+                        .is_some_and(|rows| rows.get(terms).is_some_and(crate::FactData::is_active))
+                {
+                    tuple_delta.removed.push(terms.clone());
+                }
+            }
+        }
+        if !tuple_delta.added.is_empty() || !tuple_delta.removed.is_empty() {
+            out.insert(pred.clone(), tuple_delta);
+        }
+    }
+    out
 }
 
 fn build_session_context(

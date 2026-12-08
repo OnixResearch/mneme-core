@@ -92,6 +92,7 @@ pub mod maintained;
 pub mod repl;
 pub mod resolution;
 pub mod temporal;
+pub mod watch;
 pub mod zset;
 pub use egraph::{
     Action, AstSizeCost, CostModel, DEFAULT_MAX_EGRAPH_REBUILD_ROUNDS, DEFAULT_MAX_EGRAPH_UNIONS,
@@ -117,6 +118,14 @@ pub use maintained::{
 };
 pub use repl::{ReplLimits, ReplSession, ReplSessionRequest, ReplStepSummary};
 pub use temporal::{DEFAULT_MAX_INTERVALS_PER_FACT, FactValidity, IntervalSet};
+pub use watch::{
+    DEFAULT_MAX_DELTA_TUPLES_PER_NOTIFICATION, DEFAULT_MAX_FUEL_PER_STEP,
+    DEFAULT_MAX_PREDICATES_PER_WATCH, DEFAULT_MAX_ROWS_PER_WATCH, DEFAULT_MAX_RULES_PER_WATCH,
+    DEFAULT_MAX_SUBSCRIPTIONS_PER_SCOPE, DEFAULT_MAX_TOTAL_SUBSCRIPTIONS, MAX_WATCH_ID_BYTES,
+    MAX_WATCH_NAME_BYTES, WatchDelta, WatchError, WatchNotification, WatchRegistry,
+    WatchRegistryLimits, WatchService, WatchSubscription, WatchSubscriptionState,
+    conflict_watch_bundle, entity_touch_watch_bundle, playbook_invalidation_watch_bundle,
+};
 pub use zset::{
     BilinearJoin, EpistemicBilinearJoin, EpistemicCombineOp, EpistemicWeight, EpistemicZSet,
     IndexedEpistemicZSet, IndexedZSet, ZSet, delta_epistemic_join, delta_join,
