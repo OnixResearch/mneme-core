@@ -64,6 +64,18 @@ pub struct ExtractedClaim {
     pub uncertainty: Option<String>,
 }
 
+/// One non-executable procedural lesson grounded in an exact source span.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtractedProcedure {
+    pub item_id: String,
+    pub kind: crate::ProcedureKind,
+    pub content: String,
+    pub validator: String,
+    /// Byte offsets relative to `GeneratorInput::text`, not the whole source.
+    pub span: mneme_core::SourceSpan,
+    pub quote: String,
+}
+
 /// A host-only mapping from a model-visible opaque handle to a local entity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntityHandle {
@@ -77,6 +89,14 @@ pub struct EntityHandle {
 pub struct ExtractorAttempt {
     pub status: mneme_recall::inference::InvocationStatus,
     pub claims: Vec<ExtractedClaim>,
+    /// Grounded procedural suggestions; never executable by consolidation.
+    pub procedures: Vec<ExtractedProcedure>,
+    /// Deterministic content-free diagnostics for any rejected quote citations.
+    pub diagnostics: Vec<crate::spanpin::ExtractionDiagnostic>,
+    /// Extraction contract version (`mneme.extraction-contract.v1`) when CFG-pinned.
+    pub contract_version: Option<String>,
+    /// Canonical SHA-256 digest of the GBNF grammar enforced during extraction.
+    pub grammar_digest: Option<String>,
     /// Exact serialized worker request bytes when preparation succeeded.
     pub input_bytes: Option<usize>,
     pub elapsed: std::time::Duration,
@@ -260,19 +280,42 @@ pub fn generate_extracted_attempt(
     if !attempt.supervised_model {
         return Err("workspace model extraction requires a supervised model attempt".to_owned());
     }
+    let contract_version = attempt
+        .contract_version
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            "supervised model attempt is missing extraction contract version".to_owned()
+        })?;
+    let grammar_digest = attempt
+        .grammar_digest
+        .as_deref()
+        .filter(|value| value.starts_with("sha256:") && value.len() == 71)
+        .ok_or_else(|| "supervised model attempt is missing canonical grammar digest".to_owned())?;
     let proposal_limit = u64::try_from(job.limits.max_proposals)
         .map_err(|_| "job proposal limit is too large".to_owned())?;
-    let mut proposals = Vec::with_capacity(attempt.claims.len());
+    let mut proposals = Vec::with_capacity(
+        attempt
+            .claims
+            .len()
+            .saturating_add(attempt.procedures.len()),
+    );
     let mut ids = std::collections::BTreeSet::new();
     let context = SupervisedProposalContext {
         job,
         batch,
         input,
         attempt,
+        contract_version,
+        grammar_digest,
         proposal_limit,
     };
     for claim in &attempt.claims {
         let proposal = context.proposal(claim, proposals.len())?;
+        push_unique(&mut proposals, &mut ids, proposal)?;
+    }
+    for procedure in &attempt.procedures {
+        let proposal = context.procedure_proposal(procedure, proposals.len())?;
         push_unique(&mut proposals, &mut ids, proposal)?;
     }
     if declared.identity.trim().is_empty() {
@@ -286,6 +329,8 @@ struct SupervisedProposalContext<'a> {
     batch: &'a crate::InputBatch,
     input: &'a GeneratorInput,
     attempt: &'a ExtractorAttempt,
+    contract_version: &'a str,
+    grammar_digest: &'a str,
     proposal_limit: u64,
 }
 
@@ -318,13 +363,15 @@ impl SupervisedProposalContext<'_> {
                 stance: claim.stance,
                 valid_time: claim.valid_time,
                 uncertainty: claim.uncertainty.clone(),
-                extraction: Some(crate::ExtractionProvenance {
+                extraction: Some(Box::new(crate::ExtractionProvenance {
+                    contract_version: self.contract_version.to_owned(),
+                    grammar_digest: self.grammar_digest.to_owned(),
                     input_digest: self.attempt.input_digest.clone(),
                     configuration_digest: self.attempt.configuration_digest.clone(),
                     reported_model: self.attempt.reported_model.clone(),
                     elapsed_ns: crate::elapsed_ns_telemetry(self.attempt.elapsed),
                     usage: self.attempt.usage.clone(),
-                }),
+                })),
             }),
             premises: vec![premise(self.input, absolute_span(self.input, claim.span)?)],
             rationale: claim.uncertainty.as_ref().map_or_else(
@@ -335,6 +382,62 @@ impl SupervisedProposalContext<'_> {
             disposition: crate::ProposalDisposition::Pending,
         })
     }
+
+    fn procedure_proposal(
+        &self,
+        procedure: &ExtractedProcedure,
+        used_proposals: usize,
+    ) -> Result<crate::Proposal, String> {
+        validate_supervised_procedure(self.input, procedure)?;
+        if u64::try_from(used_proposals)
+            .ok()
+            .and_then(|used| mneme_kernel::budget::charge(used, 1, self.proposal_limit))
+            .is_none()
+        {
+            return Err("job proposal limit exceeded".to_owned());
+        }
+        Ok(crate::Proposal {
+            proposal_id: procedure_id(self.job, self.input.key, &procedure.item_id),
+            job_id: self.job.job_id.clone(),
+            recorded_at: self.job.recorded_at,
+            base_revision: self.job.base_revision,
+            scope: self.job.scope.clone(),
+            policy_version: self.job.policy_version.clone(),
+            eligibility_generation: self.batch.eligibility_generation,
+            operation: crate::ProposalOperation::Procedure(crate::ProcedureProposal {
+                kind: procedure.kind,
+                content: procedure.content.clone(),
+                validator: procedure.validator.clone(),
+            }),
+            premises: vec![premise(
+                self.input,
+                absolute_span(self.input, procedure.span)?,
+            )],
+            rationale: "model-extracted procedural lesson; requires separate procedural validation"
+                .to_owned(),
+            support: pending_support(),
+            disposition: crate::ProposalDisposition::Blocked {
+                reason: "requires separate procedural validation".to_owned(),
+            },
+        })
+    }
+}
+
+fn validate_supervised_procedure(
+    input: &GeneratorInput,
+    procedure: &ExtractedProcedure,
+) -> Result<(), String> {
+    if procedure.item_id.trim().is_empty()
+        || procedure.content.trim().is_empty()
+        || procedure.validator.trim().is_empty()
+    {
+        return Err("extractor returned an incomplete procedural lesson".to_owned());
+    }
+    validate_span(&input.text, procedure.span, "extractor procedure")?;
+    if !quote_matches(&input.text, procedure.span, &procedure.quote) {
+        return Err("extractor procedure quote does not match the cited source bytes".to_owned());
+    }
+    Ok(())
 }
 
 fn validate_supervised_claim(input: &GeneratorInput, claim: &ExtractedClaim) -> Result<(), String> {
@@ -406,6 +509,16 @@ fn claim_id(job: &crate::Job, key: crate::InputKey, claim: &str) -> String {
         key.record_id.to_hex(),
         key.revision_id.to_hex(),
         claim
+    )
+}
+
+fn procedure_id(job: &crate::Job, key: crate::InputKey, item: &str) -> String {
+    format!(
+        "{}-procedure-{}:{}:{}",
+        job.job_id,
+        key.record_id.to_hex(),
+        key.revision_id.to_hex(),
+        item
     )
 }
 
@@ -492,15 +605,28 @@ fn cited_extent(
 }
 
 fn validate_span(text: &str, span: mneme_core::SourceSpan, label: &str) -> Result<(), String> {
-    let end = usize::try_from(span.end())
-        .ok()
-        .and_then(|end| end.checked_add(1))
-        .filter(|end| *end <= text.len())
-        .ok_or_else(|| format!("{label} span is outside source bytes"))?;
+    let text_len =
+        u64::try_from(text.len()).map_err(|_| format!("{label} source text length overflows"))?;
+    let stop_u64 = span
+        .end()
+        .checked_add(1)
+        .ok_or_else(|| format!("{label} span end overflows"))?;
+    if !mneme_kernel::extent::span_in_text(span.start(), stop_u64, text_len) {
+        return Err(format!("{label} span is outside source bytes"));
+    }
     let start =
         usize::try_from(span.start()).map_err(|_| format!("{label} span start is too large"))?;
+    let end = usize::try_from(stop_u64).map_err(|_| format!("{label} span end is too large"))?;
     if end < start {
         return Err(format!("{label} span is inverted"));
+    }
+    let bytes = text.as_bytes();
+    if mneme_kernel::extent::floor_boundary(bytes, start) != start
+        || mneme_kernel::extent::floor_boundary(bytes, end) != end
+        || !text.is_char_boundary(start)
+        || !text.is_char_boundary(end)
+    {
+        return Err(format!("{label} span is not aligned to UTF-8 boundaries"));
     }
     Ok(())
 }
@@ -597,6 +723,10 @@ mod tests {
                 Ok(claims) => ExtractorAttempt {
                     status: mneme_recall::inference::InvocationStatus::Complete,
                     claims,
+                    procedures: Vec::new(),
+                    diagnostics: Vec::new(),
+                    contract_version: None,
+                    grammar_digest: None,
                     input_bytes: None,
                     elapsed: started.elapsed(),
                     usage: mneme_recall::inference::UsageTelemetry::Unavailable,
@@ -615,6 +745,10 @@ mod tests {
                         mneme_recall::inference::InvocationStatus::Failed
                     },
                     claims: Vec::new(),
+                    procedures: Vec::new(),
+                    diagnostics: Vec::new(),
+                    contract_version: None,
+                    grammar_digest: None,
                     input_bytes: None,
                     elapsed: started.elapsed(),
                     usage: mneme_recall::inference::UsageTelemetry::Unavailable,

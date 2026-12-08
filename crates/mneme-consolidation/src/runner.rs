@@ -74,6 +74,8 @@ pub struct ModelAttempt {
     pub input: crate::InputKey,
     pub input_digest: String,
     pub configuration_digest: String,
+    pub contract_version: Option<String>,
+    pub grammar_digest: Option<String>,
     pub input_bytes: u64,
     pub reserved_output_bytes: u64,
     pub reserved_wall_ms: u64,
@@ -84,6 +86,7 @@ pub struct ModelAttempt {
     pub reported_model: Option<String>,
     pub output_bytes: Option<u64>,
     pub observed_output_digest: Option<String>,
+    pub rejected_citations: u32,
     pub proposal_ids: Vec<String>,
 }
 
@@ -415,6 +418,8 @@ impl Executor {
             input: reservation.input,
             input_digest: reservation.input_digest.to_owned(),
             configuration_digest: reservation.configuration_digest.to_owned(),
+            contract_version: None,
+            grammar_digest: None,
             input_bytes: accounting.input_bytes,
             reserved_output_bytes: accounting.output_bytes,
             reserved_wall_ms: accounting.wall_ms,
@@ -425,6 +430,7 @@ impl Executor {
             reported_model: None,
             output_bytes: None,
             observed_output_digest: None,
+            rejected_citations: 0,
             proposal_ids: Vec::new(),
         });
         self.progress.model_calls_reserved = self.progress.model_calls_reserved.saturating_add(1);
@@ -540,6 +546,8 @@ impl Executor {
     ) -> Result<(), String> {
         let observed_elapsed_ns = self.progress.observed_elapsed_ns;
         let job_limit_ns = u128::from(self.job.limits.max_time_ms).saturating_mul(1_000_000);
+        let rejected_citations = u32::try_from(attempt.diagnostics.len())
+            .map_err(|_| "rejected citation diagnostic count exceeds u32".to_owned())?;
         let reservation = self.matching_model_reservation(input, attempt)?;
         let elapsed_ns = crate::elapsed_ns_telemetry(attempt.elapsed);
         let attempt_elapsed_ns = elapsed_ns;
@@ -552,6 +560,7 @@ impl Executor {
                 attempt,
                 mneme_recall::inference::InvocationStatus::Timeout,
                 attempt_elapsed_ns,
+                rejected_citations,
             );
             self.progress.observed_elapsed_ns = elapsed_ns;
             self.progress.status = crate::JobStatus::Timeout;
@@ -564,12 +573,19 @@ impl Executor {
                 attempt,
                 mneme_recall::inference::InvocationStatus::Timeout,
                 attempt_elapsed_ns,
+                rejected_citations,
             );
             self.progress.observed_elapsed_ns = elapsed_ns;
             self.progress.status = crate::JobStatus::Timeout;
             return Err("inference exceeded its durable wall-time reservation".to_owned());
         }
-        record_attempt_receipt(reservation, attempt, attempt.status, attempt_elapsed_ns);
+        record_attempt_receipt(
+            reservation,
+            attempt,
+            attempt.status,
+            attempt_elapsed_ns,
+            rejected_citations,
+        );
         self.progress.observed_elapsed_ns = elapsed_ns;
         self.progress.status = match attempt.status {
             mneme_recall::inference::InvocationStatus::Complete => crate::JobStatus::Partial,
@@ -787,9 +803,12 @@ fn record_attempt_receipt(
     attempt: &crate::proposals::ExtractorAttempt,
     status: mneme_recall::inference::InvocationStatus,
     elapsed_ns: u64,
+    rejected_citations: u32,
 ) {
     reservation.status = Some(status);
     reservation.phase = ModelAttemptPhase::Invoked;
+    reservation.contract_version = attempt.contract_version.clone();
+    reservation.grammar_digest = attempt.grammar_digest.clone();
     reservation.elapsed_ns = elapsed_ns;
     reservation.usage = attempt.usage.clone();
     reservation.reported_model = attempt.reported_model.clone();
@@ -797,6 +816,7 @@ fn record_attempt_receipt(
         .output_bytes
         .and_then(|bytes| u64::try_from(bytes).ok());
     reservation.observed_output_digest = attempt.observed_output_digest.clone();
+    reservation.rejected_citations = rejected_citations;
 }
 
 /// Validate that every persisted model reserve is in the pinned reviewed extent.
@@ -862,6 +882,10 @@ fn validate_model_attempts(progress: &JobProgress, job: &crate::Job) -> Result<(
 fn has_invalid_model_attempt_bounds(attempt: &ModelAttempt) -> bool {
     !is_sha256_digest(&attempt.input_digest)
         || !is_sha256_digest(&attempt.configuration_digest)
+        || attempt
+            .grammar_digest
+            .as_deref()
+            .is_some_and(|digest| !is_sha256_digest(digest))
         || attempt.input_bytes == 0
         || u64::try_from(mneme_recall::inference::MAX_INVOCATION_INPUT_BYTES)
             .is_ok_and(|maximum| attempt.input_bytes > maximum)
@@ -1033,6 +1057,10 @@ struct ModelAttemptSnapshot {
     input: ProgressKey,
     input_digest: String,
     configuration_digest: String,
+    #[serde(default)]
+    contract_version: Option<String>,
+    #[serde(default)]
+    grammar_digest: Option<String>,
     input_bytes: u64,
     reserved_output_bytes: u64,
     reserved_wall_ms: u64,
@@ -1046,6 +1074,8 @@ struct ModelAttemptSnapshot {
     reported_model: Option<String>,
     output_bytes: Option<u64>,
     observed_output_digest: Option<String>,
+    #[serde(default)]
+    rejected_citations: u32,
     proposal_ids: Vec<String>,
 }
 
@@ -1253,6 +1283,8 @@ impl ModelAttempt {
             },
             input_digest: self.input_digest.clone(),
             configuration_digest: self.configuration_digest.clone(),
+            contract_version: self.contract_version.clone(),
+            grammar_digest: self.grammar_digest.clone(),
             input_bytes: self.input_bytes,
             reserved_output_bytes: self.reserved_output_bytes,
             reserved_wall_ms: self.reserved_wall_ms,
@@ -1266,6 +1298,7 @@ impl ModelAttempt {
             reported_model: self.reported_model.clone(),
             output_bytes: self.output_bytes,
             observed_output_digest: self.observed_output_digest.clone(),
+            rejected_citations: self.rejected_citations,
             proposal_ids: self.proposal_ids.clone(),
         }
     }
@@ -1301,6 +1334,8 @@ impl ModelAttempt {
             },
             input_digest: snapshot.input_digest,
             configuration_digest: snapshot.configuration_digest,
+            contract_version: snapshot.contract_version,
+            grammar_digest: snapshot.grammar_digest,
             input_bytes: snapshot.input_bytes,
             reserved_output_bytes: snapshot.reserved_output_bytes,
             reserved_wall_ms: snapshot.reserved_wall_ms,
@@ -1315,6 +1350,7 @@ impl ModelAttempt {
             reported_model: snapshot.reported_model,
             output_bytes: snapshot.output_bytes,
             observed_output_digest: snapshot.observed_output_digest,
+            rejected_citations: snapshot.rejected_citations,
             proposal_ids: snapshot.proposal_ids,
         })
     }
@@ -1573,6 +1609,10 @@ mod tests {
         crate::proposals::ExtractorAttempt {
             status: mneme_recall::inference::InvocationStatus::Complete,
             claims: Vec::new(),
+            procedures: Vec::new(),
+            diagnostics: Vec::new(),
+            contract_version: Some(crate::contract::EXTRACTION_CONTRACT_VERSION.to_owned()),
+            grammar_digest: Some(crate::model_extractor::ModelExtractor::grammar_digest()),
             input_bytes: Some(128),
             elapsed: std::time::Duration::from_millis(1),
             usage: mneme_recall::inference::UsageTelemetry::Unavailable,

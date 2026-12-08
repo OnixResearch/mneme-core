@@ -10,12 +10,25 @@
 
 pub mod adapter;
 pub mod commands;
+pub mod contract;
 pub mod flow;
+pub mod spanpin;
 #[path = "extractor.rs"]
 mod supervised;
 #[allow(unknown_lints, path_segment_repetition)] // preserve the canonical public model-extractor contract path
 pub mod model_extractor {
-    pub use crate::supervised::{ModelExtractor, PreparedModelRequest};
+    pub use crate::contract::{
+        ContractBounds, EXTRACTION_CONTRACT_VERSION, ExtractedItemKind, ExtractionContract,
+        ModelExtractionPayload, PreferencePolarity, WireAssertion, WireEntity, WirePreference,
+        WireProcedure, WireRelation, WireTimeBounds, WireValidTime,
+    };
+    pub use crate::spanpin::{
+        BudgetDimension, ExtractionDiagnostic, PinnedSpan, QuoteContext, SpanPinBudget,
+        SpanPinDiagnostic, pin_quote_to_source, pin_quote_to_source_bytes,
+    };
+    pub use crate::supervised::{
+        ModelExtractor, ParsedExtraction, PreparedModelRequest, pin_payload_to_source,
+    };
 }
 pub mod proposals;
 pub mod recognition;
@@ -763,12 +776,14 @@ pub struct AssertionProposal {
     /// Explicit uncertainty preserved from model output, when supplied.
     pub uncertainty: Option<String>,
     /// Runtime and input provenance for supervised model extraction.
-    pub extraction: Option<ExtractionProvenance>,
+    pub extraction: Option<Box<ExtractionProvenance>>,
 }
 
 /// Content-free provenance for one model-produced claim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtractionProvenance {
+    pub contract_version: String,
+    pub grammar_digest: String,
     pub input_digest: String,
     pub configuration_digest: String,
     pub reported_model: Option<String>,
