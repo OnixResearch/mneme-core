@@ -1051,9 +1051,9 @@ impl super::Workspace {
         Self::update_source_index(transaction, prepared)?;
         let intent_ids = Self::insert_publication_intents(transaction, command, prepared)?;
         Self::insert_command_row(transaction, command, prepared)?;
-        if let Some(retention) = &command.retention {
+        if command.retention.is_some() {
             Self::insert_retention_commit(root, transaction, command, prepared)?;
-            super::planning::forget_source_facts(transaction, &retention.suppressions)?;
+            super::planning::scrub_forgotten_source_facts(transaction)?;
         }
         super::index::apply_commit(
             transaction,

@@ -179,6 +179,7 @@ impl super::Workspace {
                 upsert_portable_suppression(&transaction, row)?;
             }
             super::index::apply_suppressions(&transaction, &applied_suppressions)?;
+            super::planning::scrub_forgotten_source_facts(&transaction)?;
         }
         let has_punctured =
             apply_portable_key_punctures(&self.root, &transaction, &state.key_punctures)?;

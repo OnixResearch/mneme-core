@@ -86,30 +86,27 @@ pub(super) struct SourceColumns {
     pub(super) algorithm: Option<String>,
 }
 
-/// Drop the source facts of every revision a `Forgotten` suppression names, in
-/// the transaction that records the suppression, so a forgotten source's path,
-/// entity binding and digest never outlive the forget.
-pub(super) fn forget_source_facts(
+/// Drop the source facts of every revision a recorded `Forgotten` suppression
+/// covers, read from `retention_suppressions` itself, so a forgotten source's
+/// path, entity binding and digest never outlive the forget whichever path
+/// wrote the suppression.
+///
+/// Every transaction that writes suppressions calls this after writing them.
+/// An identity-level suppression stores an empty `target_revision` and covers
+/// every revision of its record; a revision-level one covers that revision.
+pub(super) fn scrub_forgotten_source_facts(
     transaction: &rusqlite::Transaction<'_>,
-    suppressions: &[crate::lifecycle::RetentionSuppression],
 ) -> crate::error::Result<()> {
-    let mut identity =
-        transaction.prepare_cached("DELETE FROM merkle_source_index WHERE record_id = ?1")?;
-    let mut revision = transaction.prepare_cached(
-        "DELETE FROM merkle_source_index WHERE record_id = ?1 AND revision_id = ?2",
+    transaction.execute(
+        "DELETE FROM merkle_source_index
+         WHERE EXISTS (
+             SELECT 1 FROM retention_suppressions s
+             WHERE s.mode = ?1
+               AND s.target_id = merkle_source_index.record_id
+               AND (length(s.target_revision) = 0
+                    OR s.target_revision = merkle_source_index.revision_id))",
+        rusqlite::params![crate::lifecycle::SuppressionMode::Forgotten.as_str()],
     )?;
-    for suppression in suppressions {
-        if suppression.mode != crate::lifecycle::SuppressionMode::Forgotten {
-            continue;
-        }
-        let target = suppression.target.as_bytes().as_slice();
-        match suppression.revision {
-            None => identity.execute(rusqlite::params![target])?,
-            Some(revision_id) => {
-                revision.execute(rusqlite::params![target, revision_id.as_bytes().as_slice()])?
-            }
-        };
-    }
     Ok(())
 }
 

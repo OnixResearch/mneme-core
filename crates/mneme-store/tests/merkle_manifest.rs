@@ -663,23 +663,13 @@ fn forgetting_a_source_drops_its_path_binding_and_digest_from_the_source_facts()
     let temp = tempfile::tempdir().expect("temp");
     let restored = tempfile::tempdir().expect("restored");
     let mut workspace = small_vault(temp.path());
-    let base = workspace.current_revision().expect("base");
-    workspace
-        .commit(common::record_command(
-            base,
-            &common::scope(),
-            "diagnosis",
-            vec![common::retained_source_record(
-                record,
-                mneme_core::RevisionId::from_bytes([0x5e; 16]),
-                &common::scope(),
-                BYTES,
-                Some(PATH),
-            )],
-            vec![common::source_blob(BYTES)],
-            Vec::new(),
-        ))
-        .expect("commit the source");
+    commit_source(
+        &mut workspace,
+        record,
+        mneme_core::RevisionId::from_bytes([0x5e; 16]),
+        BYTES,
+        PATH,
+    );
     assert_eq!(facts_naming(temp.path(), record, PATH, digest), 1);
     copy_tree(temp.path(), restored.path());
 
@@ -717,4 +707,193 @@ fn forgetting_a_source_drops_its_path_binding_and_digest_from_the_source_facts()
     );
     drop(copy);
     assert_eq!(source_index_issues(restored.path()), 0);
+}
+
+/// Commit one retained source revision binding `path` to `bytes`.
+fn commit_source(
+    workspace: &mut mneme_store::Workspace,
+    record: mneme_core::RecordId,
+    revision: mneme_core::RevisionId,
+    bytes: &[u8],
+    path: &str,
+) {
+    let base = workspace.current_revision().expect("base");
+    workspace
+        .commit(common::record_command(
+            base,
+            &common::scope(),
+            path,
+            vec![common::retained_source_record(
+                record,
+                revision,
+                &common::scope(),
+                bytes,
+                Some(path),
+            )],
+            vec![common::source_blob(bytes)],
+            Vec::new(),
+        ))
+        .expect("commit the source");
+}
+
+/// The source-fact rows of one exact source revision.
+fn revision_facts(
+    root: &std::path::Path,
+    record: mneme_core::RecordId,
+    revision: mneme_core::RevisionId,
+) -> i64 {
+    ledger(root)
+        .query_row(
+            "SELECT COUNT(*) FROM merkle_source_index
+             WHERE record_id = ?1 AND revision_id = ?2",
+            rusqlite::params![record.as_bytes().as_slice(), revision.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .expect("source rows")
+}
+
+/// Both verification modes report the workspace healthy.
+fn assert_healthy_in_both_modes(root: &std::path::Path) {
+    for mode in [
+        mneme_store::VerifyMode::Full,
+        mneme_store::VerifyMode::Quick,
+    ] {
+        let report = mneme_store::verify_workspace(root, mode).expect("verify runs");
+        assert!(report.is_healthy(), "{mode:?}: {:?}", report.issues);
+    }
+}
+
+#[test]
+fn a_peer_delivered_forget_drops_the_source_facts_without_a_following_commit() {
+    const PATH: &str = "medical/peer.adoc";
+    const BYTES: &[u8] = b"= Peer\n\nForgotten elsewhere.\n";
+    let record = mneme_core::RecordId::from_bytes([0x6d; 16]);
+    let revision = mneme_core::RevisionId::from_bytes([0x6e; 16]);
+    let temp = tempfile::tempdir().expect("temp");
+    let mut workspace = small_vault(temp.path());
+    commit_source(&mut workspace, record, revision, BYTES, PATH);
+    assert_eq!(revision_facts(temp.path(), record, revision), 1);
+    assert_healthy_in_both_modes(temp.path());
+
+    let generation = workspace
+        .eligibility_generation()
+        .expect("generation")
+        .saturating_add(1);
+    let delta = mneme_store::portability::PortableDelta {
+        scope: common::scope(),
+        remote_revision: workspace.current_revision().expect("head"),
+        remote_sequence: workspace.current_sequence().expect("sequence"),
+        revisions: Vec::new(),
+        blobs: Vec::new(),
+        retention: Some(mneme_store::portability::PortableRetentionState {
+            generation,
+            suppressions: vec![mneme_store::portability::PortableSuppression {
+                target: record,
+                revision: None,
+                target_kind: "source-revision".to_owned(),
+                mode: mneme_store::SuppressionMode::Forgotten,
+                content_digest: Some(mneme_core::ContentDigest::of_source_bytes(BYTES)),
+                generation,
+            }],
+            prunings: Vec::new(),
+            key_punctures: Vec::new(),
+        }),
+    };
+    let sequence = workspace.current_sequence().expect("sequence");
+    mneme_store::portability::ingest_delta(&delta, &mut workspace).expect("ingest the forget");
+    assert_eq!(
+        workspace.current_sequence().expect("sequence"),
+        sequence,
+        "the barrier arrives with no commit"
+    );
+    drop(workspace);
+    assert_eq!(
+        revision_facts(temp.path(), record, revision),
+        0,
+        "the peer-delivered forget drops the facts"
+    );
+    assert_healthy_in_both_modes(temp.path());
+}
+
+#[test]
+fn a_restored_pruning_decision_drops_the_pre_prune_source_facts() {
+    const PATH: &str = "plan/pruned.adoc";
+    const BYTES: &[u8] = b"= Plan\n\nPruned later.\n";
+    let record = mneme_core::RecordId::from_bytes([0x7d; 16]);
+    let first = mneme_core::RevisionId::from_bytes([0x7e; 16]);
+    let pruned = mneme_core::RevisionId::from_bytes([0x7f; 16]);
+    let temp = tempfile::tempdir().expect("temp");
+    let backup = tempfile::tempdir().expect("backup");
+    let mut workspace = small_vault(temp.path());
+    commit_source(&mut workspace, record, first, BYTES, PATH);
+    copy_tree(temp.path(), backup.path());
+
+    let base = workspace.current_revision().expect("base");
+    workspace
+        .commit(common::record_command(
+            base,
+            &common::scope(),
+            "prune",
+            vec![pruned_source_record(
+                record,
+                pruned,
+                first,
+                mneme_core::ContentDigest::of_source_bytes(BYTES),
+            )],
+            Vec::new(),
+            Vec::new(),
+        ))
+        .expect("prune the source");
+    let suppression = workspace
+        .export_suppression_ledger()
+        .expect("export the suppression ledger");
+    drop(workspace);
+
+    let mut copy = mneme_store::Workspace::open_restored(backup.path(), common::config(3_000))
+        .expect("open the pre-prune backup");
+    assert_eq!(revision_facts(backup.path(), record, first), 1);
+    copy.apply_restore_suppression_ledger(&suppression)
+        .expect("apply the ledger");
+    drop(copy);
+    assert_eq!(
+        revision_facts(backup.path(), record, first),
+        0,
+        "the pruning decision drops the pre-prune revision's facts"
+    );
+    assert_healthy_in_both_modes(backup.path());
+}
+
+/// A source revision whose bytes were pruned at `prior`.
+fn pruned_source_record(
+    record_id: mneme_core::RecordId,
+    revision_id: mneme_core::RevisionId,
+    predecessor: mneme_core::RevisionId,
+    prior: mneme_core::ContentDigest,
+) -> mneme_store::RecordDraft {
+    mneme_store::RecordDraft {
+        schema_version: 2,
+        kind: mneme_core::RecordKind::SourceRevision,
+        record_id,
+        revision_id,
+        predecessor: Some(predecessor),
+        scope: common::scope(),
+        payload: mneme_core::Payload::new([
+            (
+                mneme_core::Symbol::from("content"),
+                mneme_core::SourceContent::Unavailable {
+                    reason: "pruned by retention".to_owned(),
+                }
+                .to_value(),
+            ),
+            (
+                mneme_core::Symbol::from("acquisition"),
+                mneme_core::Value::symbol("authored"),
+            ),
+            (
+                mneme_core::Symbol::from("availability"),
+                mneme_core::Value::symbol("pruned"),
+            ),
+            (mneme_core::Symbol::from("content-digest"), prior.to_value()),
+        ]),
+    }
 }

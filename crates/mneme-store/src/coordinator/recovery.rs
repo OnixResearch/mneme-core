@@ -133,7 +133,9 @@ impl super::Workspace {
         let job_state =
             purge_restored_ledger(&transaction, &self.root, facts, &ledger, &application)?;
         super::index::apply_suppressions(&transaction, &ledger.suppressions)?;
-        super::planning::forget_source_facts(&transaction, &ledger.suppressions)?;
+        // After both the ledger's suppressions and the pruning decisions'
+        // revision suppressions were written by `purge_restored_ledger`.
+        super::planning::scrub_forgotten_source_facts(&transaction)?;
         transaction.execute(
             "UPDATE retention_operations SET state = ?1, updated_at_ns = ?2
              WHERE operation_id = ?3",
