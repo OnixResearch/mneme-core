@@ -1138,7 +1138,9 @@ fn load_record_facts(
         mneme_core::RecordKind::SourceRevision => load_source_fact(ctx, record, evaluation),
         mneme_core::RecordKind::Derivation => load_derivation_facts(ctx, record, evaluation),
         mneme_core::RecordKind::Episode => {
-            if let Some(terms) = crate::verdict::extract_terms(record) {
+            if !is_suppressed(ctx.view, record)
+                && let Some(terms) = crate::verdict::extract_terms(record)
+            {
                 add_canonical_pair(
                     ctx,
                     evaluation,

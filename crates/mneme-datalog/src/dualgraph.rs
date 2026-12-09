@@ -36,6 +36,15 @@ const ENTITY_ARITY: usize = 3;
 const RELATION_ARITY: usize = 3;
 const ASSERTION_ARITY: usize = 4;
 const VERDICT_ARITY: usize = 6;
+const UNARY_ARITY: usize = 1;
+const PAIR_ARITY: usize = 2;
+const ENTITY_PROJECTION_ARITY: usize = 3;
+
+const SEVERITY_COMPLETE: u8 = 0;
+const SEVERITY_PARTIAL: u8 = 1;
+const SEVERITY_TIMEOUT: u8 = 2;
+const SEVERITY_CANCELLED: u8 = 3;
+const SEVERITY_FAILED: u8 = 4;
 
 /// Canonical lowercase entity types for Dual-Graph assets.
 pub const ASSET_ENTITY_TYPES: &[&str] = &[
@@ -211,21 +220,18 @@ pub enum DualGraphError {
 /// control characters (including NUL, tabs, and newlines), and locators longer
 /// than [`MAX_ASSET_LOCATOR_BYTES`] bytes fail-closed.
 pub fn canonical_asset_key(kind: AssetKind, locator: &str) -> Result<String, DualGraphError> {
+    if locator.len() > MAX_ASSET_LOCATOR_BYTES as usize {
+        return Err(DualGraphError::LocatorTooLong {
+            max_bytes: MAX_ASSET_LOCATOR_BYTES,
+        });
+    }
     if locator.trim().is_empty() {
         return Err(DualGraphError::EmptyLocator);
     }
     if locator != locator.trim() {
         return Err(DualGraphError::UntrimmedLocator);
     }
-    if locator.len() > MAX_ASSET_LOCATOR_BYTES as usize {
-        return Err(DualGraphError::LocatorTooLong {
-            max_bytes: MAX_ASSET_LOCATOR_BYTES,
-        });
-    }
-    if locator
-        .chars()
-        .any(|ch| ch.is_ascii_control() || ch.is_control())
-    {
+    if locator.chars().any(char::is_control) {
         return Err(DualGraphError::ControlCharInLocator);
     }
     let kind_str = kind.as_str();
@@ -528,6 +534,11 @@ fn append_supersession_and_staleness_rules(rules: &mut Vec<crate::Rule>) {
                     crate::Term::var("AssertionId"),
                 ],
             )),
+            crate::Literal::Compare {
+                op: crate::CompareOp::Ne,
+                left: crate::Term::var("Replacement"),
+                right: crate::Term::var("Asset"),
+            },
         ],
     ));
 
@@ -672,54 +683,6 @@ fn append_goal_lineage_rules(rules: &mut Vec<crate::Rule>) {
         ],
     ));
 
-    // Bounded transitive step (inverse derived_from orientation):
-    // intent -> yields -> fact AND next_intent -> derived_from -> fact.
-    rules.push(crate::Rule::new(
-        "dual-graph-intent-derived-from-fact",
-        crate::Atom::new(
-            GOAL_INTENT_PREDICATE,
-            vec![crate::Term::var("Goal"), crate::Term::var("NextIntent")],
-        ),
-        vec![
-            crate::Literal::Positive(crate::Atom::new(
-                GOAL_INTENT_PREDICATE,
-                vec![crate::Term::var("Goal"), crate::Term::var("Intent")],
-            )),
-            crate::Literal::Positive(crate::Atom::new(
-                "relation",
-                vec![
-                    sym_const(YIELDS_RELATION),
-                    crate::Term::var("Intent"),
-                    crate::Term::var("Fact"),
-                ],
-            )),
-            crate::Literal::Positive(crate::Atom::new(
-                EXPLORATION_NODE_PREDICATE,
-                vec![
-                    crate::Term::var("Fact"),
-                    sym_const(ExplorationKind::Fact.as_str()),
-                    crate::Term::var("FactLabel"),
-                ],
-            )),
-            crate::Literal::Positive(crate::Atom::new(
-                "relation",
-                vec![
-                    sym_const(DERIVED_FROM_RELATION),
-                    crate::Term::var("NextIntent"),
-                    crate::Term::var("Fact"),
-                ],
-            )),
-            crate::Literal::Positive(crate::Atom::new(
-                EXPLORATION_NODE_PREDICATE,
-                vec![
-                    crate::Term::var("NextIntent"),
-                    sym_const(ExplorationKind::Intent.as_str()),
-                    crate::Term::var("NextIntentLabel"),
-                ],
-            )),
-        ],
-    ));
-
     // Proven goal: any reachable intent proves a live finding.
     rules.push(crate::Rule::new(
         "dual-graph-proven-goal",
@@ -845,6 +808,18 @@ pub fn evaluate_dual_graph_coverage_with_service(
 
 /// Evaluate standing Dual-Graph coverage queries directly over an already
 /// scope-filtered [`mneme_memory::View`] without workspace writes or caching.
+///
+/// # Preconditions
+///
+/// Callers MUST construct `view` with [`mneme_memory::View::with_retention`]
+/// (retaining `history`, `revision_sequences`, and active `suppressions`),
+/// narrow its snapshot to the operational projection via
+/// [`crate::filter_visible_snapshot`], and attach an [`mneme_memory::Access`]
+/// matching `access`. Unlike [`evaluate_dual_graph_coverage`] and
+/// [`evaluate_dual_graph_coverage_with_service`], in-view evaluation cannot
+/// verify live workspace `eligibility_generation` or overlay post-revision
+/// `current_sources`; passing a bare [`mneme_memory::View::new`] omits history
+/// and active suppressions.
 pub fn evaluate_dual_graph_coverage_in_view(
     view: &mneme_memory::View,
     scope: &mneme_core::ScopeId,
@@ -883,6 +858,16 @@ fn coverage_build_request(
     }
 }
 
+const fn status_severity(status: crate::ExecutionStatus) -> u8 {
+    match status {
+        crate::ExecutionStatus::Complete => SEVERITY_COMPLETE,
+        crate::ExecutionStatus::Partial => SEVERITY_PARTIAL,
+        crate::ExecutionStatus::Timeout => SEVERITY_TIMEOUT,
+        crate::ExecutionStatus::Cancelled => SEVERITY_CANCELLED,
+        crate::ExecutionStatus::Failed => SEVERITY_FAILED,
+    }
+}
+
 struct CompletenessTracker {
     status: crate::ExecutionStatus,
     is_complete: bool,
@@ -903,6 +888,12 @@ impl CompletenessTracker {
         }
     }
 
+    fn escalate(&mut self, candidate: crate::ExecutionStatus) {
+        if status_severity(candidate) > status_severity(self.status) {
+            self.status = candidate;
+        }
+    }
+
     fn observe_query(&mut self, result: &crate::QueryResult) {
         let coverage_complete = result
             .coverage
@@ -914,21 +905,18 @@ impl CompletenessTracker {
             && coverage_complete;
         if !query_complete {
             self.is_complete = false;
-            if self.status == crate::ExecutionStatus::Complete {
-                self.status = if result.status == crate::ExecutionStatus::Complete {
-                    crate::ExecutionStatus::Partial
-                } else {
-                    result.status
-                };
-            }
+            let degraded = if result.status == crate::ExecutionStatus::Complete {
+                crate::ExecutionStatus::Partial
+            } else {
+                result.status
+            };
+            self.escalate(degraded);
         }
     }
 
     fn observe_limit_exceeded(&mut self) {
         self.is_complete = false;
-        if self.status == crate::ExecutionStatus::Complete {
-            self.status = crate::ExecutionStatus::Timeout;
-        }
+        self.escalate(crate::ExecutionStatus::Timeout);
     }
 }
 
@@ -941,15 +929,28 @@ where
 {
     let mut tracker = CompletenessTracker::from_build(build);
 
-    let assets = query_unary_ids(&mut query_fn, ASSET_PREDICATE, &mut tracker)?;
-    let exploration_nodes =
-        query_unary_ids(&mut query_fn, EXPLORATION_NODE_PREDICATE, &mut tracker)?;
-    let anchors = query_pair_ids(&mut query_fn, ANCHORED_TO_PREDICATE, &mut tracker)?;
-    let covered_assets = query_unary_ids(&mut query_fn, COVERED_ASSET_PREDICATE, &mut tracker)?;
-    let uncovered_assets = query_unary_ids(&mut query_fn, UNCOVERED_ASSET_PREDICATE, &mut tracker)?;
-    let stale_findings = query_pair_ids(&mut query_fn, STALE_FINDING_PREDICATE, &mut tracker)?;
-    let proven_goals = query_unary_ids(&mut query_fn, PROVEN_GOAL_PREDICATE, &mut tracker)?;
-    let unproven_goals = query_unary_ids(&mut query_fn, UNPROVEN_GOAL_PREDICATE, &mut tracker)?;
+    let accepted_assets = query_accepted_assets(&mut query_fn, &mut tracker)?;
+    let (exploration_nodes, accepted_goals) =
+        query_accepted_exploration_nodes(&mut query_fn, &mut tracker)?;
+    let anchors = query_accepted_pair_ids(&mut query_fn, ANCHORED_TO_PREDICATE, &mut tracker)?;
+    let covered_assets =
+        query_accepted_unary_ids(&mut query_fn, COVERED_ASSET_PREDICATE, &mut tracker)?;
+    let uncovered_assets = query_negated_unary_ids(
+        &mut query_fn,
+        UNCOVERED_ASSET_PREDICATE,
+        &accepted_assets,
+        &mut tracker,
+    )?;
+    let stale_findings =
+        query_accepted_pair_ids(&mut query_fn, STALE_FINDING_PREDICATE, &mut tracker)?;
+    let proven_goals =
+        query_accepted_unary_ids(&mut query_fn, PROVEN_GOAL_PREDICATE, &mut tracker)?;
+    let unproven_goals = query_negated_unary_ids(
+        &mut query_fn,
+        UNPROVEN_GOAL_PREDICATE,
+        &accepted_goals,
+        &mut tracker,
+    )?;
 
     Ok(DualGraphCoverageReport {
         revision: build.context().served_revision,
@@ -957,7 +958,7 @@ where
         status: tracker.status,
         is_complete: tracker.is_complete,
         work: build.work(),
-        assets,
+        assets: accepted_assets.into_iter().collect(),
         exploration_nodes,
         anchors,
         covered_assets,
@@ -968,7 +969,113 @@ where
     })
 }
 
-fn query_unary_ids<F>(
+fn require_arity(
+    predicate: &str,
+    row: &crate::QueryRow,
+    expected: usize,
+) -> Result<(), crate::Error> {
+    if row.values.len() != expected {
+        return Err(crate::Error::Failed(format!(
+            "dual-graph predicate {predicate:?} returned row with arity {}, expected {expected}",
+            row.values.len()
+        )));
+    }
+    Ok(())
+}
+
+fn require_record_id(
+    predicate: &str,
+    row: &crate::QueryRow,
+    column: usize,
+) -> Result<mneme_core::RecordId, crate::Error> {
+    let value = row.values.get(column).ok_or_else(|| {
+        crate::Error::Failed(format!(
+            "dual-graph predicate {predicate:?} row missing column {column}"
+        ))
+    })?;
+    value_as_record_id(value).ok_or_else(|| {
+        crate::Error::Failed(format!(
+            "dual-graph predicate {predicate:?} column {column} is not a RecordId"
+        ))
+    })
+}
+
+fn query_accepted_assets<F>(
+    query_fn: &mut F,
+    tracker: &mut CompletenessTracker,
+) -> Result<std::collections::BTreeSet<mneme_core::RecordId>, crate::Error>
+where
+    F: FnMut(&str) -> Result<crate::QueryResult, crate::Error>,
+{
+    match query_fn(ASSET_PREDICATE) {
+        Ok(result) => {
+            tracker.observe_query(&result);
+            let mut ids = std::collections::BTreeSet::new();
+            for row in &result.rows {
+                require_arity(ASSET_PREDICATE, row, ENTITY_PROJECTION_ARITY)?;
+                let id = require_record_id(ASSET_PREDICATE, row, 0)?;
+                if row.epistemic == crate::EpistemicStatus::Accepted {
+                    ids.insert(id);
+                }
+            }
+            Ok(ids)
+        }
+        Err(crate::Error::LimitExceeded(_)) => {
+            tracker.observe_limit_exceeded();
+            Ok(std::collections::BTreeSet::new())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn query_accepted_exploration_nodes<F>(
+    query_fn: &mut F,
+    tracker: &mut CompletenessTracker,
+) -> Result<
+    (
+        Vec<mneme_core::RecordId>,
+        std::collections::BTreeSet<mneme_core::RecordId>,
+    ),
+    crate::Error,
+>
+where
+    F: FnMut(&str) -> Result<crate::QueryResult, crate::Error>,
+{
+    match query_fn(EXPLORATION_NODE_PREDICATE) {
+        Ok(result) => {
+            tracker.observe_query(&result);
+            let mut nodes = std::collections::BTreeSet::new();
+            let mut goals = std::collections::BTreeSet::new();
+            for row in &result.rows {
+                require_arity(EXPLORATION_NODE_PREDICATE, row, ENTITY_PROJECTION_ARITY)?;
+                let id = require_record_id(EXPLORATION_NODE_PREDICATE, row, 0)?;
+                let kind = row
+                    .values
+                    .get(1)
+                    .and_then(mneme_core::Value::as_symbol)
+                    .ok_or_else(|| {
+                        crate::Error::Failed(format!(
+                            "dual-graph predicate {EXPLORATION_NODE_PREDICATE:?} column 1 is not a Symbol"
+                        ))
+                    })?;
+                if row.epistemic == crate::EpistemicStatus::Accepted {
+                    nodes.insert(id);
+                    if kind.as_str() == ExplorationKind::Goal.as_str() {
+                        goals.insert(id);
+                    }
+                }
+            }
+            Ok((nodes.into_iter().collect(), goals))
+        }
+        Err(crate::Error::LimitExceeded(_)) => {
+            tracker.observe_limit_exceeded();
+            Ok((Vec::new(), std::collections::BTreeSet::new()))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn query_accepted_unary_ids<F>(
     query_fn: &mut F,
     predicate: &str,
     tracker: &mut CompletenessTracker,
@@ -981,7 +1088,9 @@ where
             tracker.observe_query(&result);
             let mut ids = std::collections::BTreeSet::new();
             for row in &result.rows {
-                if let Some(id) = row.values.first().and_then(value_as_record_id) {
+                require_arity(predicate, row, UNARY_ARITY)?;
+                let id = require_record_id(predicate, row, 0)?;
+                if row.epistemic == crate::EpistemicStatus::Accepted {
                     ids.insert(id);
                 }
             }
@@ -995,7 +1104,49 @@ where
     }
 }
 
-fn query_pair_ids<F>(
+/// Extract a stratified-negation predicate (`uncovered_asset` or `unproven_goal`).
+///
+/// Under Kleene negation (`¬Accepted = Rejected`, `¬Proposed = Proposed`), an
+/// `Accepted` domain entity whose only positive witness is `Proposed` derives
+/// the negated predicate with `EpistemicStatus::Proposed`, whereas a `Proposed`
+/// domain entity is absent from `accepted_domain`. Filtering `Proposed` rows
+/// through `accepted_domain` keeps the report strictly on the `Accepted`
+/// epistemic plane without promoting `Proposed` records or synthesizing rows
+/// outside the Datalog evaluation.
+fn query_negated_unary_ids<F>(
+    query_fn: &mut F,
+    predicate: &str,
+    accepted_domain: &std::collections::BTreeSet<mneme_core::RecordId>,
+    tracker: &mut CompletenessTracker,
+) -> Result<Vec<mneme_core::RecordId>, crate::Error>
+where
+    F: FnMut(&str) -> Result<crate::QueryResult, crate::Error>,
+{
+    match query_fn(predicate) {
+        Ok(result) => {
+            tracker.observe_query(&result);
+            let mut ids = std::collections::BTreeSet::new();
+            for row in &result.rows {
+                require_arity(predicate, row, UNARY_ARITY)?;
+                let id = require_record_id(predicate, row, 0)?;
+                if row.epistemic == crate::EpistemicStatus::Accepted
+                    || (row.epistemic == crate::EpistemicStatus::Proposed
+                        && accepted_domain.contains(&id))
+                {
+                    ids.insert(id);
+                }
+            }
+            Ok(ids.into_iter().collect())
+        }
+        Err(crate::Error::LimitExceeded(_)) => {
+            tracker.observe_limit_exceeded();
+            Ok(Vec::new())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn query_accepted_pair_ids<F>(
     query_fn: &mut F,
     predicate: &str,
     tracker: &mut CompletenessTracker,
@@ -1008,9 +1159,10 @@ where
             tracker.observe_query(&result);
             let mut pairs = std::collections::BTreeSet::new();
             for row in &result.rows {
-                let first = row.values.first().and_then(value_as_record_id);
-                let second = row.values.get(1).and_then(value_as_record_id);
-                if let (Some(left), Some(right)) = (first, second) {
+                require_arity(predicate, row, PAIR_ARITY)?;
+                let left = require_record_id(predicate, row, 0)?;
+                let right = require_record_id(predicate, row, 1)?;
+                if row.epistemic == crate::EpistemicStatus::Accepted {
                     pairs.insert((left, right));
                 }
             }
@@ -1026,4 +1178,53 @@ where
 
 fn value_as_record_id(value: &mneme_core::Value) -> Option<mneme_core::RecordId> {
     mneme_core::RecordId::from_value(value, &mneme_core::Path::root()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completeness_tracker_escalates_status_by_severity() {
+        let mut tracker = CompletenessTracker {
+            status: crate::ExecutionStatus::Complete,
+            is_complete: true,
+        };
+        tracker.escalate(crate::ExecutionStatus::Partial);
+        assert_eq!(tracker.status, crate::ExecutionStatus::Partial);
+
+        tracker.escalate(crate::ExecutionStatus::Timeout);
+        assert_eq!(tracker.status, crate::ExecutionStatus::Timeout);
+
+        // Lower severity must not downgrade an already escalated status.
+        tracker.escalate(crate::ExecutionStatus::Partial);
+        assert_eq!(tracker.status, crate::ExecutionStatus::Timeout);
+
+        tracker.escalate(crate::ExecutionStatus::Cancelled);
+        assert_eq!(tracker.status, crate::ExecutionStatus::Cancelled);
+
+        tracker.escalate(crate::ExecutionStatus::Failed);
+        assert_eq!(tracker.status, crate::ExecutionStatus::Failed);
+
+        tracker.escalate(crate::ExecutionStatus::Timeout);
+        assert_eq!(tracker.status, crate::ExecutionStatus::Failed);
+    }
+
+    #[test]
+    fn row_extraction_fails_closed_on_arity_mismatch_or_non_record_id() {
+        let bad_arity_row = crate::QueryRow {
+            values: vec![mneme_core::Value::string("only-one")],
+            supports: Vec::new(),
+            support_truncated: false,
+            epistemic: crate::EpistemicStatus::Accepted,
+        };
+        assert!(matches!(
+            require_arity(ANCHORED_TO_PREDICATE, &bad_arity_row, PAIR_ARITY),
+            Err(crate::Error::Failed(_))
+        ));
+        assert!(matches!(
+            require_record_id(COVERED_ASSET_PREDICATE, &bad_arity_row, 0),
+            Err(crate::Error::Failed(_))
+        ));
+    }
 }

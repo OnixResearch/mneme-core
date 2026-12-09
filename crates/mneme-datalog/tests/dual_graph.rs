@@ -38,13 +38,21 @@ fn rev(tag: u8, slot: u8, version: u8) -> mneme_core::RevisionId {
     mneme_core::RevisionId::from_bytes(bytes)
 }
 
-fn make_entity_draft(
+fn make_entity_draft_with_status(
     id: mneme_core::RecordId,
     rev_id: mneme_core::RevisionId,
     kind: &str,
     label: &str,
+    status: Option<&str>,
     scope: &mneme_core::ScopeId,
 ) -> mneme_store::RecordDraft {
+    let properties = match status {
+        Some(status_name) => mneme_core::Value::symbol_dictionary([(
+            mneme_core::Symbol::from("status"),
+            mneme_core::Value::symbol(status_name),
+        )]),
+        None => mneme_core::Value::dictionary([]),
+    };
     mneme_store::RecordDraft {
         schema_version: 1,
         kind: mneme_core::RecordKind::Entity,
@@ -61,20 +69,28 @@ fn make_entity_draft(
                 mneme_core::Symbol::from("label"),
                 mneme_core::Value::string(label),
             ),
-            (
-                mneme_core::Symbol::from("properties"),
-                mneme_core::Value::dictionary([]),
-            ),
+            (mneme_core::Symbol::from("properties"), properties),
         ]),
     }
 }
 
-fn make_relation_draft(
+fn make_entity_draft(
+    id: mneme_core::RecordId,
+    rev_id: mneme_core::RevisionId,
+    kind: &str,
+    label: &str,
+    scope: &mneme_core::ScopeId,
+) -> mneme_store::RecordDraft {
+    make_entity_draft_with_status(id, rev_id, kind, label, None, scope)
+}
+
+fn make_relation_draft_with_status(
     id: mneme_core::RecordId,
     rev_id: mneme_core::RevisionId,
     rel_type: &str,
     from: mneme_core::RecordId,
     to: mneme_core::RecordId,
+    status: Option<&str>,
     scope: &mneme_core::ScopeId,
 ) -> mneme_store::RecordDraft {
     let from_ref = mneme_core::Value::record_named(
@@ -85,6 +101,13 @@ fn make_relation_draft(
         "local-ref",
         vec![to.to_value(), mneme_core::Value::symbol("entity")],
     );
+    let properties = match status {
+        Some(status_name) => mneme_core::Value::symbol_dictionary([(
+            mneme_core::Symbol::from("status"),
+            mneme_core::Value::symbol(status_name),
+        )]),
+        None => mneme_core::Value::dictionary([]),
+    };
     mneme_store::RecordDraft {
         schema_version: 1,
         kind: mneme_core::RecordKind::Relation,
@@ -99,19 +122,28 @@ fn make_relation_draft(
             ),
             (mneme_core::Symbol::from("from"), from_ref),
             (mneme_core::Symbol::from("to"), to_ref),
-            (
-                mneme_core::Symbol::from("properties"),
-                mneme_core::Value::dictionary([]),
-            ),
+            (mneme_core::Symbol::from("properties"), properties),
         ]),
     }
 }
 
-fn make_verdict_episode_draft(
+fn make_relation_draft(
+    id: mneme_core::RecordId,
+    rev_id: mneme_core::RevisionId,
+    rel_type: &str,
+    from: mneme_core::RecordId,
+    to: mneme_core::RecordId,
+    scope: &mneme_core::ScopeId,
+) -> mneme_store::RecordDraft {
+    make_relation_draft_with_status(id, rev_id, rel_type, from, to, None, scope)
+}
+
+fn make_verdict_episode_draft_with_status(
     id: mneme_core::RecordId,
     rev_id: mneme_core::RevisionId,
     target_id: mneme_core::RecordId,
     outcome: &str,
+    status: Option<&str>,
     scope: &mneme_core::ScopeId,
 ) -> mneme_store::RecordDraft {
     let occurred =
@@ -130,6 +162,43 @@ fn make_verdict_episode_draft(
         eval_rev: "rev-dual-graph".to_owned(),
         receipt: None,
     };
+    let mut entries = vec![
+        (
+            mneme_core::Symbol::from("actor"),
+            mneme_core::Value::string(verdict.tool.clone()),
+        ),
+        (
+            mneme_core::Symbol::from("episode-type"),
+            mneme_core::Value::symbol("oracle_verdict"),
+        ),
+        (mneme_core::Symbol::from("occurred"), occurred),
+        (
+            mneme_core::Symbol::from("summary"),
+            mneme_core::Value::string(format!("{}: {}", verdict.tool, verdict.outcome)),
+        ),
+        (
+            mneme_core::Symbol::from("oracle-kind"),
+            mneme_core::Value::symbol(verdict.tool.clone()),
+        ),
+        (
+            mneme_core::Symbol::from("verdict"),
+            mneme_core::Value::symbol(verdict.outcome.clone()),
+        ),
+        (mneme_core::Symbol::from("target-entity"), target_ref),
+        (
+            mneme_core::Symbol::from("oracle-verdict"),
+            verdict.to_value(),
+        ),
+    ];
+    if let Some(status_name) = status {
+        entries.push((
+            mneme_core::Symbol::from("properties"),
+            mneme_core::Value::symbol_dictionary([(
+                mneme_core::Symbol::from("status"),
+                mneme_core::Value::symbol(status_name),
+            )]),
+        ));
+    }
     mneme_store::RecordDraft {
         schema_version: 2,
         kind: mneme_core::RecordKind::Episode,
@@ -137,35 +206,18 @@ fn make_verdict_episode_draft(
         revision_id: rev_id,
         predecessor: None,
         scope: scope.clone(),
-        payload: mneme_core::Payload::new([
-            (
-                mneme_core::Symbol::from("actor"),
-                mneme_core::Value::string(verdict.tool.clone()),
-            ),
-            (
-                mneme_core::Symbol::from("episode-type"),
-                mneme_core::Value::symbol("oracle_verdict"),
-            ),
-            (mneme_core::Symbol::from("occurred"), occurred),
-            (
-                mneme_core::Symbol::from("summary"),
-                mneme_core::Value::string(format!("{}: {}", verdict.tool, verdict.outcome)),
-            ),
-            (
-                mneme_core::Symbol::from("oracle-kind"),
-                mneme_core::Value::symbol(verdict.tool.clone()),
-            ),
-            (
-                mneme_core::Symbol::from("verdict"),
-                mneme_core::Value::symbol(verdict.outcome.clone()),
-            ),
-            (mneme_core::Symbol::from("target-entity"), target_ref),
-            (
-                mneme_core::Symbol::from("oracle-verdict"),
-                verdict.to_value(),
-            ),
-        ]),
+        payload: mneme_core::Payload::new(entries),
     }
+}
+
+fn make_verdict_episode_draft(
+    id: mneme_core::RecordId,
+    rev_id: mneme_core::RevisionId,
+    target_id: mneme_core::RecordId,
+    outcome: &str,
+    scope: &mneme_core::ScopeId,
+) -> mneme_store::RecordDraft {
+    make_verdict_episode_draft_with_status(id, rev_id, target_id, outcome, None, scope)
 }
 
 fn commit_records(
@@ -190,15 +242,21 @@ fn commit_records(
     Ok(receipt.revision)
 }
 
-fn forget_record(
+fn suppress_record(
     ws: &mut mneme_store::Workspace,
     scope: &mneme_core::ScopeId,
     key: &str,
     target: mneme_core::RecordId,
     target_kind: &str,
+    mode: mneme_store::SuppressionMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let base = ws.current_revision()?;
     let next_generation = ws.eligibility_generation()?.saturating_add(1);
+    let op_kind = if mode == mneme_store::SuppressionMode::Forgotten {
+        "forget"
+    } else {
+        "assertion-retraction"
+    };
     let _ = ws.commit(mneme_store::CommitCommand {
         base,
         actor: "dual-graph-test".to_owned(),
@@ -210,7 +268,7 @@ fn forget_record(
         import_candidates: Vec::new(),
         retention: Some(mneme_store::RetentionCommit {
             operation_id: format!("op-{key}"),
-            operation_kind: "forget".to_owned(),
+            operation_kind: op_kind.to_owned(),
             policy_version: "mneme-retention-policy/v1".to_owned(),
             selectors: vec![mneme_store::RetentionSelector {
                 ordinal: 0,
@@ -224,7 +282,7 @@ fn forget_record(
                 target,
                 revision: None,
                 target_kind: target_kind.to_owned(),
-                mode: mneme_store::SuppressionMode::Forgotten,
+                mode,
                 content_digest: None,
                 generation: next_generation,
             }],
@@ -233,6 +291,43 @@ fn forget_record(
         }),
     })?;
     Ok(())
+}
+
+fn forget_record(
+    ws: &mut mneme_store::Workspace,
+    scope: &mneme_core::ScopeId,
+    key: &str,
+    target: mneme_core::RecordId,
+    target_kind: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    suppress_record(
+        ws,
+        scope,
+        key,
+        target,
+        target_kind,
+        mneme_store::SuppressionMode::Forgotten,
+    )
+}
+
+fn build_retention_view(
+    ws: &mneme_store::Workspace,
+    revision: mneme_core::WorkspaceRevisionId,
+    scope: &mneme_core::ScopeId,
+    access: &mneme_memory::Access,
+) -> Result<mneme_memory::View, Box<dyn std::error::Error>> {
+    let raw_snapshot = ws.snapshot_at(revision, None)?;
+    let snapshot = mneme_datalog::filter_visible_snapshot(raw_snapshot, scope, access);
+    let loaded = mneme_memory::view_context(ws, &snapshot)?;
+    let suppressions = ws.active_suppressions()?;
+    Ok(mneme_memory::View::with_retention(
+        snapshot,
+        ws.root(),
+        loaded.history,
+        loaded.revision_sequences,
+        suppressions,
+    )
+    .with_access(access.clone()))
 }
 
 fn commit_accepted_superseded_by_assertion(
@@ -244,6 +339,7 @@ fn commit_accepted_superseded_by_assertion(
 ) -> Result<mneme_core::RecordId, Box<dyn std::error::Error>> {
     let source_id = rid(0x70, slot);
     let source_rev = rev(0x70, slot, 1);
+    let path_hint = format!("supersession-{slot}.txt");
     let (source_draft, blob) = mneme_memory::build_source(
         source_id,
         source_rev,
@@ -252,7 +348,7 @@ fn commit_accepted_superseded_by_assertion(
             media_type: "text/plain",
             bytes: b"asset superseded by newer revision",
             entity: Some(subject),
-            path_hint: Some("supersession.txt"),
+            path_hint: Some(&path_hint),
         },
     )?;
     let _ = commit_records(
@@ -456,6 +552,15 @@ fn canonical_asset_key_is_deterministic_domain_separated_and_fail_closed()
     let oversized = "a".repeat((mneme_datalog::MAX_ASSET_LOCATOR_BYTES as usize).saturating_add(1));
     assert_eq!(
         mneme_datalog::canonical_asset_key(mneme_datalog::AssetKind::Host, &oversized),
+        Err(mneme_datalog::DualGraphError::LocatorTooLong {
+            max_bytes: mneme_datalog::MAX_ASSET_LOCATOR_BYTES,
+        })
+    );
+    // Oversized whitespace-only input checks length before trimming.
+    let oversized_spaces =
+        " ".repeat((mneme_datalog::MAX_ASSET_LOCATOR_BYTES as usize).saturating_add(1));
+    assert_eq!(
+        mneme_datalog::canonical_asset_key(mneme_datalog::AssetKind::Host, &oversized_spaces),
         Err(mneme_datalog::DualGraphError::LocatorTooLong {
             max_bytes: mneme_datalog::MAX_ASSET_LOCATOR_BYTES,
         })
@@ -735,9 +840,9 @@ fn dual_graph_full_lineage_coverage_and_oracle_verdicts() -> Result<(), Box<dyn 
     assert_eq!(report.proven_goals, expected_proven);
     assert_eq!(report.unproven_goals, vec![goal2]);
 
-    // Evaluating directly against a filtered mneme_memory::View produces the exact same report.
-    let snapshot = mneme_datalog::filter_visible_snapshot(ws.snapshot()?, &scope, &access);
-    let view = mneme_memory::View::new(snapshot, ws.root()).with_access(access.clone());
+    // Evaluating directly against a retention-backed filtered mneme_memory::View produces
+    // the exact same report.
+    let view = build_retention_view(&ws, head_rev, &scope, &access)?;
     let view_report = mneme_datalog::evaluate_dual_graph_coverage_in_view(
         &view,
         &scope,
@@ -883,6 +988,8 @@ fn forgetting_and_supersession_soundness() -> Result<(), Box<dyn std::error::Err
     )?;
     let superseded_assertion_id =
         commit_accepted_superseded_by_assertion(&mut ws, &scope, 1, asset_d, asset_d_v2)?;
+    // Self-supersession assertion (`asset_a -> superseded_by -> asset_a`) must be ignored.
+    let _ = commit_accepted_superseded_by_assertion(&mut ws, &scope, 2, asset_a, asset_a)?;
 
     let after_supersede = mneme_datalog::evaluate_dual_graph_coverage(
         &mut ws,
@@ -898,6 +1005,18 @@ fn forgetting_and_supersession_soundness() -> Result<(), Box<dyn std::error::Err
     ];
     expected_stale.sort();
     assert_eq!(after_supersede.stale_findings, expected_stale);
+
+    // Retention-backed `evaluate_dual_graph_coverage_in_view` matches workspace evaluation,
+    // including accepted `superseded_by` assertions.
+    let supersede_rev = ws.current_revision()?;
+    let view_after_supersede = build_retention_view(&ws, supersede_rev, &scope, &access)?;
+    let in_view_supersede = mneme_datalog::evaluate_dual_graph_coverage_in_view(
+        &view_after_supersede,
+        &scope,
+        &access,
+        mneme_datalog::Limits::default(),
+    )?;
+    assert_eq!(in_view_supersede, after_supersede);
 
     // Historical evaluation at `rev_before_supersede` still sees zero stale findings.
     let historical = mneme_datalog::evaluate_dual_graph_coverage_at(
@@ -1185,7 +1304,7 @@ fn incomplete_extents_fail_closed_without_false_uncovered_or_unproven()
 }
 
 #[test]
-fn passing_outcome_pass_and_non_passing_outcomes_and_inverse_derived_from()
+fn passing_outcome_pass_non_passing_outcomes_and_directional_derived_from()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;
     let scope = project_scope("dual-graph-outcomes")?;
@@ -1195,11 +1314,12 @@ fn passing_outcome_pass_and_non_passing_outcomes_and_inverse_derived_from()
     let asset_pass = rid(0x17, 1);
     let asset_skipped = rid(0x17, 2);
     let asset_unverified = rid(0x17, 3);
-    let goal = rid(0x29, 1);
+    let goal_a = rid(0x29, 1);
+    let goal_b = rid(0x29, 2);
     let intent_a = rid(0x2a, 1);
-    let fact = rid(0x2b, 1);
+    let shared_fact = rid(0x2b, 1);
     let intent_b = rid(0x2a, 2);
-    let finding = rid(0x2c, 1);
+    let finding_b = rid(0x2c, 1);
 
     let _ = commit_records(
         &mut ws,
@@ -1221,11 +1341,12 @@ fn passing_outcome_pass_and_non_passing_outcomes_and_inverse_derived_from()
                 "host-unverified",
                 &scope,
             ),
-            make_entity_draft(goal, rev(0x29, 1, 1), "goal", "inverse goal", &scope),
+            make_entity_draft(goal_a, rev(0x29, 1, 1), "goal", "goal a", &scope),
+            make_entity_draft(goal_b, rev(0x29, 2, 1), "goal", "goal b", &scope),
             make_entity_draft(intent_a, rev(0x2a, 1, 1), "intent", "intent a", &scope),
-            make_entity_draft(fact, rev(0x2b, 1, 1), "fact", "fact a", &scope),
+            make_entity_draft(shared_fact, rev(0x2b, 1, 1), "fact", "shared fact", &scope),
             make_entity_draft(intent_b, rev(0x2a, 2, 1), "intent", "intent b", &scope),
-            make_entity_draft(finding, rev(0x2c, 1, 1), "finding", "finding b", &scope),
+            make_entity_draft(finding_b, rev(0x2c, 1, 1), "finding", "finding b", &scope),
             make_verdict_episode_draft(rid(0x42, 1), rev(0x42, 1, 1), asset_pass, "pass", &scope),
             make_verdict_episode_draft(
                 rid(0x42, 2),
@@ -1245,7 +1366,7 @@ fn passing_outcome_pass_and_non_passing_outcomes_and_inverse_derived_from()
                 rid(0x35, 1),
                 rev(0x35, 1, 1),
                 mneme_datalog::SPAWNS_RELATION,
-                goal,
+                goal_a,
                 intent_a,
                 &scope,
             ),
@@ -1254,24 +1375,33 @@ fn passing_outcome_pass_and_non_passing_outcomes_and_inverse_derived_from()
                 rev(0x35, 2, 1),
                 mneme_datalog::YIELDS_RELATION,
                 intent_a,
-                fact,
+                shared_fact,
                 &scope,
             ),
-            // Inverse derived_from orientation: intent_b -> derived_from -> fact
+            // Reverse orientation (`intent_b -> derived_from -> shared_fact`) must NOT bridge
+            // `goal_a` to `intent_b`'s proof across `shared_fact`.
             make_relation_draft(
                 rid(0x35, 3),
                 rev(0x35, 3, 1),
                 mneme_datalog::DERIVED_FROM_RELATION,
                 intent_b,
-                fact,
+                shared_fact,
                 &scope,
             ),
             make_relation_draft(
                 rid(0x35, 4),
                 rev(0x35, 4, 1),
+                mneme_datalog::SPAWNS_RELATION,
+                goal_b,
+                intent_b,
+                &scope,
+            ),
+            make_relation_draft(
+                rid(0x35, 5),
+                rev(0x35, 5, 1),
                 mneme_datalog::PROVES_RELATION,
                 intent_b,
-                finding,
+                finding_b,
                 &scope,
             ),
         ],
@@ -1289,12 +1419,12 @@ fn passing_outcome_pass_and_non_passing_outcomes_and_inverse_derived_from()
     let mut expected_uncovered = vec![asset_skipped, asset_unverified];
     expected_uncovered.sort();
     assert_eq!(report.uncovered_assets, expected_uncovered);
-    assert_eq!(report.proven_goals, vec![goal]);
-    assert!(report.unproven_goals.is_empty());
+    assert_eq!(report.proven_goals, vec![goal_b]);
+    assert_eq!(report.unproven_goals, vec![goal_a]);
 
     // View evaluator rejects mismatched caller access fail-closed.
-    let snapshot = mneme_datalog::filter_visible_snapshot(ws.snapshot()?, &scope, &access);
-    let view = mneme_memory::View::new(snapshot, ws.root()).with_access(access);
+    let head_rev = ws.current_revision()?;
+    let view = build_retention_view(&ws, head_rev, &scope, &access)?;
     let other_scope = project_scope("other-scope")?;
     let wrong_access = mneme_memory::Access::scopes([other_scope]);
     let mismatch = mneme_datalog::evaluate_dual_graph_coverage_in_view(
@@ -1307,5 +1437,401 @@ fn passing_outcome_pass_and_non_passing_outcomes_and_inverse_derived_from()
         mismatch,
         Err(mneme_datalog::Error::InvalidQuery(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn proposed_and_rejected_records_never_promote_and_preserve_exact_partitions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let scope = project_scope("dual-graph-epistemic")?;
+    let mut ws = mneme_store::Workspace::create(temp.path(), fixed_config())?;
+    let access = mneme_memory::Access::scopes([scope.clone()]);
+
+    let asset_acc_covered = rid(0x50, 1);
+    let asset_prop_intent_only = rid(0x50, 2);
+    let asset_prop_verdict_only = rid(0x50, 3);
+    let asset_rej_verdict_only = rid(0x50, 4);
+    let asset_proposed_entity = rid(0x50, 5);
+    let asset_rejected_entity = rid(0x50, 6);
+    let asset_replacement = rid(0x50, 7);
+
+    let goal_acc_proven = rid(0x51, 1);
+    let goal_prop_proof_only = rid(0x51, 2);
+    let goal_proposed_entity = rid(0x51, 3);
+
+    let intent_acc = rid(0x52, 1);
+    let intent_prop = rid(0x52, 2);
+    let finding_acc = rid(0x53, 1);
+    let finding_prop = rid(0x53, 2);
+
+    let _ = commit_records(
+        &mut ws,
+        &scope,
+        "seed-epistemic",
+        vec![
+            make_entity_draft(
+                asset_acc_covered,
+                rev(0x50, 1, 1),
+                "module",
+                "acc-covered",
+                &scope,
+            ),
+            make_entity_draft(
+                asset_prop_intent_only,
+                rev(0x50, 2, 1),
+                "module",
+                "prop-intent-only",
+                &scope,
+            ),
+            make_entity_draft(
+                asset_prop_verdict_only,
+                rev(0x50, 3, 1),
+                "module",
+                "prop-verdict-only",
+                &scope,
+            ),
+            make_entity_draft(
+                asset_rej_verdict_only,
+                rev(0x50, 4, 1),
+                "module",
+                "rej-verdict-only",
+                &scope,
+            ),
+            make_entity_draft_with_status(
+                asset_proposed_entity,
+                rev(0x50, 5, 1),
+                "module",
+                "proposed-asset",
+                Some("proposed"),
+                &scope,
+            ),
+            make_entity_draft_with_status(
+                asset_rejected_entity,
+                rev(0x50, 6, 1),
+                "module",
+                "rejected-asset",
+                Some("rejected"),
+                &scope,
+            ),
+            make_entity_draft(
+                asset_replacement,
+                rev(0x50, 7, 1),
+                "module",
+                "replacement",
+                &scope,
+            ),
+            make_entity_draft(
+                goal_acc_proven,
+                rev(0x51, 1, 1),
+                "goal",
+                "acc-proven",
+                &scope,
+            ),
+            make_entity_draft(
+                goal_prop_proof_only,
+                rev(0x51, 2, 1),
+                "goal",
+                "prop-proof-only",
+                &scope,
+            ),
+            make_entity_draft_with_status(
+                goal_proposed_entity,
+                rev(0x51, 3, 1),
+                "goal",
+                "proposed-goal",
+                Some("proposed"),
+                &scope,
+            ),
+            make_entity_draft(intent_acc, rev(0x52, 1, 1), "intent", "acc-intent", &scope),
+            make_entity_draft_with_status(
+                intent_prop,
+                rev(0x52, 2, 1),
+                "intent",
+                "prop-intent",
+                Some("proposed"),
+                &scope,
+            ),
+            make_entity_draft(
+                finding_acc,
+                rev(0x53, 1, 1),
+                "finding",
+                "acc-finding",
+                &scope,
+            ),
+            make_entity_draft_with_status(
+                finding_prop,
+                rev(0x53, 2, 1),
+                "finding",
+                "prop-finding",
+                Some("proposed"),
+                &scope,
+            ),
+            // Accepted coverage and accepted proof chain.
+            make_relation_draft(
+                rid(0x54, 1),
+                rev(0x54, 1, 1),
+                mneme_datalog::SPAWNS_RELATION,
+                goal_acc_proven,
+                intent_acc,
+                &scope,
+            ),
+            make_relation_draft(
+                rid(0x54, 2),
+                rev(0x54, 2, 1),
+                mneme_datalog::PROVES_RELATION,
+                intent_acc,
+                finding_acc,
+                &scope,
+            ),
+            make_relation_draft(
+                rid(0x54, 3),
+                rev(0x54, 3, 1),
+                mneme_datalog::ANCHORED_TO_RELATION,
+                finding_acc,
+                asset_acc_covered,
+                &scope,
+            ),
+            // Proposed intent anchored to an Accepted asset must NOT cover it.
+            make_relation_draft(
+                rid(0x54, 4),
+                rev(0x54, 4, 1),
+                mneme_datalog::ANCHORED_TO_RELATION,
+                intent_prop,
+                asset_prop_intent_only,
+                &scope,
+            ),
+            // Accepted goal with ONLY a Proposed proof chain must remain unproven.
+            make_relation_draft(
+                rid(0x54, 5),
+                rev(0x54, 5, 1),
+                mneme_datalog::SPAWNS_RELATION,
+                goal_prop_proof_only,
+                intent_prop,
+                &scope,
+            ),
+            make_relation_draft(
+                rid(0x54, 6),
+                rev(0x54, 6, 1),
+                mneme_datalog::PROVES_RELATION,
+                intent_prop,
+                finding_prop,
+                &scope,
+            ),
+            // Proposed supersession must NOT mark `finding_acc` stale.
+            make_relation_draft_with_status(
+                rid(0x54, 7),
+                rev(0x54, 7, 1),
+                mneme_datalog::SUPERSEDES_ASSET_RELATION,
+                asset_replacement,
+                asset_acc_covered,
+                Some("proposed"),
+                &scope,
+            ),
+            // Proposed and Rejected oracle verdicts must NOT cover assets.
+            make_verdict_episode_draft_with_status(
+                rid(0x55, 1),
+                rev(0x55, 1, 1),
+                asset_prop_verdict_only,
+                "verified",
+                Some("proposed"),
+                &scope,
+            ),
+            make_verdict_episode_draft_with_status(
+                rid(0x55, 2),
+                rev(0x55, 2, 1),
+                asset_rej_verdict_only,
+                "verified",
+                Some("rejected"),
+                &scope,
+            ),
+        ],
+        Vec::new(),
+    )?;
+
+    let report = mneme_datalog::evaluate_dual_graph_coverage(
+        &mut ws,
+        &scope,
+        &access,
+        mneme_datalog::Limits::default(),
+    )?;
+    assert!(report.is_complete);
+
+    let mut expected_assets = vec![
+        asset_acc_covered,
+        asset_prop_intent_only,
+        asset_prop_verdict_only,
+        asset_rej_verdict_only,
+        asset_replacement,
+    ];
+    expected_assets.sort();
+    assert_eq!(report.assets, expected_assets);
+    assert!(!report.assets.contains(&asset_proposed_entity));
+    assert!(!report.assets.contains(&asset_rejected_entity));
+
+    assert_eq!(report.covered_assets, vec![asset_acc_covered]);
+    let mut expected_uncovered = vec![
+        asset_prop_intent_only,
+        asset_prop_verdict_only,
+        asset_rej_verdict_only,
+        asset_replacement,
+    ];
+    expected_uncovered.sort();
+    assert_eq!(report.uncovered_assets, expected_uncovered);
+
+    // Exact asset partition: covered ∩ uncovered == ∅ and covered ∪ uncovered == assets.
+    let covered_set: std::collections::BTreeSet<_> =
+        report.covered_assets.iter().copied().collect();
+    let uncovered_set: std::collections::BTreeSet<_> =
+        report.uncovered_assets.iter().copied().collect();
+    let assets_set: std::collections::BTreeSet<_> = report.assets.iter().copied().collect();
+    assert!(covered_set.is_disjoint(&uncovered_set));
+    let union_assets: std::collections::BTreeSet<_> =
+        covered_set.union(&uncovered_set).copied().collect();
+    assert_eq!(union_assets, assets_set);
+
+    // Exact goal partition: proven ∩ unproven == ∅ and proven ∪ unproven == accepted goals.
+    assert_eq!(report.proven_goals, vec![goal_acc_proven]);
+    assert_eq!(report.unproven_goals, vec![goal_prop_proof_only]);
+    assert!(!report.exploration_nodes.contains(&goal_proposed_entity));
+    assert!(!report.proven_goals.contains(&goal_proposed_entity));
+    assert!(!report.unproven_goals.contains(&goal_proposed_entity));
+
+    // Proposed supersession never produces a stale finding.
+    assert!(report.stale_findings.is_empty());
+    Ok(())
+}
+
+#[test]
+fn suppressed_withdrawn_and_historical_forgotten_verdicts_never_cover_assets()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let scope = project_scope("dual-graph-verdict-suppression")?;
+    let mut ws = mneme_store::Workspace::create(temp.path(), fixed_config())?;
+    let access = mneme_memory::Access::scopes([scope.clone()]);
+
+    let asset_withdrawn = rid(0x60, 1);
+    let asset_forgotten = rid(0x60, 2);
+    let verdict_withdrawn = rid(0x61, 1);
+    let verdict_forgotten = rid(0x61, 2);
+
+    let pre_suppress_rev = commit_records(
+        &mut ws,
+        &scope,
+        "seed-verdicts",
+        vec![
+            make_entity_draft(
+                asset_withdrawn,
+                rev(0x60, 1, 1),
+                "service",
+                "svc-withdrawn",
+                &scope,
+            ),
+            make_entity_draft(
+                asset_forgotten,
+                rev(0x60, 2, 1),
+                "service",
+                "svc-forgotten",
+                &scope,
+            ),
+            make_verdict_episode_draft(
+                verdict_withdrawn,
+                rev(0x61, 1, 1),
+                asset_withdrawn,
+                "verified",
+                &scope,
+            ),
+            make_verdict_episode_draft(
+                verdict_forgotten,
+                rev(0x61, 2, 1),
+                asset_forgotten,
+                "passed",
+                &scope,
+            ),
+        ],
+        Vec::new(),
+    )?;
+
+    let before = mneme_datalog::evaluate_dual_graph_coverage(
+        &mut ws,
+        &scope,
+        &access,
+        mneme_datalog::Limits::default(),
+    )?;
+    assert!(before.is_complete);
+    let mut both = vec![asset_withdrawn, asset_forgotten];
+    both.sort();
+    assert_eq!(before.covered_assets, both);
+    assert!(before.uncovered_assets.is_empty());
+
+    // Withdraw `verdict_withdrawn` and forget `verdict_forgotten`.
+    suppress_record(
+        &mut ws,
+        &scope,
+        "withdraw-verdict",
+        verdict_withdrawn,
+        "episode",
+        mneme_store::SuppressionMode::Withdrawn,
+    )?;
+    forget_record(
+        &mut ws,
+        &scope,
+        "forget-verdict",
+        verdict_forgotten,
+        "episode",
+    )?;
+
+    // At HEAD: neither asset is covered and neither verdict is projected into `verdict/6`.
+    let at_head = mneme_datalog::evaluate_dual_graph_coverage(
+        &mut ws,
+        &scope,
+        &access,
+        mneme_datalog::Limits::default(),
+    )?;
+    assert!(at_head.is_complete);
+    assert!(at_head.covered_assets.is_empty());
+    assert_eq!(at_head.uncovered_assets, both);
+
+    // At the historical pre-suppression revision: active suppressions still block both
+    // `Withdrawn` and `Forgotten` verdict episodes from emitting `verdict/6`.
+    let at_historical = mneme_datalog::evaluate_dual_graph_coverage_at(
+        &mut ws,
+        pre_suppress_rev,
+        &scope,
+        &access,
+        mneme_datalog::Limits::default(),
+    )?;
+    assert!(at_historical.is_complete);
+    assert_eq!(at_historical.revision, pre_suppress_rev);
+    assert!(at_historical.covered_assets.is_empty());
+    assert_eq!(at_historical.uncovered_assets, both);
+
+    // Direct `verdict/6` query confirms zero rows emitted for suppressed episodes.
+    let mut service = mneme_datalog::Service::new(&mut ws);
+    let build = service.build(mneme_datalog::BuildRequest {
+        actor: "dual-graph-test".to_owned(),
+        scope: scope.clone(),
+        revision: pre_suppress_rev,
+        bundle: mneme_datalog::dual_graph_coverage_bundle(),
+        limits: mneme_datalog::Limits::default(),
+        publish: false,
+        incomplete_extents: std::collections::BTreeSet::new(),
+        cancellation: None,
+        access: access.clone(),
+        at: None,
+    })?;
+    let verdicts = service.query_build(&build, mneme_datalog::Query::all("verdict", 16))?;
+    assert!(verdicts.rows.is_empty());
+
+    // Retention-backed `evaluate_dual_graph_coverage_in_view` at the historical revision
+    // also respects active suppressions and never resurrects either verdict.
+    let historical_view = build_retention_view(&ws, pre_suppress_rev, &scope, &access)?;
+    let in_view_historical = mneme_datalog::evaluate_dual_graph_coverage_in_view(
+        &historical_view,
+        &scope,
+        &access,
+        mneme_datalog::Limits::default(),
+    )?;
+    assert_eq!(in_view_historical, at_historical);
     Ok(())
 }
