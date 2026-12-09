@@ -3991,6 +3991,13 @@ fn apply_monotone_base_deltas<'a>(
             if inserted.steps > 0 && !evaluation.budget.charge(inserted.steps) {
                 return (evaluation, initial_delta, is_proposed_demoted);
             }
+            if inserted.did_merge_existing {
+                // Canonicalizing this base delta collided with an existing canonical
+                // base row and changed its merged provenance/validity/epistemic state.
+                // Recomputing via the exact e-graph path prevents stale premise
+                // snapshots and duplicate derived supports on downstream rows.
+                is_proposed_demoted = true;
+            }
             evaluation.budget.support_truncated |= inserted.is_truncated;
             initial_delta
                 .entry(predicate.clone())
@@ -4024,6 +4031,7 @@ struct CanonicalInsertOutput {
     inserted_row: Option<(crate::engine::FactKey, crate::FactData)>,
     steps: u64,
     is_truncated: bool,
+    did_merge_existing: bool,
 }
 
 fn into_canonicalized_row(
@@ -4050,6 +4058,7 @@ fn into_canonicalized_row(
                 inserted_row: None,
                 steps: 0,
                 is_truncated: false,
+                did_merge_existing: true,
             };
         };
         store.rows.insert(canon_key.clone(), merged.clone());
@@ -4058,6 +4067,7 @@ fn into_canonicalized_row(
             inserted_row: Some((canon_key, merged)),
             steps,
             is_truncated,
+            did_merge_existing: true,
         }
     } else {
         store.rows.insert(canon_key.clone(), data.clone());
@@ -4066,6 +4076,7 @@ fn into_canonicalized_row(
             inserted_row: Some((canon_key, data)),
             steps: 0,
             is_truncated: false,
+            did_merge_existing: false,
         }
     }
 }
