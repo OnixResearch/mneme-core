@@ -801,7 +801,15 @@ impl<'w> Service<'w> {
             progress.add_graph_ppr(index.as_ref(), &pinned.view, request, query_plan, budget)?;
         }
         if is_structured_requested {
-            self.add_structured_mode(request, served_revision, progress);
+            self.add_structured_mode(StructuredModeContext {
+                index: index.as_ref(),
+                view: &pinned.view,
+                request,
+                query_plan,
+                served_revision,
+                budget,
+                progress,
+            })?;
         }
         Ok(())
     }
@@ -1230,12 +1238,16 @@ impl<'w> Service<'w> {
         }
     }
 
-    fn add_structured_mode(
-        &mut self,
-        request: &crate::model::Request,
-        served_revision: mneme_core::WorkspaceRevisionId,
-        progress: &mut Progress,
-    ) {
+    fn add_structured_mode(&mut self, context: StructuredModeContext<'_>) -> AttemptResult<()> {
+        let StructuredModeContext {
+            index,
+            view,
+            request,
+            query_plan,
+            served_revision,
+            budget,
+            progress,
+        } = context;
         match request.structured.as_ref() {
             None => {
                 progress.mode_reports.push(crate::model::ModeReport {
@@ -1258,6 +1270,7 @@ impl<'w> Service<'w> {
                     crate::model::Execution::Partial,
                     "structured mode unavailable",
                 );
+                Ok(())
             }
             Some(structured) => {
                 let build = mneme_datalog::Service::new(self.workspace).build(
@@ -1279,18 +1292,27 @@ impl<'w> Service<'w> {
                     },
                 );
                 match build {
-                    Err(error) => progress.structured_build_failed(
-                        request,
-                        served_revision,
-                        structured,
-                        error,
-                    ),
+                    Err(error) => {
+                        progress.structured_build_failed(
+                            request,
+                            served_revision,
+                            structured,
+                            error,
+                        );
+                        Ok(())
+                    }
                     Ok(build) => self.add_structured_query(
-                        request,
-                        served_revision,
+                        StructuredModeContext {
+                            index,
+                            view,
+                            request,
+                            query_plan,
+                            served_revision,
+                            budget,
+                            progress,
+                        },
                         structured,
                         &build,
-                        progress,
                     ),
                 }
             }
@@ -1299,18 +1321,68 @@ impl<'w> Service<'w> {
 
     fn add_structured_query(
         &mut self,
-        request: &crate::model::Request,
-        served_revision: mneme_core::WorkspaceRevisionId,
+        context: StructuredModeContext<'_>,
         structured: &crate::model::StructuredRequest,
         build: &mneme_datalog::Build,
-        progress: &mut Progress,
-    ) {
+    ) -> AttemptResult<()> {
+        let StructuredModeContext {
+            index,
+            view,
+            request,
+            query_plan,
+            served_revision,
+            budget,
+            progress,
+        } = context;
         let mut query = structured.query.clone();
         query.cancellation = request.cancellation.clone();
         let rows = mneme_datalog::Service::new(self.workspace).query_build(build, query);
         match rows {
-            Err(error) => progress.structured_query_failed(request, served_revision, build, error),
-            Ok(rows) => progress.add_structured_rows(request, served_revision, build, rows),
+            Err(error) => {
+                progress.structured_query_failed(request, served_revision, build, error);
+                Ok(())
+            }
+            Ok(rows) if structured.hydrate_citable => {
+                let nearest_rows = if structured.bundle.id == crate::expansion::PROFILE_ID
+                    && !rows.truncated
+                    && build.row_count("nearest") > 0
+                {
+                    let mut nearest_query =
+                        mneme_datalog::Query::all("nearest", structured.query.limit);
+                    nearest_query.cancellation = request.cancellation.clone();
+                    match mneme_datalog::Service::new(self.workspace)
+                        .query_build(build, nearest_query)
+                    {
+                        Ok(nearest) => Some(nearest),
+                        Err(error) => {
+                            progress.structured_query_failed(
+                                request,
+                                served_revision,
+                                build,
+                                error,
+                            );
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    None
+                };
+                progress.add_hydrated_structured_rows(HydratedStructuredContext {
+                    index,
+                    view,
+                    request,
+                    query_plan,
+                    served_revision,
+                    build,
+                    rows,
+                    nearest_rows,
+                    budget,
+                })
+            }
+            Ok(rows) => {
+                progress.add_structured_rows(request, served_revision, build, rows);
+                Ok(())
+            }
         }
     }
 
@@ -1467,18 +1539,42 @@ struct ModeRunContext<'a> {
     progress: &'a mut Progress,
 }
 
+struct StructuredModeContext<'a> {
+    index: Option<&'a crate::model::CachedIndex>,
+    view: &'a mneme_memory::View,
+    request: &'a crate::model::Request,
+    query_plan: &'a QueryPlanContext<'a>,
+    served_revision: mneme_core::WorkspaceRevisionId,
+    budget: &'a mut WorkBudget,
+    progress: &'a mut Progress,
+}
+
+struct HydratedStructuredContext<'a> {
+    index: Option<&'a crate::model::CachedIndex>,
+    view: &'a mneme_memory::View,
+    request: &'a crate::model::Request,
+    query_plan: &'a QueryPlanContext<'a>,
+    served_revision: mneme_core::WorkspaceRevisionId,
+    build: &'a mneme_datalog::Build,
+    rows: mneme_datalog::QueryResult,
+    nearest_rows: Option<mneme_datalog::QueryResult>,
+    budget: &'a mut WorkBudget,
+}
+
 struct Modes {
     fallback_lexical: bool,
     use_lexical: bool,
     use_vector: bool,
     use_semantic: bool,
     use_graph_ppr: bool,
+    use_hydrated_structured: bool,
 }
 
 impl Modes {
     const fn needs_index(&self) -> bool {
         let has_text_index = self.use_lexical || self.use_vector;
-        let has_model_or_graph = self.use_semantic || self.use_graph_ppr;
+        let has_model_or_graph =
+            self.use_semantic || self.use_graph_ppr || self.use_hydrated_structured;
         has_text_index || has_model_or_graph
     }
 }
@@ -1496,6 +1592,11 @@ fn modes(
     let is_vector_used = request.modes.contains(&crate::model::Mode::Vector);
     let is_semantic_used = request.modes.contains(&crate::model::Mode::Semantic);
     let is_graph_ppr_used = request.modes.contains(&crate::model::Mode::GraphPpr);
+    let is_hydrated_structured = is_requested_structured
+        && request
+            .structured
+            .as_ref()
+            .is_some_and(|structured| structured.hydrate_citable);
     if is_semantic_used && request.semantic.is_none() && !request.allow_fallback {
         return Err(crate::failure::QueryError::ModeUnavailable {
             mode: crate::model::Mode::Semantic.name().to_owned(),
@@ -1508,6 +1609,7 @@ fn modes(
         use_vector: is_vector_used,
         use_semantic: is_semantic_used,
         use_graph_ppr: is_graph_ppr_used,
+        use_hydrated_structured: is_hydrated_structured,
     };
     if !built.needs_index() && request.structured.is_none() {
         return Err(crate::failure::QueryError::ModeUnavailable {
@@ -1818,15 +1920,30 @@ impl Progress {
         let candidate_count = output.ranking.len();
         self.ranking
             .push((crate::model::Mode::GraphPpr, output.ranking));
+        let (status, coverage, reason) = if output.truncated {
+            let detail = "graph-ppr hit max_pushes bound before convergence";
+            self.limit(crate::model::Execution::Partial, detail);
+            (
+                crate::model::ModeStatus::Partial,
+                crate::model::IndexCoverage::incomplete(
+                    index.coverage.documents_indexed,
+                    index.coverage.documents_skipped,
+                    detail,
+                ),
+                Some(detail.to_owned()),
+            )
+        } else {
+            (crate::model::ModeStatus::Used, index.coverage.clone(), None)
+        };
         self.mode_reports.push(crate::model::ModeReport {
             mode: crate::model::Mode::GraphPpr,
-            status: crate::model::ModeStatus::Used,
+            status,
             index_version: Some(crate::ppr::GRAPH_INDEX_VERSION.to_owned()),
             revision: Some(index.revision),
-            coverage: index.coverage.clone(),
+            coverage,
             candidates: candidate_count,
             relation_exhaustive: None,
-            reason: None,
+            reason,
             structured_work: Some(output.work),
             semantic_observation: None,
         });
@@ -1966,6 +2083,174 @@ impl Progress {
             semantic_observation: None,
         });
     }
+
+    fn add_hydrated_structured_rows(
+        &mut self,
+        context: HydratedStructuredContext<'_>,
+    ) -> AttemptResult<()> {
+        let HydratedStructuredContext {
+            index,
+            view,
+            request,
+            query_plan,
+            served_revision,
+            build,
+            rows,
+            nearest_rows,
+            budget,
+        } = context;
+        let index = index.ok_or_else(|| {
+            crate::failure::QueryError::InvalidRequest(
+                "hydrated structured index was not built".to_owned(),
+            )
+        })?;
+        let hydrated_ranking =
+            crate::expansion::hydrate::hydrate_rows(crate::expansion::hydrate::HydrateInputs {
+                index,
+                view,
+                request,
+                query_plan,
+                rows: &rows,
+                nearest_rows: nearest_rows.as_ref(),
+                budget,
+            })?;
+        for (id, score) in &hydrated_ranking {
+            budget.charge(1)?;
+            let Some(document) = index.document(id) else {
+                continue;
+            };
+            add_candidate(
+                &mut self.candidates,
+                candidate_from_document(document),
+                crate::model::Mode::Structured,
+                *score,
+                id,
+            );
+        }
+        let candidate_count = hydrated_ranking.len();
+        self.ranking
+            .push((crate::model::Mode::Structured, hydrated_ranking));
+        let dl_coverage = structured_coverage(build, &rows);
+        let nearest_incomplete_reason = nearest_rows.as_ref().and_then(|nearest| {
+            if nearest.truncated {
+                Some("structured nearest expansion hit its row cap".to_owned())
+            } else if nearest.status != mneme_datalog::ExecutionStatus::Complete {
+                Some(format!(
+                    "structured nearest expansion finished with {:?}",
+                    nearest.status
+                ))
+            } else {
+                None
+            }
+        });
+        let mut status = structured_mode_status(rows.status);
+        if let Some(nearest) = &nearest_rows {
+            let nearest_status = structured_mode_status(nearest.status);
+            if mode_status_severity(nearest_status) > mode_status_severity(status) {
+                status = nearest_status;
+            }
+        }
+        let is_datalog_incomplete =
+            rows.truncated || nearest_incomplete_reason.is_some() || !dl_coverage.complete;
+        if status == crate::model::ModeStatus::Used && is_datalog_incomplete {
+            status = crate::model::ModeStatus::Partial;
+        }
+        let coverage = combine_hydrated_coverage(
+            &dl_coverage,
+            nearest_incomplete_reason.as_deref(),
+            &index.coverage,
+            candidate_count,
+        );
+        match status {
+            crate::model::ModeStatus::Used => {}
+            crate::model::ModeStatus::Partial => self.limit(
+                crate::model::Execution::Partial,
+                coverage
+                    .reason
+                    .as_deref()
+                    .unwrap_or("structured mode reported incomplete declared coverage"),
+            ),
+            crate::model::ModeStatus::TimedOut => self.limit(
+                crate::model::Execution::Timeout,
+                "structured mode timed out",
+            ),
+            crate::model::ModeStatus::Omitted => self.limit(
+                crate::model::Execution::Cancelled,
+                "structured mode was cancelled",
+            ),
+            crate::model::ModeStatus::Unavailable => self.limit(
+                failure_execution(request.allow_partial),
+                "structured mode was unavailable",
+            ),
+            crate::model::ModeStatus::Failed => self.limit(
+                failure_execution(request.allow_partial),
+                "structured mode failed",
+            ),
+        }
+        let reason = rows
+            .reason
+            .clone()
+            .or_else(|| nearest_incomplete_reason.clone())
+            .or_else(|| {
+                (!dl_coverage.complete)
+                    .then(|| dl_coverage.reason.clone())
+                    .flatten()
+            });
+        self.mode_reports.push(crate::model::ModeReport {
+            mode: crate::model::Mode::Structured,
+            status,
+            index_version: Some(datalog_version(build)),
+            revision: Some(served_revision),
+            coverage,
+            candidates: candidate_count,
+            relation_exhaustive: None,
+            reason,
+            structured_work: Some(build.work()),
+            semantic_observation: None,
+        });
+        Ok(())
+    }
+}
+
+const fn mode_status_severity(status: crate::model::ModeStatus) -> u8 {
+    match status {
+        crate::model::ModeStatus::Used => 0,
+        crate::model::ModeStatus::Partial => 1,
+        crate::model::ModeStatus::TimedOut => 2,
+        crate::model::ModeStatus::Unavailable => 3,
+        crate::model::ModeStatus::Failed => 4,
+        crate::model::ModeStatus::Omitted => 5,
+    }
+}
+
+fn combine_hydrated_coverage(
+    datalog: &crate::model::IndexCoverage,
+    nearest_reason: Option<&str>,
+    index: &crate::model::IndexCoverage,
+    candidates: usize,
+) -> crate::model::IndexCoverage {
+    if datalog.complete && nearest_reason.is_none() && index.complete {
+        return crate::model::IndexCoverage::complete(candidates);
+    }
+    let mut reasons = Vec::new();
+    if let Some(reason) = &datalog.reason {
+        reasons.push(reason.clone());
+    }
+    if let Some(reason) = nearest_reason {
+        reasons.push(reason.to_owned());
+    }
+    if let Some(reason) = &index.reason {
+        reasons.push(reason.clone());
+    }
+    crate::model::IndexCoverage::incomplete(
+        candidates,
+        index.documents_skipped,
+        if reasons.is_empty() {
+            "hydrated structured coverage is incomplete".to_owned()
+        } else {
+            reasons.join("; ")
+        },
+    )
 }
 
 fn structured_candidate(
@@ -2238,6 +2523,17 @@ fn validate(request: &crate::model::Request) -> crate::failure::Result<()> {
         return Err(crate::failure::QueryError::InvalidRequest(
             "a structured request requires the structured mode".to_owned(),
         ));
+    }
+    if let Some(structured) = &request.structured
+        && structured.hydrate_citable
+        && (structured.bundle.id != crate::expansion::PROFILE_ID
+            || structured.query.predicate != crate::expansion::OUTPUT_PREDICATE)
+    {
+        return Err(crate::failure::QueryError::InvalidRequest(format!(
+            "hydrated structured recall requires expansion bundle {:?} querying {:?}",
+            crate::expansion::PROFILE_ID,
+            crate::expansion::OUTPUT_PREDICATE
+        )));
     }
     if request.max_items == 0 {
         return Err(crate::failure::QueryError::InvalidRequest(

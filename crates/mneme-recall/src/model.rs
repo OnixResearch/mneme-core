@@ -63,6 +63,10 @@ pub struct StructuredRequest {
     pub limits: mneme_datalog::Limits,
     /// Explicitly incomplete inputs, such as a prior top-k candidate set.
     pub incomplete_extents: std::collections::BTreeSet<String>,
+    /// When `true`, hydrate reached entities and assertions into ranked citable
+    /// `Claim` and pinned `SourceExcerpt` candidates instead of emitting raw
+    /// `StructuredRow` entries.
+    pub hydrate_citable: bool,
 }
 
 /// Opt-in Conformal Risk Control threshold filtering over pre-RRF normalized scores.
