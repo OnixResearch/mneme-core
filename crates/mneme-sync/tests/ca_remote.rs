@@ -460,10 +460,26 @@ mod mock_s3 {
                 );
             }
             let prefix = params.get("prefix").cloned().unwrap_or_default();
-            let start_idx = params
-                .get("continuation-token")
-                .and_then(|tok| tok.parse::<usize>().ok())
-                .unwrap_or(0);
+            let start_idx = match params.get("continuation-token") {
+                None => 0_usize,
+                Some(tok) => {
+                    let Some(idx_str) = tok.strip_prefix("tok&lt;") else {
+                        return (
+                            STATUS_BAD_REQUEST,
+                            "text/plain",
+                            b"corrupted continuation token (XML double-unescape bug)".to_vec(),
+                        );
+                    };
+                    let Ok(parsed) = idx_str.parse::<usize>() else {
+                        return (
+                            STATUS_BAD_REQUEST,
+                            "text/plain",
+                            b"invalid continuation token".to_vec(),
+                        );
+                    };
+                    parsed
+                }
+            };
             let matching: Vec<String> = guard
                 .objects
                 .keys()
@@ -486,7 +502,7 @@ mod mock_s3 {
             ));
             if is_truncated {
                 xml.push_str(&format!(
-                    "<NextContinuationToken>{end_idx}</NextContinuationToken>"
+                    "<NextContinuationToken>tok&amp;lt;{end_idx}</NextContinuationToken>"
                 ));
             }
             for key in page_keys {
@@ -516,6 +532,13 @@ mod mock_s3 {
             },
             "PUT" => {
                 guard.put_requests = guard.put_requests.saturating_add(1);
+                if !request.headers.contains_key("content-length") {
+                    return (
+                        STATUS_BAD_REQUEST,
+                        "text/plain",
+                        b"missing Content-Length on PUT".to_vec(),
+                    );
+                }
                 if request.headers.get("if-none-match").map(String::as_str) != Some("*") {
                     return (
                         STATUS_BAD_REQUEST,
@@ -1371,6 +1394,451 @@ async fn negative_security_untrusted_signer_s3_endpoints_redaction_and_size_limi
     assert!(tampered_manifest.verify(&rogue_trusted).is_ok());
     tampered_manifest.issued_at_unix_secs = tampered_manifest.issued_at_unix_secs.saturating_add(1);
     assert!(tampered_manifest.verify(&rogue_trusted).is_err());
+
+    mock.shutdown().await;
+}
+
+#[cfg(feature = "s3")]
+#[tokio::test]
+async fn untrusted_manifest_in_bucket_does_not_dos_restore_while_explicit_request_fails_closed() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let source_root = temp.path().join("source");
+    let restore_ok_root = temp.path().join("restored-ok");
+    let restore_fail_root = temp.path().join("restored-fail");
+
+    let (mut source_ws, vault_id) = create_base_workspace(&source_root);
+    let sensitive_id = mneme_core::RecordId::from_bytes([0x51; 16]);
+    let sensitive_rev = mneme_core::RevisionId::from_bytes([0x52; 16]);
+    let sensitive_digest = commit_source_note(
+        &mut source_ws,
+        "audit-sensitive",
+        sensitive_id,
+        sensitive_rev,
+        "notes/audit-secret.adoc",
+        "text/asciidoc",
+        b"= Audit Secret\n\nDo not resurrect.\n".to_vec(),
+    );
+
+    let trusted_key = secret_key(KEY_SEED_PRIMARY);
+    let rogue_key = secret_key(KEY_SEED_ROGUE);
+    let mut trusted = std::collections::BTreeSet::new();
+    trusted.insert(trusted_key.public());
+    let transform = mneme_sync::BlobTransformConfig::encrypted(test_encryption_key());
+
+    let mock = mock_s3::MockS3Server::start(ONE_PER_PAGE).await;
+    let s3_remote = mock.client(None);
+
+    // Inject an S3 directory-marker object to verify list_manifests skips it cleanly.
+    mock.inject_raw_object(format!("manifests/{vault_id}/"), Vec::new());
+
+    // Push trusted S1.
+    let s1 = mneme_sync::push_workspace_archive(
+        &s3_remote,
+        &mneme_sync::ArchivePushRequest {
+            workspace: &source_ws,
+            vault_id: &vault_id,
+            scope: &scope(),
+            signing_key: &trusted_key,
+            issued_at_unix_secs: TEST_ISSUED_SECS,
+            transform: &transform,
+        },
+    )
+    .await
+    .expect("push trusted S1");
+
+    // Forget sensitive note and push trusted S2.
+    let base = source_ws.current_revision().expect("head");
+    let next_gen = source_ws.eligibility_generation().expect("gen") + 1;
+    let _forget = source_ws
+        .commit(mneme_store::CommitCommand {
+            base,
+            actor: "ca-remote-test".to_owned(),
+            scope: scope(),
+            idempotency_key: "audit-forget".to_owned(),
+            records: Vec::new(),
+            source_blobs: Vec::new(),
+            publications: Vec::new(),
+            import_candidates: Vec::new(),
+            retention: Some(mneme_store::RetentionCommit {
+                operation_id: "op-audit-forget".to_owned(),
+                operation_kind: "forget".to_owned(),
+                policy_version: "1".to_owned(),
+                selectors: Vec::new(),
+                suppressions: vec![mneme_store::RetentionSuppression {
+                    operation_id: "op-audit-forget".to_owned(),
+                    target: sensitive_id,
+                    revision: None,
+                    target_kind: "source-revision".to_owned(),
+                    mode: mneme_store::SuppressionMode::Forgotten,
+                    content_digest: Some(sensitive_digest),
+                    generation: next_gen,
+                }],
+                locations: Vec::new(),
+                retained_metadata: Vec::new(),
+            }),
+        })
+        .expect("commit forget");
+
+    let _s2 = mneme_sync::push_workspace_archive(
+        &s3_remote,
+        &mneme_sync::ArchivePushRequest {
+            workspace: &source_ws,
+            vault_id: &vault_id,
+            scope: &scope(),
+            signing_key: &trusted_key,
+            issued_at_unix_secs: TEST_ISSUED_SECS + 10,
+            transform: &transform,
+        },
+    )
+    .await
+    .expect("push trusted S2");
+
+    // Inject an untrusted rogue manifest at a newer synthetic revision into the same bucket.
+    let mut rogue_manifest = s1.manifest.clone();
+    rogue_manifest.sequence = 99;
+    rogue_manifest.revision = mneme_core::WorkspaceRevisionId::from_bytes([0xee; 16]);
+    rogue_manifest.sign(&rogue_key).expect("sign rogue");
+    let rogue_key_path = rogue_manifest.object_key().expect("rogue key");
+    let rogue_bytes = serde_json::to_vec(&rogue_manifest).expect("encode rogue");
+    mock.inject_raw_object(rogue_key_path.clone(), rogue_bytes);
+
+    // Restoring trusted S1 MUST succeed (skipping rogue manifest) while still enforcing S2's barrier!
+    let restored = mneme_sync::restore_workspace_archive(
+        &s3_remote,
+        &mneme_sync::ArchiveRestoreRequest {
+            vault_id: &vault_id,
+            manifest_key: Some(&s1.manifest_key),
+            destination: &restore_ok_root,
+            trusted_signers: &trusted,
+            transform: &transform,
+            workspace_config: config_factory(),
+            max_blob_bytes: TEST_MAX_BLOB_BYTES,
+        },
+    )
+    .await
+    .expect("restore trusted S1 despite untrusted manifest in bucket");
+    assert!(restored.verify_report.is_healthy());
+    assert_eq!(restored.suppression_ledgers_scanned, 2);
+    assert!(restored.effective_eligibility_generation >= 2);
+    assert!(mneme_store::payload::read(&restore_ok_root, sensitive_digest).is_err());
+
+    // Explicitly requesting the untrusted manifest MUST fail closed and leave destination absent!
+    let explicit_rogue = mneme_sync::restore_workspace_archive(
+        &s3_remote,
+        &mneme_sync::ArchiveRestoreRequest {
+            vault_id: &vault_id,
+            manifest_key: Some(&rogue_key_path),
+            destination: &restore_fail_root,
+            trusted_signers: &trusted,
+            transform: &transform,
+            workspace_config: config_factory(),
+            max_blob_bytes: TEST_MAX_BLOB_BYTES,
+        },
+    )
+    .await;
+    assert!(matches!(
+        explicit_rogue,
+        Err(mneme_sync::Failure::UnauthorizedPeer(_))
+    ));
+    assert!(!restore_fail_root.exists());
+
+    mock.shutdown().await;
+}
+
+#[cfg(feature = "iroh-blobs-remote")]
+#[tokio::test]
+async fn iroh_blobs_remote_enforces_allowlist_persists_manifests_and_deduplicates_encrypted_puts() {
+    use mneme_sync::CaRemote;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let manifest_dir = temp.path().join("persisted-manifests");
+    let vault_id = "vault-iroh-persist";
+    let plaintext = b"Encrypted write-once idempotency test payload.\n";
+    let digest = mneme_core::ContentDigest::of_source_bytes(plaintext);
+    let enc_cfg = mneme_sync::BlobTransformConfig::encrypted(test_encryption_key());
+
+    // 1. Encrypted write-once put_blob with fresh random nonces must return AlreadyPresent on 2nd call.
+    let store1 = mneme_sync::DiskBlobStore::new().expect("store1");
+    let remote1 =
+        mneme_sync::IrohBlobsRemote::with_manifest_dir(store1, manifest_dir.clone()).expect("r1");
+    let ct1 = mneme_sync::encode_remote_blob(vault_id, &digest, "text/plain", plaintext, &enc_cfg)
+        .expect("ct1");
+    let ct2 = mneme_sync::encode_remote_blob(vault_id, &digest, "text/plain", plaintext, &enc_cfg)
+        .expect("ct2");
+    assert_ne!(ct1, ct2);
+    let disp1 = remote1.put_blob(&digest, &ct1).await.expect("put ct1");
+    assert_eq!(disp1, mneme_sync::PutBlobDisposition::Uploaded);
+    let disp2 = remote1.put_blob(&digest, &ct2).await.expect("put ct2");
+    assert_eq!(disp2, mneme_sync::PutBlobDisposition::AlreadyPresent);
+    let stored = remote1
+        .get_blob(&digest, TEST_MAX_BLOB_BYTES)
+        .await
+        .expect("get ct");
+    assert_eq!(stored, ct1);
+
+    // 2. Persisted manifest survives restart via with_manifest_dir.
+    let signer = iroh::SecretKey::from_bytes(&[0x33; 32]);
+    let mut manifest = mneme_sync::SignedRemoteManifest {
+        schema: mneme_sync::REMOTE_MANIFEST_SCHEMA.to_owned(),
+        vault_id: vault_id.to_owned(),
+        scope: "project:cedar".to_owned(),
+        sequence: 7,
+        revision: mneme_core::WorkspaceRevisionId::from_bytes([0xab; 16]),
+        eligibility_generation: 1,
+        manifest_digest: String::new(),
+        exchange_bundle_digest: digest,
+        suppression_ledger_digest: digest,
+        blob_entries: Vec::new(),
+        signer: signer.public(),
+        issued_at_unix_secs: 1_700_000_000,
+        signature_hex: String::new(),
+    };
+    manifest.sign(&signer).expect("sign");
+    let key = manifest.object_key().expect("key");
+    remote1.put_manifest(&manifest).await.expect("put manifest");
+    drop(remote1);
+
+    let store2 = mneme_sync::DiskBlobStore::new().expect("store2");
+    let remote2 =
+        mneme_sync::IrohBlobsRemote::with_manifest_dir(store2, manifest_dir).expect("reload r2");
+    let listed = remote2.list_manifests(vault_id).await.expect("list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].key, key);
+    let loaded = remote2
+        .get_manifest(vault_id, &key)
+        .await
+        .expect("get persisted");
+    assert_eq!(loaded, manifest);
+
+    // 3. Peer allowlist enforcement fails closed with UnauthorizedPeer before dialing.
+    let clock = std::sync::Arc::new(mneme_store::FixedClock::new(
+        mneme_core::Timestamp::from_nanos(1_700_000_000_000_000_000),
+    ));
+    let client_node = mneme_sync::SyncNode::bind(mneme_sync::SyncNodeConfig {
+        secret_key: iroh::SecretKey::from_bytes(&[0x44; 32]),
+        allowlist: mneme_sync::SharedAllowlist::new(mneme_sync::PeerAllowlist::new()),
+        revocations: mneme_sync::SharedRevocationSet::new(mneme_sync::RevocationSet::new()),
+        trusted_roots: std::collections::BTreeSet::new(),
+        clock,
+        discovery: mneme_sync::DiscoveryMode::OfflineLoopback,
+        relay: mneme_sync::RelayPreference::Disabled,
+        bind_addrs: vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))],
+    })
+    .await
+    .expect("bind client node");
+    let unallowed_peer = iroh::SecretKey::from_bytes(&[0x45; 32]).public();
+    let peer_remote =
+        mneme_sync::IrohBlobsRemote::new(mneme_sync::DiskBlobStore::new().expect("empty store"))
+            .expect("peer remote")
+            .with_peer(client_node.clone(), unallowed_peer);
+    let missing_digest = mneme_core::ContentDigest::of_source_bytes(b"only-on-unallowed-peer");
+    let denied = peer_remote
+        .get_blob(&missing_digest, TEST_MAX_BLOB_BYTES)
+        .await;
+    assert!(matches!(
+        denied,
+        Err(mneme_sync::Failure::UnauthorizedPeer(_))
+    ));
+    client_node.shutdown().await.expect("shutdown client");
+}
+
+#[cfg(all(feature = "s3", feature = "iroh-blobs-remote"))]
+#[tokio::test]
+async fn hydrate_blob_with_fallback_recovers_from_tampered_primary_and_supports_live_iroh_peer() {
+    use mneme_sync::CaRemote;
+
+    let vault_id = "vault-hydrate-resilience";
+    let plaintext = b"Resilient hydration test payload across tampered cache and live iroh peer.\n";
+    let digest = mneme_core::ContentDigest::of_source_bytes(plaintext);
+    let enc_cfg = mneme_sync::BlobTransformConfig::encrypted(test_encryption_key());
+    let valid_ct =
+        mneme_sync::encode_remote_blob(vault_id, &digest, "text/plain", plaintext, &enc_cfg)
+            .expect("encode valid");
+
+    // 1. Primary holds tampered bytes -> hydrate_blob_with_fallback recovers from encrypted S3 fallback!
+    let mock = mock_s3::MockS3Server::start(TWO_PER_PAGE).await;
+    let s3_fallback = mock.client(None);
+    let _put_s3 = s3_fallback
+        .put_blob(&digest, &valid_ct)
+        .await
+        .expect("put valid to S3");
+
+    let mut tampered_ct = valid_ct.clone();
+    let last_idx = tampered_ct.len() - 1;
+    tampered_ct[last_idx] ^= 0xff;
+    let corrupt_primary =
+        mneme_sync::IrohBlobsRemote::new(mneme_sync::DiskBlobStore::new().expect("store"))
+            .expect("corrupt primary");
+    let _put_bad = corrupt_primary
+        .put_blob(&digest, &tampered_ct)
+        .await
+        .expect("put tampered to primary");
+
+    let recovered = mneme_sync::hydrate_blob_with_fallback(
+        &corrupt_primary,
+        Some(&s3_fallback),
+        vault_id,
+        &digest,
+        TEST_MAX_BLOB_BYTES,
+        &enc_cfg,
+    )
+    .await
+    .expect("recover from tampered primary via S3 fallback");
+    assert_eq!(recovered.source, mneme_sync::HydratedBlobSource::Fallback);
+    assert_eq!(recovered.bytes, plaintext);
+
+    // 2. Live peer IrohBlobsRemote::with_peer succeeds directly via hydrate_blob_with_fallback
+    //    even though local has_blob is false!
+    let temp = tempfile::tempdir().expect("tempdir");
+    let peer_ws_root = temp.path().join("peer-ws");
+    let (mut peer_ws, peer_vault_id) = create_base_workspace(&peer_ws_root);
+    let live_payload = b"Live peer iroh-blobs raw BLAKE3 blob bytes.\n".to_vec();
+    let live_digest = commit_source_note(
+        &mut peer_ws,
+        "live-peer-blob",
+        mneme_core::RecordId::from_bytes([0x61; 16]),
+        mneme_core::RevisionId::from_bytes([0x62; 16]),
+        "notes/live.adoc",
+        "text/asciidoc",
+        live_payload.clone(),
+    );
+
+    let allow_server = mneme_sync::SharedAllowlist::new(mneme_sync::PeerAllowlist::new());
+    let allow_client = mneme_sync::SharedAllowlist::new(mneme_sync::PeerAllowlist::new());
+    let server_node = mneme_sync::SyncNode::bind(mneme_sync::SyncNodeConfig {
+        secret_key: secret_key(0x71),
+        allowlist: allow_server.clone(),
+        revocations: mneme_sync::SharedRevocationSet::new(mneme_sync::RevocationSet::new()),
+        trusted_roots: std::collections::BTreeSet::new(),
+        clock: fixed_clock_arc(),
+        discovery: mneme_sync::DiscoveryMode::OfflineLoopback,
+        relay: mneme_sync::RelayPreference::Disabled,
+        bind_addrs: vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))],
+    })
+    .await
+    .expect("bind server");
+    let client_node = mneme_sync::SyncNode::bind(mneme_sync::SyncNodeConfig {
+        secret_key: secret_key(0x72),
+        allowlist: allow_client.clone(),
+        revocations: mneme_sync::SharedRevocationSet::new(mneme_sync::RevocationSet::new()),
+        trusted_roots: std::collections::BTreeSet::new(),
+        clock: fixed_clock_arc(),
+        discovery: mneme_sync::DiscoveryMode::OfflineLoopback,
+        relay: mneme_sync::RelayPreference::Disabled,
+        bind_addrs: vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))],
+    })
+    .await
+    .expect("bind client");
+
+    allow_server
+        .allow(mneme_sync::AllowedPeer {
+            node_id: client_node.node_id(),
+            label: Some("client".to_owned()),
+            allowance: mneme_sync::ScopeAllowance::from_scopes([scope()]),
+        })
+        .expect("allow client");
+    allow_client
+        .allow(mneme_sync::AllowedPeer {
+            node_id: server_node.node_id(),
+            label: Some("server".to_owned()),
+            allowance: mneme_sync::ScopeAllowance::from_scopes([scope()]),
+        })
+        .expect("allow server");
+    client_node.add_peer_addr(server_node.addr());
+    server_node.add_peer_addr(client_node.addr());
+
+    let _published = server_node
+        .publish_workspace(&peer_ws, &peer_vault_id, &scope())
+        .await
+        .expect("publish workspace on server");
+
+    let live_iroh_primary =
+        mneme_sync::IrohBlobsRemote::new(mneme_sync::DiskBlobStore::new().expect("empty local"))
+            .expect("live primary")
+            .with_peer(client_node.clone(), server_node.node_id());
+    assert!(!live_iroh_primary.has_blob(&live_digest).await.expect("has"));
+
+    let plain_cfg = mneme_sync::BlobTransformConfig::plaintext();
+    let hydrated_live = mneme_sync::hydrate_blob_with_fallback(
+        &live_iroh_primary,
+        None,
+        &peer_vault_id,
+        &live_digest,
+        TEST_MAX_BLOB_BYTES,
+        &plain_cfg,
+    )
+    .await
+    .expect("hydrate directly from live allowlisted iroh peer");
+    assert_eq!(
+        hydrated_live.source,
+        mneme_sync::HydratedBlobSource::Primary
+    );
+    assert_eq!(hydrated_live.bytes, live_payload);
+
+    client_node.shutdown().await.expect("shutdown client");
+    server_node.shutdown().await.expect("shutdown server");
+    mock.shutdown().await;
+}
+
+#[cfg(feature = "s3")]
+#[tokio::test]
+async fn s3_rejects_virtual_hosted_http_or_ip_bad_akid_and_supports_zero_byte_put() {
+    use mneme_sync::CaRemote;
+
+    // 1. Reject '/', ',', and space in access_key_id.
+    for bad_akid in ["AKIA/SLASH", "AKIA,COMMA", "AKIA SPACE"] {
+        assert!(mneme_sync::S3Credentials::new(bad_akid, MOCK_S3_SECRET_KEY, None).is_err());
+    }
+
+    // 2. Reject VirtualHosted addressing on plain HTTP or IP-literal endpoints.
+    let creds =
+        mneme_sync::S3Credentials::new(MOCK_S3_ACCESS_KEY, MOCK_S3_SECRET_KEY, None).expect("c");
+    for bad_vhost in [
+        "http://localhost:9000",
+        "http://127.0.0.1:9000",
+        "http://[::1]:9000",
+        "https://127.0.0.1:9000",
+        "https://[::1]:9000",
+    ] {
+        let res = mneme_sync::S3CaRemote::new(mneme_sync::S3RemoteConfig {
+            endpoint_url: bad_vhost.to_owned(),
+            bucket: MOCK_S3_BUCKET.to_owned(),
+            region: MOCK_S3_REGION.to_owned(),
+            prefix: None,
+            credentials: creds.clone(),
+            path_style: false,
+            timeout: std::time::Duration::from_secs(S3_TIMEOUT_SECS),
+            clock: fixed_clock_arc(),
+        });
+        assert!(res.is_err());
+    }
+    // VirtualHosted over HTTPS domain is accepted.
+    let ok_vhost = mneme_sync::S3CaRemote::new(mneme_sync::S3RemoteConfig {
+        endpoint_url: "https://s3.us-east-1.amazonaws.com".to_owned(),
+        bucket: MOCK_S3_BUCKET.to_owned(),
+        region: MOCK_S3_REGION.to_owned(),
+        prefix: None,
+        credentials: creds,
+        path_style: false,
+        timeout: std::time::Duration::from_secs(S3_TIMEOUT_SECS),
+        clock: fixed_clock_arc(),
+    });
+    assert!(ok_vhost.is_ok());
+
+    // 3. 0-byte PUT attaches explicit Content-Length: 0 and roundtrips cleanly.
+    let mock = mock_s3::MockS3Server::start(TWO_PER_PAGE).await;
+    let s3_remote = mock.client(None);
+    let empty_digest = mneme_core::ContentDigest::of_source_bytes(&[]);
+    let disp = s3_remote
+        .put_blob(&empty_digest, &[])
+        .await
+        .expect("0-byte PUT");
+    assert_eq!(disp, mneme_sync::PutBlobDisposition::Uploaded);
+    let fetched = s3_remote
+        .get_blob(&empty_digest, TEST_MAX_BLOB_BYTES)
+        .await
+        .expect("0-byte GET");
+    assert!(fetched.is_empty());
 
     mock.shutdown().await;
 }

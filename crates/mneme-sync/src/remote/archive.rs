@@ -254,10 +254,25 @@ pub async fn restore_workspace_archive(
         )));
     }
 
+    // Validate destination upfront before doing remote transfer work.
+    let (dest_parent, dest_target) = resolve_fresh_destination(request.destination)?;
+
     let mut verified_manifests: Vec<(String, super::SignedRemoteManifest)> =
         Vec::with_capacity(summaries.len());
+    let mut saw_untrusted_signer: Option<iroh::EndpointId> = None;
     for summary in &summaries {
         let manifest = remote.get_manifest(request.vault_id, &summary.key).await?;
+        if !request.trusted_signers.contains(&manifest.signer) {
+            if request.manifest_key == Some(summary.key.as_str()) {
+                return Err(crate::error::Failure::UnauthorizedPeer(
+                    manifest.signer.to_string(),
+                ));
+            }
+            if saw_untrusted_signer.is_none() {
+                saw_untrusted_signer = Some(manifest.signer);
+            }
+            continue;
+        }
         manifest.verify(request.trusted_signers)?;
         if manifest.vault_id != request.vault_id {
             return Err(crate::error::Failure::VerificationFailed(
@@ -267,11 +282,24 @@ pub async fn restore_workspace_archive(
         verified_manifests.push((summary.key.clone(), manifest));
     }
 
+    if verified_manifests.is_empty() {
+        if let Some(untrusted) = saw_untrusted_signer {
+            return Err(crate::error::Failure::UnauthorizedPeer(
+                untrusted.to_string(),
+            ));
+        }
+        return Err(crate::error::Failure::Protocol(format!(
+            "no verified remote manifests found for vault {}",
+            request.vault_id
+        )));
+    }
+
     let (target_key, target_manifest) =
         select_target_manifest(&verified_manifests, request.manifest_key)?;
 
     // Scan ALL verified manifests for this vault to compute the monotonic
-    // merged suppression barrier across all generations.
+    // merged suppression barrier across all generations, deduplicating identical
+    // suppression ledger digests and cross-checking each ledger's generation.
     let target_ledger_bytes = fetch_and_decode_blob(
         remote,
         request.vault_id,
@@ -281,11 +309,34 @@ pub async fn restore_workspace_archive(
     )
     .await?;
     let mut merged_ledger = decode_suppression_ledger_v2(&target_ledger_bytes)?;
+    if merged_ledger.generation < target_manifest.eligibility_generation {
+        return Err(crate::error::Failure::VerificationFailed(format!(
+            "suppression ledger generation {} is older than manifest {target_key} eligibility_generation {}",
+            merged_ledger.generation, target_manifest.eligibility_generation
+        )));
+    }
     let expected_source_genesis = merged_ledger.genesis;
+    let mut verified_ledger_generations = std::collections::BTreeMap::new();
+    verified_ledger_generations.insert(
+        target_manifest.suppression_ledger_digest,
+        merged_ledger.generation,
+    );
     let mut suppression_ledgers_scanned = 1_u64;
 
     for (key, manifest) in &verified_manifests {
         if key == &target_key {
+            continue;
+        }
+        if let Some(&cached_gen) =
+            verified_ledger_generations.get(&manifest.suppression_ledger_digest)
+        {
+            if cached_gen < manifest.eligibility_generation {
+                return Err(crate::error::Failure::VerificationFailed(format!(
+                    "suppression ledger generation {cached_gen} is older than manifest {key} eligibility_generation {}",
+                    manifest.eligibility_generation
+                )));
+            }
+            suppression_ledgers_scanned = suppression_ledgers_scanned.saturating_add(1);
             continue;
         }
         let ledger_bytes = fetch_and_decode_blob(
@@ -302,6 +353,13 @@ pub async fn restore_workspace_archive(
                 "remote manifest {key} carries a suppression ledger from a foreign workspace genesis"
             )));
         }
+        if parsed.generation < manifest.eligibility_generation {
+            return Err(crate::error::Failure::VerificationFailed(format!(
+                "suppression ledger generation {} is older than manifest {key} eligibility_generation {}",
+                parsed.generation, manifest.eligibility_generation
+            )));
+        }
+        verified_ledger_generations.insert(manifest.suppression_ledger_digest, parsed.generation);
         merged_ledger.merge_from(parsed);
         suppression_ledgers_scanned = suppression_ledgers_scanned.saturating_add(1);
     }
@@ -346,28 +404,38 @@ pub async fn restore_workspace_archive(
         request.transform,
     )
     .await?;
-    let staging_dir = tempfile::tempdir().map_err(|error| {
-        crate::error::Failure::Io(format!("create restore staging dir: {error}"))
+    let archive_staging_dir = tempfile::tempdir().map_err(|error| {
+        crate::error::Failure::Io(format!("create restore archive staging dir: {error}"))
     })?;
-    let staged_archive = staging_dir.path().join("restore-exchange.mneme");
+    let staged_archive = archive_staging_dir.path().join("restore-exchange.mneme");
     write_synced_file(&staged_archive, &archive_bytes)?;
 
     let portable_manifest = mneme_store::portability::read_archive_manifest(&staged_archive)?;
     verify_archive_matches_remote_manifest(&portable_manifest, &target_manifest)?;
 
-    // Reconstruct the destination workspace strictly via portable exchange restore
-    // (zero ledger.sqlite3 copying!).
+    // Build, purge, and fully verify inside a private sibling staging directory
+    // under `dest_parent` BEFORE publishing atomically to `request.destination`,
+    // eliminating any crash/TOCTOU window where an unpurged snapshot could be
+    // exposed.
+    let workspace_staging_holder = tempfile::Builder::new()
+        .prefix(".mneme-ca-restore-")
+        .tempdir_in(&dest_parent)
+        .map_err(|error| {
+            crate::error::Failure::Io(format!(
+                "create sibling restore staging dir in {}: {error}",
+                dest_parent.display()
+            ))
+        })?;
+    let staged_workspace = workspace_staging_holder.path().join("workspace");
+
     let _restored = mneme_store::portability::restore(
         &staged_archive,
-        request.destination,
+        &staged_workspace,
         (request.workspace_config)(),
     )?;
 
-    // Open with META_RESTORE_PENDING set (fail-closed until suppression ledger is applied),
-    // rebind the verified merged suppression ledger to the freshly reconstructed workspace's
-    // genesis revision, and apply via apply_restore_suppression_ledger.
     let mut workspace =
-        mneme_store::Workspace::open_restored(request.destination, (request.workspace_config)())?;
+        mneme_store::Workspace::open_restored(&staged_workspace, (request.workspace_config)())?;
     let restored_genesis = workspace.genesis_revision()?;
     let restored_generation = workspace.eligibility_generation()?;
     let rebound_ledger = merged_ledger.encode_for_genesis(
@@ -382,13 +450,15 @@ pub async fn restore_workspace_archive(
     drop(workspace);
 
     let verify_report =
-        mneme_store::verify_workspace(request.destination, mneme_store::VerifyMode::Full)?;
+        mneme_store::verify_workspace(&staged_workspace, mneme_store::VerifyMode::Full)?;
     if !verify_report.is_healthy() {
         return Err(crate::error::Failure::VerificationFailed(format!(
             "{} integrity issues reported by verify_workspace after remote restore",
             verify_report.issues.len()
         )));
     }
+
+    publish_staged_workspace(&staged_workspace, &dest_parent, &dest_target)?;
 
     Ok(ArchiveRestoreReport {
         manifest_key: target_key,
@@ -402,8 +472,9 @@ pub async fn restore_workspace_archive(
     })
 }
 
-/// Thin-client lazy blob hydration: attempt `primary` (e.g. `IrohBlobsRemote`)
-/// and transparently fall back to `fallback` (e.g. encrypted `S3CaRemote`),
+/// Thin-client lazy blob hydration: attempt `primary` (e.g. `IrohBlobsRemote`,
+/// including live peer fetches) and transparently fall back to `fallback`
+/// (e.g. encrypted `S3CaRemote`) on any primary fetch or verification error,
 /// verifying AEAD/Zstd framing and canonical `ContentDigest` before returning.
 pub async fn hydrate_blob_with_fallback(
     primary: &dyn super::CaRemote,
@@ -414,26 +485,27 @@ pub async fn hydrate_blob_with_fallback(
     transform: &super::codec::BlobTransformConfig,
 ) -> crate::error::Result<HydratedBlob> {
     super::validate_vault_id(vault_id)?;
-    if matches!(primary.has_blob(digest).await, Ok(true)) {
-        let raw = primary.get_blob(digest, max_bytes).await?;
-        let bytes = super::codec::decode_remote_blob(vault_id, digest, &raw, transform)?;
-        return Ok(HydratedBlob {
+    let primary_attempt = match primary.get_blob(digest, max_bytes).await {
+        Ok(raw) => super::codec::decode_remote_blob(vault_id, digest, &raw, transform),
+        Err(error) => Err(error),
+    };
+    match primary_attempt {
+        Ok(bytes) => Ok(HydratedBlob {
             bytes,
             source: HydratedBlobSource::Primary,
-        });
+        }),
+        Err(primary_error) => {
+            let Some(secondary) = fallback else {
+                return Err(primary_error);
+            };
+            let raw = secondary.get_blob(digest, max_bytes).await?;
+            let bytes = super::codec::decode_remote_blob(vault_id, digest, &raw, transform)?;
+            Ok(HydratedBlob {
+                bytes,
+                source: HydratedBlobSource::Fallback,
+            })
+        }
     }
-    let Some(secondary) = fallback else {
-        return Err(crate::error::Failure::Protocol(format!(
-            "blob {} unavailable on primary remote and no fallback remote configured",
-            digest.to_hex()
-        )));
-    };
-    let raw = secondary.get_blob(digest, max_bytes).await?;
-    let bytes = super::codec::decode_remote_blob(vault_id, digest, &raw, transform)?;
-    Ok(HydratedBlob {
-        bytes,
-        source: HydratedBlobSource::Fallback,
-    })
 }
 
 async fn upload_if_absent(
@@ -665,6 +737,66 @@ fn decode_suppression_ledger_v2(bytes: &[u8]) -> crate::error::Result<ParsedSupp
         genesis,
         suppressions,
         prunings,
+    })
+}
+
+fn resolve_fresh_destination(
+    destination: &std::path::Path,
+) -> crate::error::Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let parent_raw = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .map_or_else(
+            || std::path::PathBuf::from("."),
+            std::path::Path::to_path_buf,
+        );
+    let parent = std::fs::canonicalize(&parent_raw).map_err(|error| {
+        crate::error::Failure::Io(format!(
+            "canonicalize restore destination parent {}: {error}",
+            parent_raw.display()
+        ))
+    })?;
+    let name = destination.file_name().ok_or_else(|| {
+        crate::error::Failure::InvalidConfig("restore destination has no directory name".to_owned())
+    })?;
+    let target = parent.join(name);
+    if std::fs::symlink_metadata(&target).is_ok() {
+        return Err(crate::error::Failure::InvalidConfig(format!(
+            "restore destination {} already exists; restore needs a fresh directory",
+            target.display()
+        )));
+    }
+    Ok((parent, target))
+}
+
+fn publish_staged_workspace(
+    staged_workspace: &std::path::Path,
+    parent: &std::path::Path,
+    target: &std::path::Path,
+) -> crate::error::Result<()> {
+    if std::fs::symlink_metadata(target).is_ok() {
+        return Err(crate::error::Failure::InvalidConfig(format!(
+            "restore destination {} was created concurrently; refusing to overwrite",
+            target.display()
+        )));
+    }
+    std::fs::rename(staged_workspace, target).map_err(|error| {
+        crate::error::Failure::Io(format!(
+            "atomically publish restored workspace to {}: {error}",
+            target.display()
+        ))
+    })?;
+    let parent_dir = std::fs::File::open(parent).map_err(|error| {
+        crate::error::Failure::Io(format!(
+            "open restore destination parent {} for sync: {error}",
+            parent.display()
+        ))
+    })?;
+    parent_dir.sync_all().map_err(|error| {
+        crate::error::Failure::Io(format!(
+            "sync restore destination parent {}: {error}",
+            parent.display()
+        ))
     })
 }
 

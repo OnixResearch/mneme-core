@@ -56,7 +56,7 @@ static RUSTLS_PROVIDER_INIT: std::sync::Once = std::sync::Once::new();
 
 /// AWS SigV4 credentials for [`S3CaRemote`], zeroized on drop and strictly
 /// redacted from `Debug` output and error messages.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct S3Credentials {
     access_key_id: String,
     secret_access_key: String,
@@ -95,7 +95,7 @@ impl S3Credentials {
     ) -> crate::error::Result<Self> {
         let access_key_id = access_key_id.into();
         let secret_access_key = secret_access_key.into();
-        validate_credential_field(&access_key_id, "access_key_id")?;
+        validate_access_key_id(&access_key_id)?;
         validate_credential_field(&secret_access_key, "secret_access_key")?;
         if let Some(token) = &session_token {
             validate_credential_field(token, "session_token")?;
@@ -207,10 +207,11 @@ impl S3CaRemote {
         let addressing = if config.path_style {
             AddressingStyle::PathStyle
         } else {
+            validate_virtual_hosted_endpoint(&endpoint)?;
             AddressingStyle::VirtualHosted
         };
 
-        Ok(Self {
+        let remote = Self {
             client,
             endpoint,
             bucket: config.bucket,
@@ -219,7 +220,9 @@ impl S3CaRemote {
             credentials: config.credentials,
             addressing,
             clock: config.clock,
-        })
+        };
+        let _ = remote.bucket_base_url()?;
+        Ok(remote)
     }
 
     fn full_object_key(&self, key: &str) -> crate::error::Result<String> {
@@ -245,7 +248,7 @@ impl S3CaRemote {
 
     fn object_target(&self, full_key: &str) -> crate::error::Result<S3Target> {
         let (mut url, host_header) = self.bucket_base_url()?;
-        let base_path = url.path().trim_end_matches('/');
+        let base_path = encode_base_path(url.path());
         let encoded_key = encode_s3_path(full_key);
         let full_path = match self.addressing {
             AddressingStyle::PathStyle => {
@@ -279,7 +282,7 @@ impl S3CaRemote {
         continuation_token: Option<&str>,
     ) -> crate::error::Result<S3Target> {
         let (mut url, host_header) = self.bucket_base_url()?;
-        let base_path = url.path().trim_end_matches('/');
+        let base_path = encode_base_path(url.path());
         let canonical_uri = match self.addressing {
             AddressingStyle::PathStyle => {
                 let encoded_bucket = encode_sigv4_component(&self.bucket);
@@ -293,7 +296,7 @@ impl S3CaRemote {
                 if base_path.is_empty() {
                     "/".to_owned()
                 } else {
-                    base_path.to_owned()
+                    base_path
                 }
             }
         };
@@ -398,7 +401,7 @@ impl S3CaRemote {
 
         let mut builder = self
             .client
-            .request(method, target.url)
+            .request(method.clone(), target.url)
             .header("x-amz-date", amz_date)
             .header("x-amz-content-sha256", payload_hash)
             .header("authorization", authorization);
@@ -411,7 +414,11 @@ impl S3CaRemote {
         if let Some(media_type) = content_type {
             builder = builder.header("content-type", media_type);
         }
-        if !payload.is_empty() {
+        if method == reqwest::Method::PUT {
+            builder = builder
+                .header(reqwest::header::CONTENT_LENGTH, payload.len())
+                .body(payload.to_vec());
+        } else if !payload.is_empty() {
             builder = builder.body(payload.to_vec());
         }
         builder.build().map_err(|error| {
@@ -546,7 +553,7 @@ impl super::CaRemote for S3CaRemote {
             let relative_prefix = format!("manifests/{vault_id}/");
             let full_prefix = match &self.prefix {
                 Some(prefix) => format!("{prefix}/{relative_prefix}"),
-                None => relative_prefix,
+                None => relative_prefix.clone(),
             };
 
             let mut summaries = Vec::new();
@@ -592,6 +599,9 @@ impl super::CaRemote for S3CaRemote {
                             "S3 ListObjectsV2 returned key outside configured prefix".to_owned(),
                         )
                     })?;
+                    if logical_key == relative_prefix {
+                        continue;
+                    }
                     let summary = super::parse_manifest_summary_key(vault_id, logical_key)?;
                     if summaries.len() as u64 >= super::MAX_REMOTE_MANIFEST_LIST {
                         return Err(crate::error::Failure::SizeLimitExceeded {
@@ -839,6 +849,40 @@ fn normalize_prefix(prefix: Option<&str>) -> crate::error::Result<Option<String>
     Ok(Some(trimmed.to_owned()))
 }
 
+fn validate_virtual_hosted_endpoint(url: &reqwest::Url) -> crate::error::Result<()> {
+    if url.scheme() != "https" {
+        return Err(crate::error::Failure::InvalidConfig(
+            "virtual-hosted S3 addressing requires https:// (use path_style: true for loopback http://)".to_owned(),
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| crate::error::Failure::InvalidConfig("S3 URL missing host".to_owned()))?;
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    if unbracketed.parse::<std::net::IpAddr>().is_ok() {
+        return Err(crate::error::Failure::InvalidConfig(
+            "virtual-hosted S3 addressing cannot be used with IP literal endpoints (use path_style: true)".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_access_key_id(value: &str) -> crate::error::Result<()> {
+    validate_credential_field(value, "access_key_id")?;
+    if value
+        .bytes()
+        .any(|byte| byte == b'/' || byte == b',' || byte == ASCII_CONTROL_LIMIT)
+    {
+        return Err(crate::error::Failure::InvalidConfig(
+            "S3 credential field access_key_id must not contain '/', ',', or space".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_credential_field(value: &str, label: &str) -> crate::error::Result<()> {
     if value.is_empty() || value.len() > MAX_CREDENTIAL_LEN {
         return Err(crate::error::Failure::InvalidConfig(format!(
@@ -871,6 +915,14 @@ fn format_host_header(url: &reqwest::Url) -> crate::error::Result<String> {
     } else {
         Ok(host.to_owned())
     }
+}
+
+fn encode_base_path(raw_path: &str) -> String {
+    let trimmed = raw_path.trim_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    format!("/{}", encode_s3_path(trimmed))
 }
 
 fn encode_s3_path(key: &str) -> String {
@@ -1056,10 +1108,48 @@ fn extract_xml_tag(xml: &str, tag: &str) -> crate::error::Result<Option<String>>
 }
 
 fn unescape_xml_entities(input: &str) -> String {
-    input
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp_idx) = rest.find('&') {
+        output.push_str(&rest[..amp_idx]);
+        let after_amp = &rest[amp_idx..];
+        if let Some(tail) = after_amp.strip_prefix("&amp;") {
+            output.push('&');
+            rest = tail;
+        } else if let Some(tail) = after_amp.strip_prefix("&lt;") {
+            output.push('<');
+            rest = tail;
+        } else if let Some(tail) = after_amp.strip_prefix("&gt;") {
+            output.push('>');
+            rest = tail;
+        } else if let Some(tail) = after_amp.strip_prefix("&quot;") {
+            output.push('"');
+            rest = tail;
+        } else if let Some(tail) = after_amp.strip_prefix("&apos;") {
+            output.push('\'');
+            rest = tail;
+        } else {
+            output.push('&');
+            rest = &after_amp[1..];
+        }
+    }
+    output.push_str(rest);
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn xml_entity_unescaping_is_single_pass() {
+        assert_eq!(super::unescape_xml_entities("&amp;lt;"), "&lt;");
+        assert_eq!(super::unescape_xml_entities("&amp;amp;gt;"), "&amp;gt;");
+        assert_eq!(
+            super::unescape_xml_entities("a&lt;b&gt;c&quot;d&apos;e&amp;f"),
+            "a<b>c\"d'e&f"
+        );
+        assert_eq!(
+            super::unescape_xml_entities("plain&unknown;text"),
+            "plain&unknown;text"
+        );
+    }
 }

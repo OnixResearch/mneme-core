@@ -1,18 +1,25 @@
 //! Content-addressed `iroh-blobs` [`super::CaRemote`] adapter backed by
-//! [`crate::blobstore::DiskBlobStore`], optional live peer [`crate::node::SyncNode`]
-//! QUIC fetches, a deterministic `sha256 <-> blake3` [`DigestMappingTable`],
-//! and a signed manifest store.
+//! [`crate::blobstore::DiskBlobStore`], allowlisted peer [`crate::node::SyncNode`]
+//! QUIC fetches, a bounded bidirectional `sha256 <-> blake3` [`DigestMappingTable`],
+//! and a bounded signed manifest store with optional on-disk persistence.
 
 use std::io::Write;
+
+/// Maximum number of blob transport-hash entries tracked by one [`IrohBlobsRemote`].
+pub const MAX_IROH_REMOTE_BLOBS: u64 = 100_000;
+/// Maximum number of legacy `sha256 <-> blake3` entries tracked by one [`DigestMappingTable`].
+pub const MAX_IROH_DIGEST_MAPPINGS: u64 = 100_000;
 
 const BLAKE3_BYTES_LEN: usize = 32;
 const MAX_STAGED_BLOB_BYTES: u64 = crate::protocol::MAX_SYNC_BUNDLE_BYTES;
 
-/// Thread-safe bidirectional mapping table between legacy SHA-256 content
-/// digests and their `iroh-blobs` BLAKE3 transport hashes.
+/// Thread-safe bounded bidirectional mapping table between legacy SHA-256
+/// plaintext content digests and their `iroh-blobs` BLAKE3 transport hashes.
 ///
 /// Native BLAKE3 [`mneme_core::ContentDigest`]s require zero translation and
-/// map 1:1 directly without consulting this table.
+/// map 1:1 directly without consulting this table. Transformed (encrypted or
+/// compressed) blobs are tracked separately by object key and never pollute
+/// this plaintext digest table.
 #[derive(Clone, Default)]
 pub struct DigestMappingTable {
     inner: std::sync::Arc<std::sync::RwLock<DigestMappingInner>>,
@@ -43,7 +50,8 @@ impl DigestMappingTable {
         Self::default()
     }
 
-    /// Record a `sha256 <-> blake3` transport-hash mapping.
+    /// Record a plaintext `sha256 <-> blake3` transport-hash mapping, evicting
+    /// any stale reverse entry and enforcing [`MAX_IROH_DIGEST_MAPPINGS`].
     pub fn insert_sha256_mapping(
         &self,
         sha256_bytes: [u8; BLAKE3_BYTES_LEN],
@@ -52,15 +60,30 @@ impl DigestMappingTable {
         let mut guard = self.inner.write().map_err(|_| {
             crate::error::Failure::InvalidConfig("digest mapping table lock poisoned".to_owned())
         })?;
-        guard.sha256_to_blake3.insert(sha256_bytes, blake3_hash);
-        guard.blake3_to_sha256.insert(blake3_hash, sha256_bytes);
+        let is_new_entry = !guard.sha256_to_blake3.contains_key(&sha256_bytes);
+        if is_new_entry && guard.sha256_to_blake3.len() as u64 >= MAX_IROH_DIGEST_MAPPINGS {
+            return Err(crate::error::Failure::SizeLimitExceeded {
+                actual_bytes: (guard.sha256_to_blake3.len() as u64).saturating_add(1),
+                limit_bytes: MAX_IROH_DIGEST_MAPPINGS,
+            });
+        }
+        if let Some(prev_b3) = guard.sha256_to_blake3.insert(sha256_bytes, blake3_hash)
+            && prev_b3 != blake3_hash
+        {
+            guard.blake3_to_sha256.remove(&prev_b3);
+        }
+        if let Some(prev_sha) = guard.blake3_to_sha256.insert(blake3_hash, sha256_bytes)
+            && prev_sha != sha256_bytes
+        {
+            guard.sha256_to_blake3.remove(&prev_sha);
+        }
         Ok(())
     }
 
     /// Resolve the `iroh-blobs` BLAKE3 transport hash for `digest`.
     ///
     /// BLAKE3 digests map 1:1 with zero translation; SHA-256 digests consult
-    /// the recorded mapping table.
+    /// the recorded plaintext mapping table.
     pub fn resolve_transport_hash(
         &self,
         digest: &mneme_core::ContentDigest,
@@ -91,13 +114,15 @@ impl DigestMappingTable {
         Ok(guard.blake3_to_sha256.get(&blake3_hash).copied())
     }
 
-    /// Populate legacy `sha256 <-> blake3` mappings from `manifest.blob_entries`.
+    /// Populate untransformed legacy `sha256 <-> blake3` mappings from a
+    /// verified `manifest.blob_entries`.
     pub fn register_from_manifest(
         &self,
         manifest: &super::SignedRemoteManifest,
     ) -> crate::error::Result<()> {
         for entry in &manifest.blob_entries {
-            if entry.digest.algorithm() == mneme_core::HashAlgorithm::Sha256
+            if !entry.transformed
+                && entry.digest.algorithm() == mneme_core::HashAlgorithm::Sha256
                 && let Some(blake3_hex) = &entry.blake3_digest
             {
                 let b3_bytes = super::decode_hex_fixed::<BLAKE3_BYTES_LEN>(blake3_hex)?;
@@ -117,17 +142,21 @@ struct IrohPeerSource {
     peer: iroh::EndpointId,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StoredBlobMeta {
+    transport_hash: iroh_blobs::Hash,
+    is_transformed: bool,
+}
+
 struct IrohRemoteState {
     /// Maps canonical `blobs/<alg>/<ab>/<hex>` keys to stored `iroh-blobs`
-    /// transport hashes (handles encrypted/compressed blobs whose ciphertext
-    /// BLAKE3 hash differs from the plaintext ContentDigest, as well as legacy
-    /// SHA-256 blobs). Untransformed BLAKE3 blobs remain 1:1 zero-translation.
-    key_to_transport: std::collections::BTreeMap<String, iroh_blobs::Hash>,
+    /// transport hashes (kept strictly separate from plaintext `DigestMappingTable`).
+    key_to_transport: std::collections::BTreeMap<String, StoredBlobMeta>,
     manifests: std::collections::BTreeMap<String, super::SignedRemoteManifest>,
 }
 
 /// Content-addressed [`super::CaRemote`] adapter backed by [`crate::blobstore::DiskBlobStore`]
-/// and optional live peer [`crate::node::SyncNode`] `iroh-blobs` downloads.
+/// and optional allowlisted peer [`crate::node::SyncNode`] `iroh-blobs` downloads.
 #[derive(Clone)]
 pub struct IrohBlobsRemote {
     store: crate::blobstore::DiskBlobStore,
@@ -172,7 +201,10 @@ impl IrohBlobsRemote {
         })
     }
 
-    /// Construct an `iroh-blobs` remote persisting signed manifests under `manifest_root`.
+    /// Construct an `iroh-blobs` remote persisting and loading signed manifests
+    /// under `manifest_root`. Existing manifests are loaded and structurally
+    /// validated on startup under [`super::MAX_REMOTE_MANIFEST_BYTES`] and
+    /// [`super::MAX_REMOTE_MANIFEST_LIST`].
     pub fn with_manifest_dir(
         store: crate::blobstore::DiskBlobStore,
         manifest_root: std::path::PathBuf,
@@ -183,13 +215,21 @@ impl IrohBlobsRemote {
                 manifest_root.display()
             ))
         })?;
+        let loaded = load_manifests_from_dir(&manifest_root)?;
         let mut remote = Self::new(store)?;
+        {
+            let mut guard = remote.state.write().map_err(|_| {
+                crate::error::Failure::InvalidConfig("iroh remote state lock poisoned".to_owned())
+            })?;
+            guard.manifests = loaded;
+        }
         remote.manifest_dir = Some(manifest_root);
         Ok(remote)
     }
 
     /// Configure a peer [`crate::node::SyncNode`] target so missing blobs can
-    /// be fetched on demand over `iroh_blobs::ALPN` with full Bao verification.
+    /// be fetched on demand over `iroh_blobs::ALPN` with allowlist enforcement
+    /// and full Bao Merkle verification.
     pub fn with_peer(mut self, node: crate::node::SyncNode, peer: iroh::EndpointId) -> Self {
         self.peer_source = Some(IrohPeerSource { node, peer });
         self
@@ -200,7 +240,7 @@ impl IrohBlobsRemote {
         &self.store
     }
 
-    /// Access the `sha256 <-> blake3` [`DigestMappingTable`].
+    /// Access the plaintext `sha256 <-> blake3` [`DigestMappingTable`].
     pub const fn digest_map(&self) -> &DigestMappingTable {
         &self.digest_map
     }
@@ -212,36 +252,35 @@ impl IrohBlobsRemote {
         self.staging_root.path().join(format!("ca-blob-{id}.bin"))
     }
 
-    fn resolve_stored_hash(
+    fn resolve_stored_meta(
         &self,
         digest: &mneme_core::ContentDigest,
-    ) -> crate::error::Result<Option<iroh_blobs::Hash>> {
+    ) -> crate::error::Result<Option<StoredBlobMeta>> {
         let key = super::blob_object_key(digest);
         {
             let guard = self.state.read().map_err(|_| {
                 crate::error::Failure::InvalidConfig("iroh remote state lock poisoned".to_owned())
             })?;
-            if let Some(hash) = guard.key_to_transport.get(&key) {
-                return Ok(Some(*hash));
+            if let Some(meta) = guard.key_to_transport.get(&key) {
+                return Ok(Some(*meta));
             }
         }
-        self.digest_map.resolve_transport_hash(digest)
+        Ok(self
+            .digest_map
+            .resolve_transport_hash(digest)?
+            .map(|transport_hash| StoredBlobMeta {
+                transport_hash,
+                is_transformed: false,
+            }))
     }
 
-    fn persist_manifest_to_disk(
-        &self,
-        key: &str,
-        manifest: &super::SignedRemoteManifest,
-    ) -> crate::error::Result<()> {
+    fn persist_manifest_to_disk(&self, key: &str, encoded: &[u8]) -> crate::error::Result<()> {
         let Some(root) = &self.manifest_dir else {
             return Ok(());
         };
         super::validate_remote_key(key)?;
         let path = root.join(key);
-        let encoded = serde_json::to_vec_pretty(manifest).map_err(|error| {
-            crate::error::Failure::Protocol(format!("encode manifest for disk store: {error}"))
-        })?;
-        crate::trust::write_atomic(&path, &encoded)
+        crate::trust::write_atomic(&path, encoded)
     }
 }
 
@@ -251,10 +290,10 @@ impl super::CaRemote for IrohBlobsRemote {
         digest: &'a mneme_core::ContentDigest,
     ) -> super::BoxRemoteFuture<'a, bool> {
         Box::pin(async move {
-            let Some(hash) = self.resolve_stored_hash(digest)? else {
+            let Some(meta) = self.resolve_stored_meta(digest)? else {
                 return Ok(false);
             };
-            Ok(self.store.lookup(hash).is_some())
+            Ok(self.store.lookup(meta.transport_hash).is_some())
         })
     }
 
@@ -266,30 +305,68 @@ impl super::CaRemote for IrohBlobsRemote {
         Box::pin(async move {
             let key = super::blob_object_key(digest);
             super::validate_remote_key(&key)?;
-            let transport_hash = iroh_blobs::Hash::from_bytes(*blake3::hash(bytes).as_bytes());
-            let already_mapped = {
+            let actual_bytes = bytes.len() as u64;
+            if actual_bytes > MAX_STAGED_BLOB_BYTES {
+                return Err(crate::error::Failure::SizeLimitExceeded {
+                    actual_bytes,
+                    limit_bytes: MAX_STAGED_BLOB_BYTES,
+                });
+            }
+
+            let existing_meta = {
                 let guard = self.state.read().map_err(|_| {
                     crate::error::Failure::InvalidConfig(
                         "iroh remote state lock poisoned".to_owned(),
                     )
                 })?;
-                guard.key_to_transport.contains_key(&key)
+                guard.key_to_transport.get(&key).copied()
             };
-            let is_zero_translation_blake3 = digest.algorithm()
-                == mneme_core::HashAlgorithm::Blake3
-                && transport_hash.as_bytes() == digest.as_bytes();
-            if (already_mapped || is_zero_translation_blake3)
-                && self.store.lookup(transport_hash).is_some()
+            if let Some(meta) = existing_meta
+                && self.store.lookup(meta.transport_hash).is_some()
             {
                 return Ok(super::PutBlobDisposition::AlreadyPresent);
             }
 
+            let transport_hash = iroh_blobs::Hash::from_bytes(*blake3::hash(bytes).as_bytes());
+            let is_untransformed = digest.algorithm().hash_bytes(bytes) == *digest.as_bytes();
+            let is_zero_translation_blake3 =
+                digest.algorithm() == mneme_core::HashAlgorithm::Blake3 && is_untransformed;
+            if is_zero_translation_blake3 && self.store.lookup(transport_hash).is_some() {
+                return Ok(super::PutBlobDisposition::AlreadyPresent);
+            }
+
+            if !is_zero_translation_blake3 {
+                let guard = self.state.read().map_err(|_| {
+                    crate::error::Failure::InvalidConfig(
+                        "iroh remote state lock poisoned".to_owned(),
+                    )
+                })?;
+                let is_new_key = !guard.key_to_transport.contains_key(&key);
+                if is_new_key && guard.key_to_transport.len() as u64 >= MAX_IROH_REMOTE_BLOBS {
+                    return Err(crate::error::Failure::SizeLimitExceeded {
+                        actual_bytes: (guard.key_to_transport.len() as u64).saturating_add(1),
+                        limit_bytes: MAX_IROH_REMOTE_BLOBS,
+                    });
+                }
+            }
+
             let staged_path = self.allocate_blob_path();
-            write_synced_blob(&staged_path, bytes)?;
-            let (registered_hash, _) = self
+            if let Err(error) = write_synced_blob(&staged_path, bytes) {
+                let _removed = std::fs::remove_file(&staged_path).is_ok();
+                return Err(error);
+            }
+            let registered_hash = match self
                 .store
-                .register_staged_file(staged_path, MAX_STAGED_BLOB_BYTES)?;
-            if digest.algorithm() == mneme_core::HashAlgorithm::Sha256 {
+                .register_staged_file(staged_path.clone(), MAX_STAGED_BLOB_BYTES)
+            {
+                Ok((hash, _)) => hash,
+                Err(error) => {
+                    let _removed = std::fs::remove_file(&staged_path).is_ok();
+                    return Err(error);
+                }
+            };
+
+            if is_untransformed && digest.algorithm() == mneme_core::HashAlgorithm::Sha256 {
                 self.digest_map
                     .insert_sha256_mapping(*digest.as_bytes(), registered_hash)?;
             }
@@ -299,7 +376,13 @@ impl super::CaRemote for IrohBlobsRemote {
                         "iroh remote state lock poisoned".to_owned(),
                     )
                 })?;
-                guard.key_to_transport.insert(key, registered_hash);
+                guard.key_to_transport.insert(
+                    key,
+                    StoredBlobMeta {
+                        transport_hash: registered_hash,
+                        is_transformed: !is_untransformed,
+                    },
+                );
             }
             Ok(super::PutBlobDisposition::Uploaded)
         })
@@ -311,13 +394,13 @@ impl super::CaRemote for IrohBlobsRemote {
         max_bytes: u64,
     ) -> super::BoxRemoteFuture<'a, Vec<u8>> {
         Box::pin(async move {
-            let Some(hash) = self.resolve_stored_hash(digest)? else {
+            let Some(meta) = self.resolve_stored_meta(digest)? else {
                 return Err(crate::error::Failure::Protocol(format!(
                     "blob {} has no known transport hash in iroh-blobs remote",
                     digest.to_hex()
                 )));
             };
-            if let Some(entry) = self.store.lookup(hash) {
+            if let Some(entry) = self.store.lookup(meta.transport_hash) {
                 if entry.size_bytes > max_bytes {
                     return Err(crate::error::Failure::SizeLimitExceeded {
                         actual_bytes: entry.size_bytes,
@@ -333,9 +416,15 @@ impl super::CaRemote for IrohBlobsRemote {
                         limit_bytes: max_bytes,
                     });
                 }
+                verify_fetched_blob_hashes(digest, meta, &bytes)?;
                 return Ok(bytes);
             }
             if let Some(peer_source) = &self.peer_source {
+                if !peer_source.node.allowlist().is_allowed(peer_source.peer) {
+                    return Err(crate::error::Failure::UnauthorizedPeer(
+                        peer_source.peer.to_string(),
+                    ));
+                }
                 let conn = peer_source
                     .node
                     .connect(peer_source.peer, iroh_blobs::ALPN)
@@ -347,20 +436,50 @@ impl super::CaRemote for IrohBlobsRemote {
                         ))
                     })?;
                 let target_path = self.allocate_blob_path();
+                let extra_hash_alg = if !meta.is_transformed
+                    && digest.algorithm() == mneme_core::HashAlgorithm::Sha256
+                {
+                    Some(mneme_core::HashAlgorithm::Sha256)
+                } else {
+                    None
+                };
                 let downloaded = crate::blobstore::download_blob_to_file(
                     &conn,
-                    hash,
+                    meta.transport_hash,
                     max_bytes,
                     &target_path,
-                    None,
+                    extra_hash_alg,
                 )
                 .await?;
-                let bytes = std::fs::read(&target_path).map_err(|error| {
-                    crate::error::Failure::Io(format!("read downloaded iroh blob: {error}"))
-                })?;
-                let _ = self
+                if extra_hash_alg.is_some()
+                    && downloaded.extra_digest.as_ref() != Some(digest.as_bytes())
+                {
+                    let _removed = std::fs::remove_file(&target_path).is_ok();
+                    return Err(crate::error::Failure::VerificationFailed(format!(
+                        "downloaded legacy SHA-256 blob {} failed SHA-256 verification",
+                        digest.to_hex()
+                    )));
+                }
+                let bytes = match std::fs::read(&target_path) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        let _removed = std::fs::remove_file(&target_path).is_ok();
+                        return Err(crate::error::Failure::Io(format!(
+                            "read downloaded iroh blob: {error}"
+                        )));
+                    }
+                };
+                if let Err(error) = verify_fetched_blob_hashes(digest, meta, &bytes) {
+                    let _removed = std::fs::remove_file(&target_path).is_ok();
+                    return Err(error);
+                }
+                if let Err(error) = self
                     .store
-                    .register_staged_file(target_path, downloaded.byte_length)?;
+                    .register_staged_file(target_path.clone(), downloaded.byte_length)
+                {
+                    let _removed = std::fs::remove_file(&target_path).is_ok();
+                    return Err(error);
+                }
                 return Ok(bytes);
             }
             Err(crate::error::Failure::Protocol(format!(
@@ -397,7 +516,15 @@ impl super::CaRemote for IrohBlobsRemote {
     ) -> super::BoxRemoteFuture<'a, ()> {
         Box::pin(async move {
             let key = manifest.object_key()?;
-            self.digest_map.register_from_manifest(manifest)?;
+            let encoded = serde_json::to_vec_pretty(manifest).map_err(|error| {
+                crate::error::Failure::Protocol(format!("encode remote manifest: {error}"))
+            })?;
+            if encoded.len() as u64 > super::MAX_REMOTE_MANIFEST_BYTES {
+                return Err(crate::error::Failure::SizeLimitExceeded {
+                    actual_bytes: encoded.len() as u64,
+                    limit_bytes: super::MAX_REMOTE_MANIFEST_BYTES,
+                });
+            }
             {
                 let mut guard = self.state.write().map_err(|_| {
                     crate::error::Failure::InvalidConfig(
@@ -412,9 +539,15 @@ impl super::CaRemote for IrohBlobsRemote {
                         "conflicting manifest already exists at {key}"
                     )));
                 }
-                guard.manifests.insert(key.clone(), manifest.clone());
+                if guard.manifests.len() as u64 >= super::MAX_REMOTE_MANIFEST_LIST {
+                    return Err(crate::error::Failure::SizeLimitExceeded {
+                        actual_bytes: (guard.manifests.len() as u64).saturating_add(1),
+                        limit_bytes: super::MAX_REMOTE_MANIFEST_LIST,
+                    });
+                }
+                self.persist_manifest_to_disk(&key, &encoded)?;
+                guard.manifests.insert(key, manifest.clone());
             }
-            self.persist_manifest_to_disk(&key, manifest)?;
             Ok(())
         })
     }
@@ -438,10 +571,144 @@ impl super::CaRemote for IrohBlobsRemote {
                     ))
                 })?
             };
-            self.digest_map.register_from_manifest(&manifest)?;
+            if manifest.vault_id != vault_id || manifest.object_key()? != key {
+                return Err(crate::error::Failure::VerificationFailed(format!(
+                    "iroh-blobs manifest payload identity disagrees with requested key {key}"
+                )));
+            }
             Ok(manifest)
         })
     }
+}
+
+fn verify_fetched_blob_hashes(
+    digest: &mneme_core::ContentDigest,
+    meta: StoredBlobMeta,
+    bytes: &[u8],
+) -> crate::error::Result<()> {
+    let actual_blake3 = blake3::hash(bytes);
+    if actual_blake3.as_bytes() != meta.transport_hash.as_bytes() {
+        return Err(crate::error::Failure::VerificationFailed(format!(
+            "iroh-blobs payload BLAKE3 mismatch for {}",
+            digest.to_hex()
+        )));
+    }
+    if !meta.is_transformed
+        && digest.algorithm() == mneme_core::HashAlgorithm::Sha256
+        && digest.algorithm().hash_bytes(bytes) != *digest.as_bytes()
+    {
+        return Err(crate::error::Failure::VerificationFailed(format!(
+            "iroh-blobs legacy SHA-256 payload mismatch for {}",
+            digest.to_hex()
+        )));
+    }
+    Ok(())
+}
+
+fn load_manifests_from_dir(
+    manifest_root: &std::path::Path,
+) -> crate::error::Result<std::collections::BTreeMap<String, super::SignedRemoteManifest>> {
+    let mut manifests = std::collections::BTreeMap::new();
+    let manifests_dir = manifest_root.join("manifests");
+    if !manifests_dir.exists() {
+        return Ok(manifests);
+    }
+    let vault_entries = std::fs::read_dir(&manifests_dir).map_err(|error| {
+        crate::error::Failure::Io(format!(
+            "read manifest directory {}: {error}",
+            manifests_dir.display()
+        ))
+    })?;
+    for vault_entry in vault_entries {
+        let vault_entry = vault_entry.map_err(|error| {
+            crate::error::Failure::Io(format!("iterate manifest vault dir: {error}"))
+        })?;
+        let vault_path = vault_entry.path();
+        if !vault_path.is_dir() {
+            continue;
+        }
+        let vault_name = vault_entry.file_name();
+        let vault_id = vault_name.to_str().ok_or_else(|| {
+            crate::error::Failure::InvalidConfig(
+                "non-UTF-8 vault directory under manifest_root".to_owned(),
+            )
+        })?;
+        super::validate_vault_id(vault_id)?;
+        load_vault_manifests(&vault_path, vault_id, &mut manifests)?;
+    }
+    Ok(manifests)
+}
+
+fn load_vault_manifests(
+    vault_path: &std::path::Path,
+    vault_id: &str,
+    manifests: &mut std::collections::BTreeMap<String, super::SignedRemoteManifest>,
+) -> crate::error::Result<()> {
+    let file_entries = std::fs::read_dir(vault_path).map_err(|error| {
+        crate::error::Failure::Io(format!(
+            "read vault manifest dir {}: {error}",
+            vault_path.display()
+        ))
+    })?;
+    for file_entry in file_entries {
+        let file_entry = file_entry.map_err(|error| {
+            crate::error::Failure::Io(format!("iterate vault manifest files: {error}"))
+        })?;
+        let file_path = file_entry.path();
+        let metadata = std::fs::symlink_metadata(&file_path).map_err(|error| {
+            crate::error::Failure::Io(format!(
+                "stat manifest file {}: {error}",
+                file_path.display()
+            ))
+        })?;
+        if !metadata.is_file() {
+            continue;
+        }
+        let file_name = file_entry.file_name();
+        let name_str = file_name.to_str().ok_or_else(|| {
+            crate::error::Failure::InvalidConfig("non-UTF-8 manifest filename".to_owned())
+        })?;
+        if !name_str.ends_with(".json") {
+            continue;
+        }
+        if metadata.len() > super::MAX_REMOTE_MANIFEST_BYTES {
+            return Err(crate::error::Failure::SizeLimitExceeded {
+                actual_bytes: metadata.len(),
+                limit_bytes: super::MAX_REMOTE_MANIFEST_BYTES,
+            });
+        }
+        if manifests.len() as u64 >= super::MAX_REMOTE_MANIFEST_LIST {
+            return Err(crate::error::Failure::SizeLimitExceeded {
+                actual_bytes: (manifests.len() as u64).saturating_add(1),
+                limit_bytes: super::MAX_REMOTE_MANIFEST_LIST,
+            });
+        }
+        let key = format!("manifests/{vault_id}/{name_str}");
+        let _ = super::parse_manifest_summary_key(vault_id, &key)?;
+        let raw = std::fs::read(&file_path).map_err(|error| {
+            crate::error::Failure::Io(format!(
+                "read persisted manifest {}: {error}",
+                file_path.display()
+            ))
+        })?;
+        if raw.len() as u64 > super::MAX_REMOTE_MANIFEST_BYTES {
+            return Err(crate::error::Failure::SizeLimitExceeded {
+                actual_bytes: raw.len() as u64,
+                limit_bytes: super::MAX_REMOTE_MANIFEST_BYTES,
+            });
+        }
+        let manifest: super::SignedRemoteManifest =
+            serde_json::from_slice(&raw).map_err(|error| {
+                crate::error::Failure::Protocol(format!("parse persisted manifest {key}: {error}"))
+            })?;
+        if manifest.vault_id != vault_id || manifest.object_key()? != key {
+            return Err(crate::error::Failure::VerificationFailed(format!(
+                "persisted manifest {key} disagrees with its vault/key identity"
+            )));
+        }
+        manifests.insert(key, manifest);
+    }
+    Ok(())
 }
 
 fn write_synced_blob(path: &std::path::Path, bytes: &[u8]) -> crate::error::Result<()> {

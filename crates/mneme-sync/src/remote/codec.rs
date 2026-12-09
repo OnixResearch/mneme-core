@@ -32,10 +32,12 @@ const ENCRYPTION_KEY_LEN: usize = 32;
 const FLAG_NONE: u8 = 0x00;
 const FLAG_ZSTD_COMPRESSED: u8 = 0x01;
 const ZSTD_LEVEL: i32 = 3;
+const ZSTD_MIN_WINDOW_LOG: u32 = 10;
+const ZSTD_MAX_WINDOW_LOG: u32 = 27;
 
 /// 32-byte client-side AEAD key (`XChaCha20Poly1305`) zeroized on drop and
 /// strictly redacted in `Debug` output.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct RemoteEncryptionKey {
     bytes: [u8; ENCRYPTION_KEY_LEN],
 }
@@ -290,18 +292,31 @@ fn frame_plaintext_zstd(compressed: &[u8]) -> Vec<u8> {
 }
 
 fn bounded_zstd_decompress(compressed: &[u8], max_bytes: u64) -> crate::error::Result<Vec<u8>> {
-    let decoder = zstd::stream::read::Decoder::new(compressed).map_err(|error| {
+    let mut decoder = zstd::stream::read::Decoder::new(compressed).map_err(|error| {
         crate::error::Failure::VerificationFailed(format!(
             "invalid zstd header in remote blob: {error}"
+        ))
+    })?;
+    let window_log = zstd_window_log_for_limit(max_bytes);
+    decoder.window_log_max(window_log).map_err(|error| {
+        crate::error::Failure::VerificationFailed(format!(
+            "configure zstd window_log_max({window_log}): {error}"
         ))
     })?;
     let limit_plus_one = max_bytes.saturating_add(1);
     let mut limited = decoder.take(limit_plus_one);
     let mut output = Vec::new();
     limited.read_to_end(&mut output).map_err(|error| {
-        crate::error::Failure::VerificationFailed(format!(
-            "zstd decompression failed for remote blob: {error}"
-        ))
+        if error.to_string().contains("too much memory") {
+            crate::error::Failure::SizeLimitExceeded {
+                actual_bytes: limit_plus_one,
+                limit_bytes: max_bytes,
+            }
+        } else {
+            crate::error::Failure::VerificationFailed(format!(
+                "zstd decompression failed for remote blob: {error}"
+            ))
+        }
     })?;
     let actual_bytes = output.len() as u64;
     if actual_bytes > max_bytes {
@@ -311,6 +326,14 @@ fn bounded_zstd_decompress(compressed: &[u8], max_bytes: u64) -> crate::error::R
         });
     }
     Ok(output)
+}
+
+fn zstd_window_log_for_limit(max_bytes: u64) -> u32 {
+    if max_bytes <= (1_u64 << ZSTD_MIN_WINDOW_LOG) {
+        return ZSTD_MIN_WINDOW_LOG;
+    }
+    let ceil_log2 = u64::BITS.saturating_sub(max_bytes.saturating_sub(1).leading_zeros());
+    ceil_log2.clamp(ZSTD_MIN_WINDOW_LOG, ZSTD_MAX_WINDOW_LOG)
 }
 
 fn build_blob_aad(vault_id: &str, digest: &mneme_core::ContentDigest, flags: u8) -> Vec<u8> {
