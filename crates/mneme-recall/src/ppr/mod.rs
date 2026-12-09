@@ -3,17 +3,24 @@
 //! Builds an ephemeral heterogeneous graph strictly from visible, accepted,
 //! non-suppressed records inside the request's `CachedIndex` and
 //! `mneme_memory::View` snapshot:
-//! - eligible accepted `Relation` edges (excluding `proposed`/`rejected`),
+//! - eligible accepted `Relation` edges (excluding `proposed`/`rejected` and
+//!   never silently promoting `alias_of` proposals),
+//! - accepted visible `same_entity` epistemic e-graph equivalence edges
+//!   (when `Config::include_alias_equivalences` is enabled),
 //! - `Entity <-> Assertion` membership edges,
-//! - eligible `Supports` `Assertion <-> SourceRevision` edges, and
+//! - eligible `Supports` `Assertion <-> SourceRevision` edges deduplicated by
+//!   canonical corroboration roots, and
 //! - `Episode <-> SourceRevision` edges.
 //!
 //! Seeds are weighted by `s_0(u) / ln(e + deg(u))` to resist hub dilution,
 //! walked deterministically via canonical-`RecordId`-ordered ACL push or bounded
 //! power iteration while charging every edge traversal to `WorkBudget`, and
 //! projected directly onto existing indexed `assertion:{id}` and
-//! `source:{id}:{rev}` candidates.
+//! `source:{id}:{rev}` candidates with corroboration-root anti-inflation
+//! clustering.
 // Octet structural exception: domain-qualified names and macro-only imports are intentional
+
+pub(crate) mod equivalence;
 
 /// Index/algorithm version reported for `Mode::GraphPpr`.
 pub const GRAPH_INDEX_VERSION: &str = "mneme-graph-ppr-v1";
@@ -37,6 +44,9 @@ pub const MAX_SEED_ENTITIES: u32 = 64;
 pub const MAX_RELATION_TYPES: u32 = 32;
 /// Longest allowed relation type name, in bytes.
 pub const MAX_RELATION_TYPE_BYTES: u32 = 128;
+/// Maximum equivalence-class size wired as an all-pairs clique before falling
+/// back to a canonical-representative star to keep edge count `O(N)`.
+const MAX_CLIQUE_EQUIVALENCE_SIZE: usize = 32;
 
 /// Whether `Relation` edges are traversed only forward or in both directions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,8 +76,8 @@ pub struct Config {
     /// relation types are followed.
     pub relation_types: std::collections::BTreeSet<String>,
     /// Directionality of `Relation` edges (`Entity <-> Assertion`,
-    /// `Assertion <-> Source`, and `Episode <-> Source` are always traversable
-    /// in both directions so query seeds can reach connected claims).
+    /// `Assertion <-> Source`, `Episode <-> Source`, and accepted `same_entity`
+    /// equivalence edges are always traversable in both directions).
     pub direction: EdgeDirection,
     /// Teleport probability `alpha` in `(0.0, 1.0)`.
     pub damping: f64,
@@ -82,6 +92,10 @@ pub struct Config {
     pub max_lexical_seeds: u32,
     /// Deterministic solver algorithm.
     pub solver: Solver,
+    /// Whether accepted visible `same_entity` assertions and `same_entity`
+    /// relations bridge equivalent entities via undirected epistemic e-graph
+    /// equivalence edges (`AliasEquivalencePolicy::ExplicitOnly`).
+    pub include_alias_equivalences: bool,
 }
 
 impl Config {
@@ -97,6 +111,7 @@ impl Config {
             max_pushes: DEFAULT_MAX_PUSHES,
             max_lexical_seeds: DEFAULT_MAX_LEXICAL_SEEDS,
             solver: Solver::AclPush,
+            include_alias_equivalences: true,
         }
     }
 }
@@ -192,14 +207,19 @@ pub(crate) struct RunOutput {
     pub ranking: Vec<(String, f64)>,
     /// Number of edge traversals charged during diffusion.
     pub work: u64,
+    /// Whether the ACL push solver hit `max_pushes` before all residuals settled.
+    pub truncated: bool,
 }
 
 /// Ephemeral heterogeneous graph built from one pinned view and `CachedIndex`.
 struct Graph {
     nodes: std::collections::BTreeSet<Node>,
     adjacency: std::collections::BTreeMap<Node, std::collections::BTreeSet<Node>>,
-    in_degree: std::collections::BTreeMap<Node, u64>,
     citable_ids: std::collections::BTreeMap<Node, String>,
+    root_clusters: std::collections::BTreeMap<Node, equivalence::RootClusterKey>,
+    transitions: std::collections::BTreeMap<Node, Vec<(Node, f64)>>,
+    out_weight: std::collections::BTreeMap<Node, f64>,
+    in_weight: std::collections::BTreeMap<Node, f64>,
 }
 
 impl Graph {
@@ -207,8 +227,11 @@ impl Graph {
         Graph {
             nodes: std::collections::BTreeSet::new(),
             adjacency: std::collections::BTreeMap::new(),
-            in_degree: std::collections::BTreeMap::new(),
             citable_ids: std::collections::BTreeMap::new(),
+            root_clusters: std::collections::BTreeMap::new(),
+            transitions: std::collections::BTreeMap::new(),
+            out_weight: std::collections::BTreeMap::new(),
+            in_weight: std::collections::BTreeMap::new(),
         }
     }
 
@@ -216,11 +239,7 @@ impl Graph {
         if !self.nodes.contains(&from) || !self.nodes.contains(&to) || from == to {
             return;
         }
-        let is_inserted = self.adjacency.entry(from).or_default().insert(to);
-        if is_inserted {
-            let slot = self.in_degree.entry(to).or_insert(0);
-            *slot = slot.saturating_add(1);
-        }
+        self.adjacency.entry(from).or_default().insert(to);
     }
 
     fn add_undirected_edge(&mut self, left: Node, right: Node) {
@@ -228,15 +247,68 @@ impl Graph {
         self.add_edge(right, left);
     }
 
-    fn out_degree(&self, node: Node) -> usize {
-        self.adjacency
-            .get(&node)
-            .map_or(0, std::collections::BTreeSet::len)
+    /// Precompute corroboration-cluster-normalized transition probabilities and
+    /// effective degrees so adding `K` duplicate derivations sharing one source
+    /// root never inflates mass or perturbs entity degrees.
+    fn finalize_transitions(
+        &mut self,
+        budget: &mut crate::engine::WorkBudget,
+    ) -> crate::engine::AttemptResult<()> {
+        self.transitions.clear();
+        self.out_weight.clear();
+        self.in_weight.clear();
+        for (&node, neighbors) in &self.adjacency {
+            if neighbors.is_empty() {
+                continue;
+            }
+            let mut claim_cluster_counts: std::collections::BTreeMap<
+                &equivalence::RootClusterKey,
+                usize,
+            > = std::collections::BTreeMap::new();
+            for &neighbor in neighbors {
+                if matches!(neighbor, Node::Assertion(_))
+                    && let Some(key) = self.root_clusters.get(&neighbor)
+                {
+                    let slot = claim_cluster_counts.entry(key).or_insert(0);
+                    *slot = slot.saturating_add(1);
+                }
+            }
+            let mut raw_weights = Vec::with_capacity(neighbors.len());
+            let mut total = 0.0_f64;
+            for &neighbor in neighbors {
+                budget.charge(1)?;
+                let weight = if matches!(neighbor, Node::Assertion(_))
+                    && let Some(key) = self.root_clusters.get(&neighbor)
+                {
+                    let count = claim_cluster_counts.get(key).copied().unwrap_or(1).max(1);
+                    1.0 / (count as f64)
+                } else {
+                    1.0
+                };
+                total += weight;
+                raw_weights.push((neighbor, weight));
+            }
+            if total <= 0.0 || !total.is_finite() {
+                continue;
+            }
+            self.out_weight.insert(node, total);
+            let mut probs = Vec::with_capacity(raw_weights.len());
+            for (neighbor, weight) in raw_weights {
+                *self.in_weight.entry(neighbor).or_insert(0.0) += weight;
+                probs.push((neighbor, weight / total));
+            }
+            self.transitions.insert(node, probs);
+        }
+        Ok(())
+    }
+
+    fn effective_out_degree(&self, node: Node) -> f64 {
+        self.out_weight.get(&node).copied().unwrap_or(0.0)
     }
 
     fn total_degree(&self, node: Node) -> f64 {
-        let out_deg = self.out_degree(node) as f64;
-        let in_deg = self.in_degree.get(&node).copied().unwrap_or(0) as f64;
+        let out_deg = self.effective_out_degree(node);
+        let in_deg = self.in_weight.get(&node).copied().unwrap_or(0.0);
         out_deg + in_deg
     }
 }
@@ -265,11 +337,12 @@ pub(crate) fn rank(inputs: RankInputs<'_>) -> crate::engine::AttemptResult<RunOu
         budget,
     } = inputs;
     budget.check()?;
-    let graph = build_graph(index, view, request, config, budget)?;
+    let graph = build_graph(index, view, request, query_plan, config, budget)?;
     if graph.citable_ids.is_empty() {
         return Ok(RunOutput {
             ranking: Vec::new(),
             work: 0,
+            truncated: false,
         });
     }
     let seeds = build_seed_vector(SeedInputs {
@@ -284,79 +357,73 @@ pub(crate) fn rank(inputs: RankInputs<'_>) -> crate::engine::AttemptResult<RunOu
         return Ok(RunOutput {
             ranking: Vec::new(),
             work: 0,
+            truncated: false,
         });
     }
-    let (pi, work) = if config.solver == Solver::AclPush {
+    let (pi, work, truncated) = if config.solver == Solver::AclPush {
         run_acl_push(&graph, &seeds, config, budget)?
     } else {
-        run_power_iteration(&graph, &seeds, config, budget)?
+        let (pi, work) = run_power_iteration(&graph, &seeds, config, budget)?;
+        (pi, work, false)
     };
-    let mut ranking = project_citable(&graph, &pi, config);
-    if let Some(allowed) = query_plan.allowed_docs {
-        let allowed_ids: std::collections::BTreeSet<&str> = allowed
-            .iter()
-            .filter_map(|doc_idx| index.documents.get(*doc_idx).map(|doc| doc.id.as_str()))
-            .collect();
-        ranking.retain(|(id, _)| allowed_ids.contains(id.as_str()));
-    }
-    Ok(RunOutput { ranking, work })
+    let ranking = project_citable(&graph, index, view, query_plan, &pi, config);
+    Ok(RunOutput {
+        ranking,
+        work,
+        truncated,
+    })
 }
 
 fn build_graph(
     index: &crate::model::CachedIndex,
     view: &mneme_memory::View,
     request: &crate::model::Request,
+    query_plan: &crate::engine::QueryPlanContext<'_>,
     config: &Config,
     budget: &mut crate::engine::WorkBudget,
 ) -> crate::engine::AttemptResult<Graph> {
     let mut graph = Graph::new();
-    collect_eligible_entities(&mut graph, view, request, budget)?;
-    collect_indexed_nodes(&mut graph, index, budget)?;
-    connect_relations(&mut graph, view, request, config, budget)?;
-    connect_indexed_edges(&mut graph, index, view, budget)?;
-    Ok(graph)
-}
-
-fn collect_eligible_entities(
-    graph: &mut Graph,
-    view: &mneme_memory::View,
-    request: &crate::model::Request,
-    budget: &mut crate::engine::WorkBudget,
-) -> crate::engine::AttemptResult<()> {
-    for record in &view.snapshot().records {
-        if record.kind != mneme_core::RecordKind::Entity {
-            continue;
-        }
-        budget.charge(1)?;
-        if !is_record_visible(request, &record.scope) {
-            continue;
-        }
-        if view.suppression_for(record).is_some() || view.is_withdrawn(record.record_id) {
-            continue;
-        }
-        if !is_record_accepted(record) {
-            continue;
-        }
-        graph.nodes.insert(Node::Entity(record.record_id));
+    let eligible_entities = equivalence::collect_eligible_entity_ids(view, request, budget)?;
+    for &entity_id in &eligible_entities {
+        graph.nodes.insert(Node::Entity(entity_id));
     }
-    Ok(())
+    collect_indexed_nodes(&mut graph, index, view, budget)?;
+    connect_relations(&mut graph, view, request, config, budget)?;
+    if config.include_alias_equivalences {
+        connect_alias_equivalences(
+            &mut graph,
+            &eligible_entities,
+            view,
+            request,
+            query_plan.temporal_plan.constraint.as_ref(),
+            budget,
+        )?;
+    }
+    connect_indexed_edges(&mut graph, index, view, budget)?;
+    graph.finalize_transitions(budget)?;
+    Ok(graph)
 }
 
 fn collect_indexed_nodes(
     graph: &mut Graph,
     index: &crate::model::CachedIndex,
+    view: &mneme_memory::View,
     budget: &mut crate::engine::WorkBudget,
 ) -> crate::engine::AttemptResult<()> {
     for document in &index.documents {
         budget.charge(1)?;
         if document.kind == crate::model::ContentKind::Claim {
-            if !is_claim_eligible(document) {
+            if !equivalence::is_claim_eligible(document) {
                 continue;
             }
             if let Some(assertion_id) = document.assertion {
                 let node = Node::Assertion(assertion_id);
                 graph.nodes.insert(node);
                 graph.citable_ids.insert(node, document.id.clone());
+                graph.root_clusters.insert(
+                    node,
+                    equivalence::canonical_corroboration_key(document, view),
+                );
             }
         } else if document.kind == crate::model::ContentKind::SourceExcerpt {
             if let (Some(source_id), Some(source_rev)) = (document.source, document.source_revision)
@@ -364,6 +431,10 @@ fn collect_indexed_nodes(
                 let node = Node::Source(source_id, source_rev);
                 graph.nodes.insert(node);
                 graph.citable_ids.insert(node, document.id.clone());
+                graph.root_clusters.insert(
+                    node,
+                    equivalence::canonical_corroboration_key(document, view),
+                );
             }
         } else if document.kind == crate::model::ContentKind::EpisodeSummary
             && let Some(episode_id) = document.episode
@@ -386,22 +457,22 @@ fn connect_relations(
             continue;
         }
         budget.charge(1)?;
-        if !is_record_visible(request, &record.scope) {
+        if !equivalence::is_record_visible(request, &record.scope) {
             continue;
         }
         if view.suppression_for(record).is_some() || view.is_withdrawn(record.record_id) {
             continue;
         }
-        if !is_record_accepted(record) {
+        if !equivalence::is_record_accepted(record) {
             continue;
         }
-        if !is_relation_type_allowed(record, &config.relation_types) {
+        if !is_relation_type_allowed(record, config) {
             continue;
         }
-        let Some(from_id) = reference_target(record, "from") else {
+        let Some(from_id) = equivalence::reference_target(record, "from") else {
             continue;
         };
-        let Some(to_id) = reference_target(record, "to") else {
+        let Some(to_id) = equivalence::reference_target(record, "to") else {
             continue;
         };
         let Some(from_node) = resolve_relation_node(graph, from_id) else {
@@ -419,6 +490,46 @@ fn connect_relations(
     Ok(())
 }
 
+fn connect_alias_equivalences(
+    graph: &mut Graph,
+    eligible_entities: &std::collections::BTreeSet<mneme_core::RecordId>,
+    view: &mneme_memory::View,
+    request: &crate::model::Request,
+    temporal_constraint: Option<&crate::temporal::TemporalConstraint>,
+    budget: &mut crate::engine::WorkBudget,
+) -> crate::engine::AttemptResult<()> {
+    let equivalences = equivalence::build_entity_equivalences(
+        eligible_entities,
+        view,
+        request,
+        temporal_constraint,
+        budget,
+    )?;
+    for (&canonical_root, members) in equivalences.components() {
+        if members.len() <= 1 {
+            continue;
+        }
+        if members.len() <= MAX_CLIQUE_EQUIVALENCE_SIZE {
+            let ordered: Vec<mneme_core::RecordId> = members.iter().copied().collect();
+            for (idx, &left) in ordered.iter().enumerate() {
+                for &right in ordered.iter().skip(idx.saturating_add(1)) {
+                    budget.charge(1)?;
+                    graph.add_undirected_edge(Node::Entity(left), Node::Entity(right));
+                }
+            }
+        } else {
+            for &member in members {
+                if member == canonical_root {
+                    continue;
+                }
+                budget.charge(1)?;
+                graph.add_undirected_edge(Node::Entity(canonical_root), Node::Entity(member));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn connect_indexed_edges(
     graph: &mut Graph,
     index: &crate::model::CachedIndex,
@@ -428,7 +539,7 @@ fn connect_indexed_edges(
     for document in &index.documents {
         budget.charge(1)?;
         if document.kind == crate::model::ContentKind::Claim {
-            if !is_claim_eligible(document) {
+            if !equivalence::is_claim_eligible(document) {
                 continue;
             }
             let Some(assertion_id) = document.assertion else {
@@ -459,6 +570,8 @@ fn connect_claim_evidence(
     evidence_list: &[crate::model::Evidence],
     budget: &mut crate::engine::WorkBudget,
 ) -> crate::engine::AttemptResult<()> {
+    let mut seen_roots: std::collections::BTreeSet<(mneme_core::RecordId, mneme_core::RevisionId)> =
+        std::collections::BTreeSet::new();
     for evidence in evidence_list {
         budget.charge(1)?;
         if evidence.relation != mneme_memory::SupportRelation::Supports {
@@ -470,9 +583,25 @@ fn connect_claim_evidence(
         {
             continue;
         }
-        if let Some(source_rev) = evidence.source_revision {
-            let source_node = Node::Source(evidence.source, source_rev);
-            graph.add_undirected_edge(assertion_node, source_node);
+        let Some(source_rev) = evidence.source_revision else {
+            continue;
+        };
+        let pin = mneme_core::SourcePin::new(evidence.source, source_rev);
+        let roots = match view.source_roots(pin) {
+            Ok(resolved) if !resolved.is_empty() => resolved,
+            _ => std::collections::BTreeSet::from([(evidence.source, source_rev)]),
+        };
+        for (root_id, root_rev) in roots {
+            if !seen_roots.insert((root_id, root_rev)) {
+                continue;
+            }
+            let root_node = Node::Source(root_id, root_rev);
+            let target = if graph.nodes.contains(&root_node) {
+                root_node
+            } else {
+                Node::Source(evidence.source, source_rev)
+            };
+            graph.add_undirected_edge(assertion_node, target);
         }
     }
     Ok(())
@@ -569,7 +698,7 @@ fn run_acl_push(
     seeds: &std::collections::BTreeMap<Node, f64>,
     config: &Config,
     budget: &mut crate::engine::WorkBudget,
-) -> crate::engine::AttemptResult<(std::collections::BTreeMap<Node, f64>, u64)> {
+) -> crate::engine::AttemptResult<(std::collections::BTreeMap<Node, f64>, u64, bool)> {
     let alpha = config.damping;
     let one_minus_alpha = 1.0 - alpha;
     let eps = config.push_tolerance;
@@ -578,7 +707,7 @@ fn run_acl_push(
     let mut active: std::collections::BTreeSet<Node> = residual
         .iter()
         .filter_map(|(&node, &r_val)| {
-            needs_push(r_val, graph.out_degree(node), eps).then_some(node)
+            needs_push(r_val, graph.effective_out_degree(node), eps).then_some(node)
         })
         .collect();
     let mut work: u64 = 0;
@@ -587,40 +716,39 @@ fn run_acl_push(
             break;
         };
         let r_val = residual.remove(&node).unwrap_or(0.0);
-        let out_deg = graph.out_degree(node);
+        let out_deg = graph.effective_out_degree(node);
         if !needs_push(r_val, out_deg, eps) {
             continue;
         }
         *pi.entry(node).or_insert(0.0) += alpha * r_val;
-        if out_deg == 0 {
+        let Some(neighbors) = graph.transitions.get(&node) else {
             budget.charge(1)?;
             work = work.saturating_add(1);
             continue;
-        }
-        let share = one_minus_alpha * r_val / (out_deg as f64);
-        if let Some(neighbors) = graph.adjacency.get(&node) {
-            for &neighbor in neighbors {
-                budget.charge(1)?;
-                work = work.saturating_add(1);
-                let next_r = residual.entry(neighbor).or_insert(0.0);
-                *next_r += share;
-                if needs_push(*next_r, graph.out_degree(neighbor), eps) {
-                    active.insert(neighbor);
-                }
+        };
+        let push_mass = one_minus_alpha * r_val;
+        for &(neighbor, prob) in neighbors {
+            budget.charge(1)?;
+            work = work.saturating_add(1);
+            let next_r = residual.entry(neighbor).or_insert(0.0);
+            *next_r += push_mass * prob;
+            if needs_push(*next_r, graph.effective_out_degree(neighbor), eps) {
+                active.insert(neighbor);
             }
         }
     }
-    Ok((pi, work))
+    let truncated = !active.is_empty();
+    Ok((pi, work, truncated))
 }
 
-fn needs_push(residual: f64, out_degree: usize, eps: f64) -> bool {
+fn needs_push(residual: f64, out_degree: f64, eps: f64) -> bool {
     if !residual.is_finite() || residual <= 0.0 {
         return false;
     }
-    if out_degree == 0 {
+    if out_degree <= 0.0 {
         residual >= eps
     } else {
-        (residual / (out_degree as f64)) >= eps
+        (residual / out_degree) >= eps
     }
 }
 
@@ -644,20 +772,17 @@ fn run_power_iteration(
             if !mass.is_finite() || mass <= 0.0 {
                 continue;
             }
-            let out_deg = graph.out_degree(node);
-            if out_deg == 0 {
+            let Some(neighbors) = graph.transitions.get(&node) else {
                 dangling_mass += one_minus_alpha * mass;
                 budget.charge(1)?;
                 work = work.saturating_add(1);
                 continue;
-            }
-            let share = one_minus_alpha * mass / (out_deg as f64);
-            if let Some(neighbors) = graph.adjacency.get(&node) {
-                for &neighbor in neighbors {
-                    budget.charge(1)?;
-                    work = work.saturating_add(1);
-                    *next.entry(neighbor).or_insert(0.0) += share;
-                }
+            };
+            let spread = one_minus_alpha * mass;
+            for &(neighbor, prob) in neighbors {
+                budget.charge(1)?;
+                work = work.saturating_add(1);
+                *next.entry(neighbor).or_insert(0.0) += spread * prob;
             }
         }
         if dangling_mass > 0.0 {
@@ -672,6 +797,9 @@ fn run_power_iteration(
 
 fn project_citable(
     graph: &Graph,
+    index: &crate::model::CachedIndex,
+    view: &mneme_memory::View,
+    query_plan: &crate::engine::QueryPlanContext<'_>,
     pi: &std::collections::BTreeMap<Node, f64>,
     config: &Config,
 ) -> Vec<(String, f64)> {
@@ -680,101 +808,42 @@ fn project_citable(
     } else {
         config.push_tolerance
     };
+    let allowed_ids: Option<std::collections::BTreeSet<&str>> =
+        query_plan.allowed_docs.map(|docs| {
+            docs.iter()
+                .filter_map(|doc_idx| index.documents.get(*doc_idx).map(|doc| doc.id.as_str()))
+                .collect()
+        });
     let mut entries = Vec::with_capacity(graph.citable_ids.len());
     for (&node, &mass) in pi {
         if !mass.is_finite() || mass <= floor {
             continue;
         }
         if let Some(doc_id) = graph.citable_ids.get(&node) {
+            if allowed_ids
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(doc_id.as_str()))
+            {
+                continue;
+            }
             entries.push((doc_id.clone(), mass));
         }
     }
-    entries.sort_by(|left, right| {
-        right
-            .1
-            .total_cmp(&left.1)
-            .then_with(|| left.0.cmp(&right.0))
-    });
-    entries
+    equivalence::attenuate_by_corroboration_cluster(entries, index, view)
 }
 
-fn is_record_visible(request: &crate::model::Request, scope: &mneme_core::ScopeId) -> bool {
-    mneme_kernel::isolation::record_visible(&mneme_kernel::isolation::VisibilityFacts {
-        same_scope: scope == &request.scope,
-        record_class: scope.class().to_kernel(),
-        include_hypothetical: request.include_hypothetical,
-        record_scope_authorized: request.access.allows(scope),
-    })
-}
-
-fn is_claim_eligible(document: &crate::model::IndexedDocument) -> bool {
-    match &document.claim_status {
-        None => true,
-        Some(status) => !matches!(
-            status.lifecycle.as_str(),
-            "proposed" | "rejected" | "retracted" | "superseded"
-        ),
+fn is_relation_type_allowed(record: &mneme_core::RecordEnvelope, config: &Config) -> bool {
+    let rel_type = equivalence::status_text(record.payload.get("relation-type"));
+    if config.relation_types.is_empty() {
+        // Never silently promote `alias_of` proposals into accepted PPR edges;
+        // `same_entity` is handled explicitly by `connect_alias_equivalences`
+        // when `config.include_alias_equivalences` is enabled.
+        return !matches!(
+            rel_type,
+            Some(mneme_datalog::ALIAS_OF_RELATION | mneme_datalog::SAME_ENTITY_PREDICATE)
+        );
     }
-}
-
-fn is_record_accepted(record: &mneme_core::RecordEnvelope) -> bool {
-    if let Some(status) = status_text(record.payload.get("lifecycle"))
-        && is_excluded_status(status)
-    {
-        return false;
-    }
-    if let Some(status) = status_text(record.payload.get("status"))
-        && is_excluded_status(status)
-    {
-        return false;
-    }
-    if let Some(properties) = record
-        .payload
-        .get("properties")
-        .and_then(mneme_core::Value::as_dictionary)
-    {
-        let prop_status = properties
-            .get(&mneme_core::Value::symbol("status"))
-            .or_else(|| properties.get(&mneme_core::Value::string("status")));
-        if let Some(status) = status_text(prop_status)
-            && is_excluded_status(status)
-        {
-            return false;
-        }
-    }
-    true
-}
-
-fn status_text(value: Option<&mneme_core::Value>) -> Option<&str> {
-    value.and_then(|item| {
-        item.as_symbol()
-            .map(mneme_core::Symbol::as_str)
-            .or_else(|| item.as_string())
-    })
-}
-
-fn is_excluded_status(status: &str) -> bool {
-    matches!(status, "proposed" | "rejected" | "retracted" | "superseded")
-}
-
-fn is_relation_type_allowed(
-    record: &mneme_core::RecordEnvelope,
-    allowed: &std::collections::BTreeSet<String>,
-) -> bool {
-    if allowed.is_empty() {
-        return true;
-    }
-    let rel_type = status_text(record.payload.get("relation-type"));
-    rel_type.is_some_and(|name| allowed.contains(name))
-}
-
-fn reference_target(
-    record: &mneme_core::RecordEnvelope,
-    field: &str,
-) -> Option<mneme_core::RecordId> {
-    let value = record.payload.get(field)?;
-    let reference = mneme_core::Reference::from_value(value, &mneme_core::Path::root()).ok()?;
-    reference.target()
+    rel_type.is_some_and(|name| config.relation_types.contains(name))
 }
 
 fn resolve_relation_node(graph: &Graph, id: mneme_core::RecordId) -> Option<Node> {

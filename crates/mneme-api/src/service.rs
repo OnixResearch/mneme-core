@@ -805,6 +805,7 @@ impl ApiService {
             },
             limits: query.limits.clone(),
             incomplete_extents: query.incomplete_extents.clone(),
+            hydrate_citable: false,
         })
     }
 

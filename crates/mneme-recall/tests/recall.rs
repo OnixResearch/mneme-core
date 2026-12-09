@@ -786,6 +786,7 @@ fn structured_request(bundle: mneme_datalog::RuleBundle) -> mneme_recall::Struct
             max_recursion_depth: 32,
         },
         incomplete_extents: std::collections::BTreeSet::new(),
+        hydrate_citable: false,
     }
 }
 

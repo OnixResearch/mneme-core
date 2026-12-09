@@ -18,9 +18,12 @@
 //! - Rows are ordered by distance or by record identity, as [`Order`] selects.
 //!
 //! The rows are structured candidates: they carry their derivations and
-//! evidence roots but are not claim or excerpt candidates. Connecting a row to
-//! the reader-facing candidates of the records it names is a separate,
-//! undecided contract, recorded in `docs/entity-seeded-recall.md`.
+//! evidence roots but are not claim or excerpt candidates. Call
+//! [`Profile::hydrated_structured_request`] to hydrate reached entities and
+//! assertions directly into ranked citable `Claim` and pinned `SourceExcerpt`
+//! candidates that fuse cleanly with lexical, semantic, and graph-PPR modes.
+
+pub(crate) mod hydrate;
 
 /// The profile's bundle identity.
 pub const PROFILE_ID: &str = "mneme-entity-seeded-expansion";
@@ -203,7 +206,17 @@ impl Profile {
             query: mneme_datalog::Query::all(OUTPUT_PREDICATE, self.max_rows),
             limits: self.limits.clone(),
             incomplete_extents: std::collections::BTreeSet::new(),
+            hydrate_citable: false,
         })
+    }
+
+    /// The structured recall request that evaluates this profile and hydrates
+    /// reached entities and assertions into ranked citable `Claim` and pinned
+    /// `SourceExcerpt` candidates.
+    pub fn hydrated_structured_request(&self) -> Result<crate::model::StructuredRequest, Refusal> {
+        let mut request = self.structured_request()?;
+        request.hydrate_citable = true;
+        Ok(request)
     }
 }
 
