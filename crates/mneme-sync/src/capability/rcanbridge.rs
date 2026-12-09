@@ -104,13 +104,20 @@ impl RcanBridgeEnvelope {
         Ok(bytes)
     }
 
-    /// Deserialize an [`RcanBridgeEnvelope`] from JSON bytes, enforcing
-    /// [`MAX_RCAN_BRIDGE_ENVELOPE_BYTES`] and `deny_unknown_fields` fail-closed.
+    /// Deserialize an [`RcanBridgeEnvelope`] from canonical compact JSON bytes,
+    /// enforcing [`MAX_RCAN_BRIDGE_ENVELOPE_BYTES`], `deny_unknown_fields`, and
+    /// exact canonical byte round-trip equality fail-closed.
     pub fn decode_json(bytes: &[u8]) -> crate::error::Result<Self> {
         check_envelope_byte_bound(bytes.len() as u64)?;
-        serde_json::from_slice(bytes).map_err(|error| {
+        let envelope: Self = serde_json::from_slice(bytes).map_err(|error| {
             crate::error::Failure::CapabilityDenied(format!("decode RCAN bridge envelope: {error}"))
-        })
+        })?;
+        if envelope.encode_json()? != bytes {
+            return Err(crate::error::Failure::CapabilityDenied(
+                "non-canonical RCAN bridge JSON encoding".to_owned(),
+            ));
+        }
+        Ok(envelope)
     }
 }
 
