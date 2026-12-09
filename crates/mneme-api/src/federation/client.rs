@@ -268,7 +268,7 @@ impl VaultFederationClient {
 
     /// Connect over Iroh to `addr` using [`super::protocol::FEDERATION_ALPN`].
     pub fn connect_iroh(endpoint: iroh::Endpoint, addr: impl Into<iroh::EndpointAddr>) -> Self {
-        Self::with_inner(irpc_iroh::client(
+        Self::with_inner(irpc::Client::iroh(
             endpoint,
             addr,
             super::protocol::FEDERATION_ALPN,

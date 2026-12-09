@@ -18,13 +18,16 @@ pub mod capability;
 pub mod discovery;
 pub mod error;
 pub mod node;
+pub mod ping;
 pub mod protocol;
 pub mod rbsr;
 pub mod sim;
 pub mod state;
+pub mod ticket;
 pub mod transparency;
 pub mod transport;
 pub mod trust;
+pub mod watch;
 
 pub use blobstore::{DiskBlobEntry, DiskBlobStore, DiskBlobsProtocol, DownloadedBlob};
 pub use bundle::{
@@ -74,6 +77,10 @@ pub use node::{
     PullOutcome, PullRequest, SyncNode, SyncNodeConfig, SyncTransferStats, VaultGossipTopic,
     WorkspaceConfigFactory,
 };
+pub use ping::{
+    AllowlistedPingProtocol, DEFAULT_PING_TIMEOUT_SECS, MAX_CONCURRENT_PING_CONNECTIONS, PING_ALPN,
+    PeerPingReport,
+};
 pub use protocol::{
     AllowlistedProtocol, BlobDigestRef, CONTROL_STREAM_TIMEOUT_SECS, DiscoveryMode,
     HeadAnnouncement, MAX_CONCURRENT_CONTROL_CONNECTIONS, MAX_CONCURRENT_TRANSPORT_CONNECTIONS,
@@ -89,6 +96,11 @@ pub use rbsr::{
     RbsrResolution, RbsrResponse, RbsrSession, RbsrSet, RbsrSubrange, reconcile_in_memory,
 };
 pub use state::{SyncPaths, SyncReceipt, SyncState, resolve_vault_id, topic_id_for_vault};
+pub use ticket::{
+    MAX_PAIRING_ENDPOINT_ADDRS, MAX_PAIRING_SCOPES, MAX_PAIRING_TICKET_BYTES,
+    MAX_PAIRING_VAULT_ID_BYTES, PAIRING_TICKET_KIND, PAIRING_TICKET_VERSION, PairingDiscoveryMode,
+    VaultPairingTicket, decode_for_vault,
+};
 pub use transparency::{
     EQUIVOCATION_PROOF_SCHEMA, EquivocationProof, SharedTreeHeadTracker, SignedTreeHead,
     WireConsistencyProof, WireInclusionProof,
@@ -98,3 +110,4 @@ pub use trust::{
     AllowedPeer, PeerAllowlist, ScopeAllowance, SharedAllowlist, generate_secret_key,
     load_or_create_secret_key, parse_endpoint_id,
 };
+pub use watch::{SyncHeadState, SyncNodeStatus};

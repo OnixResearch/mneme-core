@@ -18,7 +18,6 @@ mneme-prolog.workspace = true
 iroh.workspace = true
 iroh-base.workspace = true
 irpc.workspace = true
-irpc-iroh.workspace = true
 noq.workspace = true
 postcard.workspace = true
 rcgen.workspace = true

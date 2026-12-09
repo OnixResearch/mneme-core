@@ -616,7 +616,7 @@ pub struct RemoteMissingExplanation {
 }
 
 /// Strictly read-only, revision-pinned `irpc` protocol for remote vault federation.
-#[irpc::rpc_requests(message = VaultFederationMessage, no_spans)]
+#[irpc::rpc_requests(message = VaultFederationMessage)]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum VaultFederationProtocol {
     #[rpc(tx = irpc::channel::oneshot::Sender<Result<HeadState, RpcError>>)]
