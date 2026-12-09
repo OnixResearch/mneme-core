@@ -86,6 +86,7 @@ pub fn validate_vault_alias(alias: &str) -> Result<(), Error> {
     Ok(())
 }
 
+pub mod dualgraph;
 pub mod egraph;
 pub mod justification;
 pub mod maintained;
@@ -94,6 +95,18 @@ pub mod resolution;
 pub mod temporal;
 pub mod watch;
 pub mod zset;
+pub use dualgraph::{
+    ANCHORED_TO_PREDICATE, ANCHORED_TO_RELATION, ASSET_ENTITY_TYPES, ASSET_PREDICATE, AssetKind,
+    COVERED_ASSET_PREDICATE, DERIVED_FROM_RELATION, DUAL_GRAPH_BUNDLE_ID,
+    DUAL_GRAPH_BUNDLE_VERSION, DUAL_GRAPH_SCHEMA_VERSION, DualGraphCoverageReport, DualGraphError,
+    EXPLORATION_ENTITY_TYPES, EXPLORATION_NODE_PREDICATE, ExplorationKind, GOAL_INTENT_PREDICATE,
+    MAX_ASSET_LOCATOR_BYTES, PASSING_VERDICT_OUTCOMES, PROVEN_GOAL_PREDICATE, PROVES_RELATION,
+    SPAWNS_RELATION, STALE_FINDING_PREDICATE, SUPERSEDED_ASSET_PREDICATE, SUPERSEDED_BY_PREDICATE,
+    SUPERSEDES_ASSET_RELATION, SUPERSEDES_RELATION, UNCOVERED_ASSET_PREDICATE,
+    UNPROVEN_GOAL_PREDICATE, YIELDS_RELATION, canonical_asset_key, dual_graph_coverage_bundle,
+    evaluate_dual_graph_coverage, evaluate_dual_graph_coverage_at,
+    evaluate_dual_graph_coverage_in_view, evaluate_dual_graph_coverage_with_service,
+};
 pub use egraph::{
     Action, AstSizeCost, CostModel, DEFAULT_MAX_EGRAPH_REBUILD_ROUNDS, DEFAULT_MAX_EGRAPH_UNIONS,
     EClassTable, EGraphConfig, ENode, ExtractedTerm, LatticeMerge, LatticeOp, MAX_TERM_EXPR_DEPTH,
@@ -1810,6 +1823,13 @@ pub fn build_overlay_eclasses(
     view: &mneme_memory::View,
     request: BuildRequest,
 ) -> Result<EClassTable, Error> {
+    Ok(build_in_view(view, &request)?.eclasses)
+}
+
+pub(crate) fn build_in_view(
+    view: &mneme_memory::View,
+    request: &BuildRequest,
+) -> Result<Build, Error> {
     let start = engine::evaluation_start();
     let snapshot = view.snapshot();
     if request.publish || request.revision != snapshot.revision || &request.access != view.access()
@@ -1854,7 +1874,7 @@ pub fn build_overlay_eclasses(
     };
     let evaluated = engine::build(
         view,
-        &request,
+        request,
         &context,
         &program,
         engine::BuildEnvironment {
@@ -1863,7 +1883,13 @@ pub fn build_overlay_eclasses(
             config,
         },
     );
-    Ok(evaluated.eclasses)
+    Ok(assembled_build(
+        request,
+        program,
+        context,
+        evaluated,
+        Vec::new(),
+    ))
 }
 
 /// Make a scoped snapshot only if an in-memory overlay has records outside
