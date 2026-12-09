@@ -10,6 +10,7 @@
 pub mod command;
 pub mod error;
 pub mod federation;
+mod recall;
 pub mod service;
 
 pub use command::{
@@ -18,6 +19,7 @@ pub use command::{
     parse_bundle, parse_rule,
 };
 pub use error::{ApiError, ApiErrorCode, CallResult, FORGOTTEN_TARGET, UNAVAILABLE_RECORD};
+pub use recall::{MAX_CHUNK_OVERLAP_BYTES, MAX_LANGUAGE_HINT_BYTES};
 pub use service::{
     ApiService, CallResponse, FederatedReasonRequest, FederatedReasonSource,
     FederatedReasonWithSourcesRequest, error_document, error_document_for,
