@@ -119,7 +119,10 @@ fn has_non_empty_prefix(text: &str, prefix: &str) -> bool {
 
 /// Per-scope opt-in admission policy registry.
 ///
-/// Every scope defaults to [`mneme_kernel::scope_policy::AdmissionPolicy::HumanGatedOnly`].
+/// This registry is ephemeral per [`crate::service::Engine`] instance and is not
+/// persisted across workspace reopens: reopening a workspace or constructing a new
+/// [`crate::service::Engine::new`] resets every scope fail-closed to
+/// [`mneme_kernel::scope_policy::AdmissionPolicy::HumanGatedOnly`].
 /// Attempting to register [`mneme_kernel::scope_policy::AdmissionPolicy::PolicyAdmitted`]
 /// on any [`mneme_kernel::scope_policy::ScopeTier::HumanGated`] scope (or with
 /// `policy_version == 0`) is refused fail-closed via
@@ -367,9 +370,13 @@ pub fn parse_policy_admission_provenance(
         .get(POLICY_CRITERIA_KEY)
         .and_then(mneme_core::Value::as_sequence)?;
     let mut criteria = Vec::with_capacity(items.len());
+    let mut seen = std::collections::BTreeSet::new();
     for item in items {
         let symbol = item.as_symbol()?;
         let parsed = PolicyCriterion::parse(symbol.as_str())?;
+        if !seen.insert(parsed) {
+            return None;
+        }
         criteria.push(parsed);
     }
     if criteria.is_empty() {
@@ -401,13 +408,13 @@ pub fn evaluate_admission_evidence(
     let is_erasure_clean = assertion_erasure_clean(view, assertion);
     let is_conflicted = assertion_is_conflicted(view, assertion)?;
     let (independent_root_count, corroboration_clean) = match view
-        .corroboration(assertion.record_id())
+        .corroboration_checked(assertion.record_id())
     {
-        Ok(corroboration) => {
+        Ok((corroboration, is_complete)) => {
             let count = u32::try_from(corroboration.independent_supports).map_err(|_| {
                 crate::failure::EvidenceError::policy("independent root count exceeds u32 bound")
             })?;
-            (count, true)
+            (count, is_complete)
         }
         Err(_) => (0, false),
     };
@@ -453,72 +460,236 @@ fn matched_criteria_for(
     matched
 }
 
-/// Check whether `assertion` and all of its cited evidence, sources, and ancestry
-/// are completely free of retention suppressions, withdrawals, and erasures.
+/// Check whether `assertion` and all of its cited evidence, sources, derivations,
+/// and full transitive ancestry are completely free of retention suppressions,
+/// withdrawals, and erasures.
 pub fn assertion_erasure_clean(
     view: &crate::beliefs::View,
     assertion: &crate::model::AssertionView,
 ) -> bool {
-    if is_envelope_suppressed(view, &assertion.record) {
+    let mut visited_assertions = std::collections::BTreeSet::new();
+    let mut visited_evidence = std::collections::BTreeSet::new();
+    assertion_erasure_clean_visited(
+        view,
+        assertion,
+        &mut visited_assertions,
+        &mut visited_evidence,
+    )
+}
+
+fn assertion_erasure_clean_visited(
+    view: &crate::beliefs::View,
+    assertion: &crate::model::AssertionView,
+    visited_assertions: &mut std::collections::BTreeSet<mneme_core::RecordId>,
+    visited_evidence: &mut std::collections::BTreeSet<mneme_core::RecordId>,
+) -> bool {
+    if visited_assertions.len() as u64 >= crate::beliefs::MAX_ANCESTRY_NODES {
+        return false;
+    }
+    if !visited_assertions.insert(assertion.record_id()) {
+        return true;
+    }
+    if is_envelope_suppressed(view, &assertion.record)
+        || is_target_suppressed(view, assertion.record_id())
+    {
         return false;
     }
     for evidence_id in &assertion.evidence {
-        if is_target_suppressed(view, *evidence_id) {
+        if !view.evidence_ancestry_clean(*evidence_id) {
             return false;
         }
-        let Ok(evidence) = view.evidence(*evidence_id) else {
-            return false;
-        };
-        if is_envelope_suppressed(view, &evidence.record)
-            || is_target_suppressed(view, evidence.source)
+        if !evidence_erasure_clean_visited(view, *evidence_id, visited_assertions, visited_evidence)
         {
             return false;
-        }
-        let Ok(source) = view.evidence_source(&evidence) else {
-            return false;
-        };
-        if is_envelope_suppressed(view, &source.record) {
-            return false;
-        }
-        if let Some(digest) = source.digest()
-            && is_digest_forgotten(view, digest)
-        {
-            return false;
-        }
-        if view
-            .source_roots(mneme_core::SourcePin::new(
-                source.record.record_id,
-                source.record.revision_id,
-            ))
-            .is_err()
-        {
-            return false;
-        }
-        if !matches!(
-            view.source_status_for(&source),
-            Ok(crate::beliefs::SourceStatus::Retained(_))
-        ) {
-            return false;
-        }
-        for ancestor_id in &evidence.ancestry {
-            if is_target_suppressed(view, *ancestor_id) {
-                return false;
-            }
         }
     }
-    if let Ok(derivations) = view.derivations_for(assertion.record_id()) {
-        for derivation in derivations {
-            if is_envelope_suppressed(view, &derivation.record) {
+    let Ok(derivations) = view.derivations_for(assertion.record_id()) else {
+        return false;
+    };
+    for derivation in derivations {
+        if is_envelope_suppressed(view, &derivation.record)
+            || is_target_suppressed(view, derivation.record.record_id)
+        {
+            return false;
+        }
+        for premise_id in &derivation.premises {
+            if is_target_suppressed(view, *premise_id) {
                 return false;
             }
-            for premise in &derivation.premises {
-                if is_target_suppressed(view, *premise) {
+            let Ok(premise_envelope) = view.envelope(*premise_id) else {
+                return false;
+            };
+            if is_envelope_suppressed(view, premise_envelope) {
+                return false;
+            }
+            match premise_envelope.kind {
+                mneme_core::RecordKind::Assertion => {
+                    let Ok(premise_assertion) =
+                        crate::model::AssertionView::parse(premise_envelope.clone())
+                    else {
+                        return false;
+                    };
+                    if !assertion_erasure_clean_visited(
+                        view,
+                        &premise_assertion,
+                        visited_assertions,
+                        visited_evidence,
+                    ) {
+                        return false;
+                    }
+                }
+                mneme_core::RecordKind::Evidence
+                    if !view.evidence_ancestry_clean(*premise_id)
+                        || !evidence_erasure_clean_visited(
+                            view,
+                            *premise_id,
+                            visited_assertions,
+                            visited_evidence,
+                        ) =>
+                {
                     return false;
                 }
+                _ => {}
             }
         }
     }
     true
+}
+
+fn evidence_erasure_clean_visited(
+    view: &crate::beliefs::View,
+    evidence_id: mneme_core::RecordId,
+    visited_assertions: &mut std::collections::BTreeSet<mneme_core::RecordId>,
+    visited_evidence: &mut std::collections::BTreeSet<mneme_core::RecordId>,
+) -> bool {
+    if visited_evidence.len() as u64 >= crate::beliefs::MAX_ANCESTRY_NODES {
+        return false;
+    }
+    if !visited_evidence.insert(evidence_id) {
+        return true;
+    }
+    if is_target_suppressed(view, evidence_id) {
+        return false;
+    }
+    let Ok(evidence) = view.evidence(evidence_id) else {
+        return false;
+    };
+    if is_envelope_suppressed(view, &evidence.record) || is_target_suppressed(view, evidence.source)
+    {
+        return false;
+    }
+    let Ok(source) = view.evidence_source(&evidence) else {
+        return false;
+    };
+    if !source_view_erasure_clean(view, &source) {
+        return false;
+    }
+    for ancestor_id in &evidence.ancestry {
+        if is_target_suppressed(view, *ancestor_id) {
+            return false;
+        }
+        let Ok(ancestor_envelope) = view.envelope(*ancestor_id) else {
+            return false;
+        };
+        if is_envelope_suppressed(view, ancestor_envelope) {
+            return false;
+        }
+        match ancestor_envelope.kind {
+            mneme_core::RecordKind::Evidence
+                if !evidence_erasure_clean_visited(
+                    view,
+                    *ancestor_id,
+                    visited_assertions,
+                    visited_evidence,
+                ) =>
+            {
+                return false;
+            }
+            mneme_core::RecordKind::Assertion => {
+                let Ok(ancestor_assertion) =
+                    crate::model::AssertionView::parse(ancestor_envelope.clone())
+                else {
+                    return false;
+                };
+                if !assertion_erasure_clean_visited(
+                    view,
+                    &ancestor_assertion,
+                    visited_assertions,
+                    visited_evidence,
+                ) {
+                    return false;
+                }
+            }
+            mneme_core::RecordKind::SourceRevision => {
+                let Ok(ancestor_source) =
+                    crate::model::SourceView::parse(ancestor_envelope.clone())
+                else {
+                    return false;
+                };
+                if !source_view_erasure_clean(view, &ancestor_source) {
+                    return false;
+                }
+            }
+            mneme_core::RecordKind::Episode => {
+                let Ok(episode) = crate::model::EpisodeView::parse(ancestor_envelope.clone())
+                else {
+                    return false;
+                };
+                if let Some(ep_source_id) = episode.source {
+                    if is_target_suppressed(view, ep_source_id) {
+                        return false;
+                    }
+                    let Ok(ep_source) = view.source(ep_source_id) else {
+                        return false;
+                    };
+                    if !source_view_erasure_clean(view, &ep_source) {
+                        return false;
+                    }
+                }
+                for related_id in &episode.related {
+                    if is_target_suppressed(view, *related_id) {
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn source_view_erasure_clean(
+    view: &crate::beliefs::View,
+    source: &crate::model::SourceView,
+) -> bool {
+    if is_envelope_suppressed(view, &source.record)
+        || is_target_suppressed(view, source.record.record_id)
+    {
+        return false;
+    }
+    if let Some(digest) = source.digest()
+        && is_digest_forgotten(view, digest)
+    {
+        return false;
+    }
+    if let Some(prior_digest) = source.prior_digest
+        && is_digest_forgotten(view, prior_digest)
+    {
+        return false;
+    }
+    if view
+        .source_roots(mneme_core::SourcePin::new(
+            source.record.record_id,
+            source.record.revision_id,
+        ))
+        .is_err()
+    {
+        return false;
+    }
+    matches!(
+        view.source_status_for(source),
+        Ok(crate::beliefs::SourceStatus::Retained(_))
+    )
 }
 
 /// Check whether `assertion` conflicts with any existing accepted/disputed belief
@@ -673,43 +844,75 @@ pub fn promoted_from_assertion(
 
 /// Validate a policy-admitted decision record during batch commit.
 ///
-/// Always calls [`mneme_kernel::scope_policy::decide_scope_admission`] fail-closed:
-/// a `policy-admitted = true` decision is strictly forbidden in any `HumanGated`
-/// scope and must carry valid `policy-version > 0` and non-empty `policy-criteria`.
+/// Enforces fail-closed policy admission on every commit path (including raw
+/// `Engine::commit` and `Engine::commit_at_base`):
+/// 1. Only `DecisionKind::Acceptance` with outcome `"accepted"` may declare
+///    `policy-admitted = true`.
+/// 2. `policy-version` must be positive and `policy-criteria` must be non-empty,
+///    valid, and duplicate-free.
+/// 3. The scope's real active policy from `scope_policies` and the target
+///    assertion's real evidence, erasure cleanliness, and conflict state must
+///    produce `ScopeAdmissionOutcome::AdmitByPolicy { policy_version }` from
+///    [`mneme_kernel::scope_policy::decide_scope_admission`].
+/// 4. Every declared criterion in `policy-criteria` must actually have matched.
 pub(crate) fn validate_policy_decision_record(
     decision: &crate::model::DecisionView,
+    target: &crate::model::AssertionView,
+    pre_batch_view: &crate::beliefs::View,
+    combined_view: &crate::beliefs::View,
+    scope_policies: &ScopeAdmissionRegistry,
 ) -> crate::failure::Result<()> {
     if !is_policy_admitted_decision(&decision.record) {
         return Ok(());
     }
+    if decision.decision_kind != crate::model::DecisionKind::Acceptance
+        || decision.outcome != "accepted"
+    {
+        return Err(crate::failure::EvidenceError::policy(
+            "policy-admitted metadata is valid only on accepted acceptance decisions",
+        ));
+    }
     let Some(provenance) = parse_policy_admission_provenance(&decision.record) else {
         return Err(crate::failure::EvidenceError::policy(
-            "policy-admitted decision must carry a positive policy-version and valid policy-criteria",
+            "policy-admitted decision must carry a positive policy-version and unique valid policy-criteria",
         ));
     };
     let tier = scope_tier_for(&decision.record.scope);
-    let policy = mneme_kernel::scope_policy::AdmissionPolicy::PolicyAdmitted {
-        min_independent_roots: 1,
-        allow_deterministic_extractor: true,
-        allow_verified_tool_outcome: true,
-        policy_version: provenance.policy_version,
-    };
-    let probe = mneme_kernel::scope_policy::AdmissionEvidence {
-        is_deterministic_extractor: true,
-        is_verified_tool_outcome: true,
-        independent_root_count: 1,
-        is_erasure_clean: true,
-        is_conflicted: false,
-        policy_version_matches: true,
-    };
-    if !matches!(
-        mneme_kernel::scope_policy::decide_scope_admission(tier, policy, probe),
-        mneme_kernel::scope_policy::ScopeAdmissionOutcome::AdmitByPolicy { .. }
-    ) {
+    if !matches!(tier, mneme_kernel::scope_policy::ScopeTier::WorkingAgent) {
         return Err(crate::failure::EvidenceError::policy(format!(
             "policy-admitted decision is forbidden in human-gated scope {}",
             decision.record.scope
         )));
+    }
+    let policy = scope_policies.policy_for(&decision.record.scope);
+    if let Ok(prior_target) = pre_batch_view.assertion(target.record_id())
+        && !assertion_erasure_clean(pre_batch_view, &prior_target)
+    {
+        return Err(crate::failure::EvidenceError::policy(
+            "policy-admitted decision refused: prior assertion ancestry is not erasure-clean",
+        ));
+    }
+    let (evidence, matched_criteria) =
+        evaluate_admission_evidence(combined_view, target, policy, provenance.policy_version)?;
+    let outcome = mneme_kernel::scope_policy::decide_scope_admission(tier, policy, evidence);
+    if outcome
+        != (mneme_kernel::scope_policy::ScopeAdmissionOutcome::AdmitByPolicy {
+            policy_version: provenance.policy_version,
+        })
+    {
+        return Err(crate::failure::EvidenceError::policy(format!(
+            "policy-admitted decision in scope {} does not satisfy active scope admission policy",
+            decision.record.scope
+        )));
+    }
+    if !provenance
+        .criteria
+        .iter()
+        .all(|criterion| matched_criteria.contains(criterion))
+    {
+        return Err(crate::failure::EvidenceError::policy(
+            "policy-admitted decision declares criteria not established by verified evidence",
+        ));
     }
     Ok(())
 }

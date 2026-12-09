@@ -479,6 +479,11 @@ pub fn build_reverified_playbook(
 }
 
 /// Build a retracted revision of an existing playbook while preserving prior versions.
+///
+/// Clears `trigger_pattern.entities`, `pinned_dependencies`, and `outcome_evidence`
+/// on the retracted revision so retraction succeeds even after referenced dependencies,
+/// trigger entities, or outcome evidence have been withdrawn or cryptographically erased.
+/// Historical versions retain the full prior references for auditability.
 pub fn build_retracted_playbook(
     prior: &ProceduralPlaybook,
     revision_id: mneme_core::RevisionId,
@@ -497,11 +502,15 @@ pub fn build_retracted_playbook(
         scope: prior.record.scope.clone(),
         version: next_version,
         title: prior.title.clone(),
-        trigger_pattern: prior.trigger_pattern.clone(),
+        trigger_pattern: TriggerPattern {
+            entities: Vec::new(),
+            predicates: prior.trigger_pattern.predicates.clone(),
+            file_tags: prior.trigger_pattern.file_tags.clone(),
+        },
         preconditions: prior.preconditions.clone(),
         steps: prior.steps.clone(),
-        pinned_dependencies: prior.pinned_dependencies.clone(),
-        outcome_evidence: prior.outcome_evidence.clone(),
+        pinned_dependencies: Vec::new(),
+        outcome_evidence: Vec::new(),
         lifecycle: PlaybookLifecycle::Retracted,
         superseded_by: None,
     })
@@ -661,9 +670,23 @@ pub(crate) fn validate_playbook_commit(
             "caller is not authorized for the playbook scope",
         ));
     }
-    validate_predecessor_version(&playbook, snapshot)?;
+    let prior_playbook = validate_predecessor_version(&playbook, snapshot)?;
+    let is_retraction_of_existing =
+        playbook.lifecycle == PlaybookLifecycle::Retracted && prior_playbook.is_some();
     for entity_id in &playbook.trigger_pattern.entities {
-        validate_same_scope_reference(*entity_id, &envelope.scope, combined, suppressions, access)?;
+        let carried_over = is_retraction_of_existing
+            && prior_playbook
+                .as_ref()
+                .is_some_and(|prior| prior.trigger_pattern.entities.contains(entity_id));
+        if !carried_over {
+            validate_same_scope_reference(
+                *entity_id,
+                &envelope.scope,
+                combined,
+                suppressions,
+                access,
+            )?;
+        }
     }
     for dep in &playbook.pinned_dependencies {
         if dep.record_id == playbook.playbook_id {
@@ -671,13 +694,22 @@ pub(crate) fn validate_playbook_commit(
                 "a playbook cannot pin itself as a dependency",
             ));
         }
-        validate_same_scope_reference(
-            dep.record_id,
-            &envelope.scope,
-            combined,
-            suppressions,
-            access,
-        )?;
+        let carried_over = is_retraction_of_existing
+            && prior_playbook.as_ref().is_some_and(|prior| {
+                prior
+                    .pinned_dependencies
+                    .iter()
+                    .any(|prior_dep| prior_dep.record_id == dep.record_id)
+            });
+        if !carried_over {
+            validate_same_scope_reference(
+                dep.record_id,
+                &envelope.scope,
+                combined,
+                suppressions,
+                access,
+            )?;
+        }
     }
     for outcome_id in &playbook.outcome_evidence {
         if *outcome_id == playbook.playbook_id {
@@ -685,13 +717,19 @@ pub(crate) fn validate_playbook_commit(
                 "a playbook cannot cite itself as outcome evidence",
             ));
         }
-        validate_same_scope_reference(
-            *outcome_id,
-            &envelope.scope,
-            combined,
-            suppressions,
-            access,
-        )?;
+        let carried_over = is_retraction_of_existing
+            && prior_playbook
+                .as_ref()
+                .is_some_and(|prior| prior.outcome_evidence.contains(outcome_id));
+        if !carried_over {
+            validate_same_scope_reference(
+                *outcome_id,
+                &envelope.scope,
+                combined,
+                suppressions,
+                access,
+            )?;
+        }
     }
     if let Some(superseded_by) = playbook.superseded_by {
         if superseded_by == playbook.playbook_id {
@@ -713,7 +751,7 @@ pub(crate) fn validate_playbook_commit(
 fn validate_predecessor_version(
     playbook: &ProceduralPlaybook,
     snapshot: &mneme_store::Snapshot,
-) -> crate::failure::Result<()> {
+) -> crate::failure::Result<Option<ProceduralPlaybook>> {
     if let Some(predecessor_rev) = playbook.record.predecessor {
         let prior = snapshot
             .records
@@ -731,8 +769,9 @@ fn validate_predecessor_version(
                 playbook.version, prior_playbook.version
             )));
         }
+        return Ok(Some(prior_playbook));
     }
-    Ok(())
+    Ok(None)
 }
 
 fn validate_same_scope_reference(

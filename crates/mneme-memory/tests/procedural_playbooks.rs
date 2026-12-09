@@ -1205,3 +1205,124 @@ fn playbook_history_maps_cryptographic_erasure_to_empty_and_rejects_bad_supersed
     .expect("cryptographically erased foreign-scope history must return empty");
     assert!(foreign_scope_hist.is_empty());
 }
+
+#[test]
+fn retracting_playbook_succeeds_after_pinned_dependency_trigger_and_outcome_are_forgotten() {
+    let mut harness = Harness::new();
+    let scope = scope_a();
+    let access = mneme_memory::Access::scopes([scope.clone()]);
+
+    let dep = rid(0xd1);
+    let trigger_ent = rid(0xd2);
+    let outcome = rid(0xd3);
+    let pb_id = rid(0xd4);
+    harness
+        .commit_records(
+            scope.clone(),
+            access.clone(),
+            vec![
+                entity_draft(scope.clone(), dep, rev(0xd1), None, "Pinned Dep"),
+                entity_draft(
+                    scope.clone(),
+                    trigger_ent,
+                    rev(0xd2),
+                    None,
+                    "Trigger Entity",
+                ),
+                episode_draft(scope.clone(), outcome, rev(0xd3), "Verified outcome"),
+            ],
+        )
+        .expect("commit refs");
+
+    let pb = mneme_memory::build_playbook(mneme_memory::PlaybookOptions {
+        playbook_id: pb_id,
+        revision_id: rev(0xd4),
+        predecessor: None,
+        scope: scope.clone(),
+        version: 1,
+        title: "Retractable After Erasure".to_owned(),
+        trigger_pattern: mneme_memory::TriggerPattern {
+            entities: vec![trigger_ent],
+            predicates: vec!["deploy".to_owned()],
+            file_tags: vec!["ops".to_owned()],
+        },
+        preconditions: vec!["clean".to_owned()],
+        steps: vec![mneme_memory::PlaybookStep {
+            instruction: "Run check".to_owned(),
+            verification: None,
+        }],
+        pinned_dependencies: vec![mneme_memory::PinnedDependency {
+            record_id: dep,
+            expected_revision: Some(rev(0xd1)),
+            expected_digest: None,
+        }],
+        outcome_evidence: vec![outcome],
+        lifecycle: mneme_memory::PlaybookLifecycle::Active,
+        superseded_by: None,
+    })
+    .expect("build playbook");
+    harness
+        .commit_records(scope.clone(), access.clone(), vec![pb])
+        .expect("commit playbook");
+
+    // Forget the pinned dependency, trigger entity, and withdraw outcome evidence.
+    harness.suppress_record(
+        scope.clone(),
+        dep,
+        "entity",
+        mneme_store::SuppressionMode::Forgotten,
+    );
+    harness.suppress_record(
+        scope.clone(),
+        trigger_ent,
+        "entity",
+        mneme_store::SuppressionMode::Forgotten,
+    );
+    harness.suppress_record(
+        scope.clone(),
+        outcome,
+        "episode",
+        mneme_store::SuppressionMode::Withdrawn,
+    );
+
+    let before_retract = mneme_memory::Engine::new(&mut harness.workspace, access.clone())
+        .playbook(&scope, pb_id)
+        .expect("inspect")
+        .expect("exists");
+    assert!(matches!(
+        before_retract.eligibility,
+        mneme_memory::PlaybookEligibility::NeedsReverification { .. }
+    ));
+
+    // Retracting via `build_retracted_playbook` MUST succeed cleanly without workarounds!
+    let retracted = mneme_memory::build_retracted_playbook(&before_retract.playbook, rev(0xd5))
+        .expect("build retracted");
+    harness
+        .commit_records(scope.clone(), access.clone(), vec![retracted])
+        .expect("commit retracted playbook after dependency/trigger/outcome erasure");
+
+    let engine = mneme_memory::Engine::new(&mut harness.workspace, access);
+    let after_retract = engine
+        .playbook(&scope, pb_id)
+        .expect("inspect after retract")
+        .expect("retained");
+    assert_eq!(
+        after_retract.eligibility,
+        mneme_memory::PlaybookEligibility::Retracted
+    );
+    assert_eq!(after_retract.playbook.version, 2);
+    assert!(after_retract.playbook.pinned_dependencies.is_empty());
+    assert!(after_retract.playbook.outcome_evidence.is_empty());
+    assert!(after_retract.playbook.trigger_pattern.entities.is_empty());
+    assert_eq!(
+        after_retract.playbook.trigger_pattern.predicates,
+        vec!["deploy".to_owned()]
+    );
+    assert_eq!(
+        engine
+            .playbook_history(&scope, pb_id)
+            .expect("history")
+            .len(),
+        2
+    );
+}
