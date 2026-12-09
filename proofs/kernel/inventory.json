@@ -3535,6 +3535,118 @@
         "merklemap::decide_subtree_diff"
       ],
       "statement": "(older newer : Option hashing.Digest) : decide_subtree_diff older newer = ok SubtreeDiff.Same ↔ older = newer"
+    },
+    {
+      "name": "mneme_kernel.scope_policy.decide_scope_admission_total",
+      "file": "MnemeKernelProofs/ScopePolicy.lean",
+      "subjects": [
+        "scopepolicy::decide_scope_admission"
+      ],
+      "statement": "(tier : ScopeTier) (policy : AdmissionPolicy) (evidence : AdmissionEvidence) : ∃ outcome, decide_scope_admission tier policy evidence = ok outcome"
+    },
+    {
+      "name": "mneme_kernel.scope_policy.human_gated_never_admits_by_policy",
+      "file": "MnemeKernelProofs/ScopePolicy.lean",
+      "subjects": [
+        "scopepolicy::decide_scope_admission"
+      ],
+      "statement": "(policy : AdmissionPolicy) (evidence : AdmissionEvidence) (v : U32) : decide_scope_admission ScopeTier.HumanGated policy evidence ≠ ok (ScopeAdmissionOutcome.AdmitByPolicy v)"
+    },
+    {
+      "name": "mneme_kernel.scope_policy.human_gated_exact",
+      "file": "MnemeKernelProofs/ScopePolicy.lean",
+      "subjects": [
+        "scopepolicy::decide_scope_admission"
+      ],
+      "statement": "(policy : AdmissionPolicy) (evidence : AdmissionEvidence) : decide_scope_admission ScopeTier.HumanGated policy evidence = ok (match policy with | AdmissionPolicy.HumanGatedOnly => ScopeAdmissionOutcome.RequireHumanReview | AdmissionPolicy.PolicyAdmitted _ _ _ _ => ScopeAdmissionOutcome.RefusePolicyViolation)"
+    },
+    {
+      "name": "mneme_kernel.scope_policy.human_gated_only_never_admits_by_policy",
+      "file": "MnemeKernelProofs/ScopePolicy.lean",
+      "subjects": [
+        "scopepolicy::decide_scope_admission"
+      ],
+      "statement": "(tier : ScopeTier) (evidence : AdmissionEvidence) : decide_scope_admission tier AdmissionPolicy.HumanGatedOnly evidence = ok ScopeAdmissionOutcome.RequireHumanReview"
+    },
+    {
+      "name": "mneme_kernel.scope_policy.version_zero_or_mismatch_never_admits_by_policy",
+      "file": "MnemeKernelProofs/ScopePolicy.lean",
+      "subjects": [
+        "scopepolicy::decide_scope_admission"
+      ],
+      "statement": "(tier : ScopeTier) (min_roots : U32) (allow_det allow_tool : Bool) (policy_version : U32) (evidence : AdmissionEvidence) (h : policy_version.val = 0 ∨ evidence.policy_version_matches = false) : decide_scope_admission tier (AdmissionPolicy.PolicyAdmitted min_roots allow_det allow_tool policy_version) evidence = ok ScopeAdmissionOutcome.RefusePolicyViolation"
+    },
+    {
+      "name": "mneme_kernel.scope_policy.erasure_dirty_never_admits_by_policy",
+      "file": "MnemeKernelProofs/ScopePolicy.lean",
+      "subjects": [
+        "scopepolicy::decide_scope_admission"
+      ],
+      "statement": "(tier : ScopeTier) (policy : AdmissionPolicy) (evidence : AdmissionEvidence) (h : evidence.is_erasure_clean = false) (v : U32) : decide_scope_admission tier policy evidence ≠ ok (ScopeAdmissionOutcome.AdmitByPolicy v)"
+    },
+    {
+      "name": "mneme_kernel.scope_policy.conflicted_never_admits_by_policy",
+      "file": "MnemeKernelProofs/ScopePolicy.lean",
+      "subjects": [
+        "scopepolicy::decide_scope_admission"
+      ],
+      "statement": "(tier : ScopeTier) (policy : AdmissionPolicy) (evidence : AdmissionEvidence) (h : evidence.is_conflicted = true) (v : U32) : decide_scope_admission tier policy evidence ≠ ok (ScopeAdmissionOutcome.AdmitByPolicy v)"
+    },
+    {
+      "name": "mneme_kernel.scope_policy.erasure_or_conflict_never_admits_by_policy",
+      "file": "MnemeKernelProofs/ScopePolicy.lean",
+      "subjects": [
+        "scopepolicy::decide_scope_admission"
+      ],
+      "statement": "(tier : ScopeTier) (policy : AdmissionPolicy) (evidence : AdmissionEvidence) (h : evidence.is_erasure_clean = false ∨ evidence.is_conflicted = true) (v : U32) : decide_scope_admission tier policy evidence ≠ ok (ScopeAdmissionOutcome.AdmitByPolicy v)"
+    },
+    {
+      "name": "mneme_kernel.scope_policy.admit_by_policy_iff",
+      "file": "MnemeKernelProofs/ScopePolicy.lean",
+      "subjects": [
+        "scopepolicy::decide_scope_admission"
+      ],
+      "statement": "(tier : ScopeTier) (policy : AdmissionPolicy) (evidence : AdmissionEvidence) (v : U32) : decide_scope_admission tier policy evidence = ok (ScopeAdmissionOutcome.AdmitByPolicy v) ↔ tier = ScopeTier.WorkingAgent ∧ ∃ min_roots allow_det allow_tool, policy = AdmissionPolicy.PolicyAdmitted min_roots allow_det allow_tool v ∧ 0 < v.val ∧ evidence.policy_version_matches = true ∧ evidence.is_erasure_clean = true ∧ evidence.is_conflicted = false ∧ ((allow_det = true ∧ evidence.is_deterministic_extractor = true) ∨ (allow_tool = true ∧ evidence.is_verified_tool_outcome = true) ∨ (0 < min_roots.val ∧ min_roots.val ≤ evidence.independent_root_count.val))"
+    },
+    {
+      "name": "mneme_kernel.scope_policy.can_promote_across_tiers_total",
+      "file": "MnemeKernelProofs/ScopePolicy.lean",
+      "subjects": [
+        "scopepolicy::can_promote_across_tiers"
+      ],
+      "statement": "(facts : TierPromotionFacts) : ∃ allowed, can_promote_across_tiers facts = ok allowed"
+    },
+    {
+      "name": "mneme_kernel.scope_policy.can_promote_across_tiers_iff",
+      "file": "MnemeKernelProofs/ScopePolicy.lean",
+      "subjects": [
+        "scopepolicy::can_promote_across_tiers"
+      ],
+      "statement": "(facts : TierPromotionFacts) : can_promote_across_tiers facts = ok true ↔ facts.is_erasure_clean = true ∧ (facts.source_tier = ScopeTier.WorkingAgent ∧ facts.target_tier = ScopeTier.HumanGated → facts.has_explicit_human_decision = true)"
+    },
+    {
+      "name": "mneme_kernel.scope_policy.no_silent_scope_escalation",
+      "file": "MnemeKernelProofs/ScopePolicy.lean",
+      "subjects": [
+        "scopepolicy::can_promote_across_tiers"
+      ],
+      "statement": "(facts : TierPromotionFacts) (hs : facts.source_tier = ScopeTier.WorkingAgent) (ht : facts.target_tier = ScopeTier.HumanGated) (h : facts.has_explicit_human_decision = false ∨ facts.is_erasure_clean = false) : can_promote_across_tiers facts = ok false"
+    },
+    {
+      "name": "mneme_kernel.scope_policy.working_to_human_requires_explicit_human_and_clean_erasure",
+      "file": "MnemeKernelProofs/ScopePolicy.lean",
+      "subjects": [
+        "scopepolicy::can_promote_across_tiers"
+      ],
+      "statement": "(facts : TierPromotionFacts) (hs : facts.source_tier = ScopeTier.WorkingAgent) (ht : facts.target_tier = ScopeTier.HumanGated) : can_promote_across_tiers facts = ok true ↔ facts.has_explicit_human_decision = true ∧ facts.is_erasure_clean = true"
+    },
+    {
+      "name": "mneme_kernel.scope_policy.erasure_dirty_never_promotes_across_tiers",
+      "file": "MnemeKernelProofs/ScopePolicy.lean",
+      "subjects": [
+        "scopepolicy::can_promote_across_tiers"
+      ],
+      "statement": "(facts : TierPromotionFacts) (h : facts.is_erasure_clean = false) : can_promote_across_tiers facts = ok false"
     }
   ]
 }

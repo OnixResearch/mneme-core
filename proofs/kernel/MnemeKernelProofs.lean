@@ -16,6 +16,7 @@ import MnemeKernelProofs.Opinion
 import MnemeKernelProofs.Publish
 import MnemeKernelProofs.Purge
 import MnemeKernelProofs.Restore
+import MnemeKernelProofs.ScopePolicy
 import MnemeKernelProofs.Isolation
 import MnemeKernelProofs.Lattice
 import MnemeKernelProofs.MerkleMap

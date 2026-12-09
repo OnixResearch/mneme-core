@@ -9071,6 +9071,365 @@ def restore.decide_ledger
     else ok restore.LedgerDecision.Apply
   else ok restore.LedgerDecision.ForeignWorkspace
 
+/-- [mneme_kernel::scope_policy::ScopeTier]
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 16:0-22:1
+    Visibility: public -/
+@[discriminant isize]
+inductive scope_policy.ScopeTier where
+| HumanGated : scope_policy.ScopeTier
+| WorkingAgent : scope_policy.ScopeTier
+
+/-- [mneme_kernel::scope_policy::{impl core::clone::Clone for mneme_kernel::scope_policy::ScopeTier}::clone]:
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 14:9-14:14
+    Visibility: public -/
+def scope_policy.ScopeTier.Insts.CoreCloneClone.clone
+  (self : scope_policy.ScopeTier) : Result scope_policy.ScopeTier := do
+  ok self
+
+/-- Trait implementation: [mneme_kernel::scope_policy::{impl core::clone::Clone for mneme_kernel::scope_policy::ScopeTier}]
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 14:9-14:14 -/
+@[reducible]
+def scope_policy.ScopeTier.Insts.CoreCloneClone : core.clone.Clone
+  scope_policy.ScopeTier := {
+  clone := scope_policy.ScopeTier.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [mneme_kernel::scope_policy::{impl core::marker::Copy for mneme_kernel::scope_policy::ScopeTier}]
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 14:16-14:20 -/
+@[reducible]
+def scope_policy.ScopeTier.Insts.CoreMarkerCopy : core.marker.Copy
+  scope_policy.ScopeTier := {
+  cloneInst := scope_policy.ScopeTier.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [mneme_kernel::scope_policy::{impl core::marker::StructuralPartialEq for mneme_kernel::scope_policy::ScopeTier}]
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 14:22-14:31 -/
+@[reducible]
+def scope_policy.ScopeTier.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq scope_policy.ScopeTier := {
+}
+
+/-- [mneme_kernel::scope_policy::{impl core::cmp::PartialEq<mneme_kernel::scope_policy::ScopeTier> for mneme_kernel::scope_policy::ScopeTier}::eq]:
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 14:22-14:31
+    Visibility: public -/
+def scope_policy.ScopeTier.Insts.CoreCmpPartialEqScopeTier.eq
+  (self : scope_policy.ScopeTier) (other : scope_policy.ScopeTier) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [mneme_kernel::scope_policy::{impl core::cmp::PartialEq<mneme_kernel::scope_policy::ScopeTier> for mneme_kernel::scope_policy::ScopeTier}]
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 14:22-14:31 -/
+@[reducible]
+impl_def scope_policy.ScopeTier.Insts.CoreCmpPartialEqScopeTier :
+  core.cmp.PartialEq scope_policy.ScopeTier scope_policy.ScopeTier := {
+  eq := scope_policy.ScopeTier.Insts.CoreCmpPartialEqScopeTier.eq
+  ne := core.cmp.PartialEq.ne.trait_default
+    scope_policy.ScopeTier.Insts.CoreCmpPartialEqScopeTier
+}
+
+/-- [mneme_kernel::scope_policy::{impl core::cmp::Eq for mneme_kernel::scope_policy::ScopeTier}::assert_fields_are_eq]:
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 14:33-14:35
+    Visibility: public -/
+def scope_policy.ScopeTier.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : scope_policy.ScopeTier) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [mneme_kernel::scope_policy::{impl core::cmp::Eq for mneme_kernel::scope_policy::ScopeTier}]
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 14:33-14:35 -/
+@[reducible]
+def scope_policy.ScopeTier.Insts.CoreCmpEq : core.cmp.Eq scope_policy.ScopeTier
+  := {
+  partialEqInst := scope_policy.ScopeTier.Insts.CoreCmpPartialEqScopeTier
+  assert_fields_are_eq :=
+    scope_policy.ScopeTier.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [mneme_kernel::scope_policy::AdmissionPolicy]
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 27:0-41:1
+    Visibility: public -/
+@[discriminant isize]
+inductive scope_policy.AdmissionPolicy where
+| HumanGatedOnly : scope_policy.AdmissionPolicy
+| PolicyAdmitted :
+  Std.U32 →
+  Bool →
+  Bool →
+  Std.U32 →
+  scope_policy.AdmissionPolicy
+
+/-- [mneme_kernel::scope_policy::{impl core::clone::Clone for mneme_kernel::scope_policy::AdmissionPolicy}::clone]:
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 25:9-25:14
+    Visibility: public -/
+def scope_policy.AdmissionPolicy.Insts.CoreCloneClone.clone
+  (self : scope_policy.AdmissionPolicy) :
+  Result scope_policy.AdmissionPolicy
+  := do
+  ok self
+
+/-- Trait implementation: [mneme_kernel::scope_policy::{impl core::clone::Clone for mneme_kernel::scope_policy::AdmissionPolicy}]
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 25:9-25:14 -/
+@[reducible]
+def scope_policy.AdmissionPolicy.Insts.CoreCloneClone : core.clone.Clone
+  scope_policy.AdmissionPolicy := {
+  clone := scope_policy.AdmissionPolicy.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [mneme_kernel::scope_policy::{impl core::marker::Copy for mneme_kernel::scope_policy::AdmissionPolicy}]
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 25:16-25:20 -/
+@[reducible]
+def scope_policy.AdmissionPolicy.Insts.CoreMarkerCopy : core.marker.Copy
+  scope_policy.AdmissionPolicy := {
+  cloneInst := scope_policy.AdmissionPolicy.Insts.CoreCloneClone
+}
+
+/-- [mneme_kernel::scope_policy::AdmissionEvidence]
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 46:0-59:1
+    Visibility: public -/
+structure scope_policy.AdmissionEvidence where
+  is_deterministic_extractor : Bool
+  is_verified_tool_outcome : Bool
+  independent_root_count : Std.U32
+  is_erasure_clean : Bool
+  is_conflicted : Bool
+  policy_version_matches : Bool
+
+/-- [mneme_kernel::scope_policy::{impl core::clone::Clone for mneme_kernel::scope_policy::AdmissionEvidence}::clone]:
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 44:9-44:14
+    Visibility: public -/
+def scope_policy.AdmissionEvidence.Insts.CoreCloneClone.clone
+  (self : scope_policy.AdmissionEvidence) :
+  Result scope_policy.AdmissionEvidence
+  := do
+  ok self
+
+/-- Trait implementation: [mneme_kernel::scope_policy::{impl core::clone::Clone for mneme_kernel::scope_policy::AdmissionEvidence}]
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 44:9-44:14 -/
+@[reducible]
+def scope_policy.AdmissionEvidence.Insts.CoreCloneClone : core.clone.Clone
+  scope_policy.AdmissionEvidence := {
+  clone := scope_policy.AdmissionEvidence.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [mneme_kernel::scope_policy::{impl core::marker::Copy for mneme_kernel::scope_policy::AdmissionEvidence}]
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 44:16-44:20 -/
+@[reducible]
+def scope_policy.AdmissionEvidence.Insts.CoreMarkerCopy : core.marker.Copy
+  scope_policy.AdmissionEvidence := {
+  cloneInst := scope_policy.AdmissionEvidence.Insts.CoreCloneClone
+}
+
+/-- [mneme_kernel::scope_policy::ScopeAdmissionOutcome]
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 64:0-74:1
+    Visibility: public -/
+@[discriminant isize]
+inductive scope_policy.ScopeAdmissionOutcome where
+| RequireHumanReview : scope_policy.ScopeAdmissionOutcome
+| AdmitByPolicy : Std.U32 → scope_policy.ScopeAdmissionOutcome
+| RefusePolicyViolation : scope_policy.ScopeAdmissionOutcome
+
+/-- [mneme_kernel::scope_policy::{impl core::clone::Clone for mneme_kernel::scope_policy::ScopeAdmissionOutcome}::clone]:
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 62:9-62:14
+    Visibility: public -/
+def scope_policy.ScopeAdmissionOutcome.Insts.CoreCloneClone.clone
+  (self : scope_policy.ScopeAdmissionOutcome) :
+  Result scope_policy.ScopeAdmissionOutcome
+  := do
+  ok self
+
+/-- Trait implementation: [mneme_kernel::scope_policy::{impl core::clone::Clone for mneme_kernel::scope_policy::ScopeAdmissionOutcome}]
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 62:9-62:14 -/
+@[reducible]
+def scope_policy.ScopeAdmissionOutcome.Insts.CoreCloneClone : core.clone.Clone
+  scope_policy.ScopeAdmissionOutcome := {
+  clone := scope_policy.ScopeAdmissionOutcome.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [mneme_kernel::scope_policy::{impl core::marker::Copy for mneme_kernel::scope_policy::ScopeAdmissionOutcome}]
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 62:16-62:20 -/
+@[reducible]
+def scope_policy.ScopeAdmissionOutcome.Insts.CoreMarkerCopy : core.marker.Copy
+  scope_policy.ScopeAdmissionOutcome := {
+  cloneInst := scope_policy.ScopeAdmissionOutcome.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [mneme_kernel::scope_policy::{impl core::marker::StructuralPartialEq for mneme_kernel::scope_policy::ScopeAdmissionOutcome}]
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 62:22-62:31 -/
+@[reducible]
+def scope_policy.ScopeAdmissionOutcome.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq scope_policy.ScopeAdmissionOutcome := {
+}
+
+/-- [mneme_kernel::scope_policy::{impl core::cmp::PartialEq<mneme_kernel::scope_policy::ScopeAdmissionOutcome> for mneme_kernel::scope_policy::ScopeAdmissionOutcome}::eq]:
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 62:22-62:31
+    Visibility: public -/
+def
+  scope_policy.ScopeAdmissionOutcome.Insts.CoreCmpPartialEqScopeAdmissionOutcome.eq
+  (self : scope_policy.ScopeAdmissionOutcome)
+  (other : scope_policy.ScopeAdmissionOutcome) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | scope_policy.ScopeAdmissionOutcome.RequireHumanReview => ok true
+    | scope_policy.ScopeAdmissionOutcome.AdmitByPolicy __self_0 =>
+      match other with
+      | scope_policy.ScopeAdmissionOutcome.RequireHumanReview => ok true
+      | scope_policy.ScopeAdmissionOutcome.AdmitByPolicy __arg1_0 =>
+        lift (core.cmp.impls.PartialEqU32.eq __self_0 __arg1_0)
+      | scope_policy.ScopeAdmissionOutcome.RefusePolicyViolation => ok true
+    | scope_policy.ScopeAdmissionOutcome.RefusePolicyViolation => ok true
+  else ok false
+
+/-- Trait implementation: [mneme_kernel::scope_policy::{impl core::cmp::PartialEq<mneme_kernel::scope_policy::ScopeAdmissionOutcome> for mneme_kernel::scope_policy::ScopeAdmissionOutcome}]
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 62:22-62:31 -/
+@[reducible]
+impl_def
+  scope_policy.ScopeAdmissionOutcome.Insts.CoreCmpPartialEqScopeAdmissionOutcome
+  : core.cmp.PartialEq scope_policy.ScopeAdmissionOutcome
+  scope_policy.ScopeAdmissionOutcome := {
+  eq :=
+    scope_policy.ScopeAdmissionOutcome.Insts.CoreCmpPartialEqScopeAdmissionOutcome.eq
+  ne := core.cmp.PartialEq.ne.trait_default
+    scope_policy.ScopeAdmissionOutcome.Insts.CoreCmpPartialEqScopeAdmissionOutcome
+}
+
+/-- [mneme_kernel::scope_policy::{impl core::cmp::Eq for mneme_kernel::scope_policy::ScopeAdmissionOutcome}::assert_fields_are_eq]:
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 62:33-62:35
+    Visibility: public -/
+def scope_policy.ScopeAdmissionOutcome.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : scope_policy.ScopeAdmissionOutcome) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [mneme_kernel::scope_policy::{impl core::cmp::Eq for mneme_kernel::scope_policy::ScopeAdmissionOutcome}]
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 62:33-62:35 -/
+@[reducible]
+def scope_policy.ScopeAdmissionOutcome.Insts.CoreCmpEq : core.cmp.Eq
+  scope_policy.ScopeAdmissionOutcome := {
+  partialEqInst :=
+    scope_policy.ScopeAdmissionOutcome.Insts.CoreCmpPartialEqScopeAdmissionOutcome
+  assert_fields_are_eq :=
+    scope_policy.ScopeAdmissionOutcome.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [mneme_kernel::scope_policy::TierPromotionFacts]
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 79:0-88:1
+    Visibility: public -/
+structure scope_policy.TierPromotionFacts where
+  source_tier : scope_policy.ScopeTier
+  target_tier : scope_policy.ScopeTier
+  has_explicit_human_decision : Bool
+  is_erasure_clean : Bool
+
+/-- [mneme_kernel::scope_policy::{impl core::clone::Clone for mneme_kernel::scope_policy::TierPromotionFacts}::clone]:
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 77:9-77:14
+    Visibility: public -/
+def scope_policy.TierPromotionFacts.Insts.CoreCloneClone.clone
+  (self : scope_policy.TierPromotionFacts) :
+  Result scope_policy.TierPromotionFacts
+  := do
+  ok self
+
+/-- Trait implementation: [mneme_kernel::scope_policy::{impl core::clone::Clone for mneme_kernel::scope_policy::TierPromotionFacts}]
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 77:9-77:14 -/
+@[reducible]
+def scope_policy.TierPromotionFacts.Insts.CoreCloneClone : core.clone.Clone
+  scope_policy.TierPromotionFacts := {
+  clone := scope_policy.TierPromotionFacts.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [mneme_kernel::scope_policy::{impl core::marker::Copy for mneme_kernel::scope_policy::TierPromotionFacts}]
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 77:16-77:20 -/
+@[reducible]
+def scope_policy.TierPromotionFacts.Insts.CoreMarkerCopy : core.marker.Copy
+  scope_policy.TierPromotionFacts := {
+  cloneInst := scope_policy.TierPromotionFacts.Insts.CoreCloneClone
+}
+
+/-- [mneme_kernel::scope_policy::decide_scope_admission]:
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 92:0-132:1
+    Visibility: public -/
+def scope_policy.decide_scope_admission
+  (tier : scope_policy.ScopeTier) (policy : scope_policy.AdmissionPolicy)
+  (evidence : scope_policy.AdmissionEvidence) :
+  Result scope_policy.ScopeAdmissionOutcome
+  := do
+  match tier with
+  | scope_policy.ScopeTier.HumanGated =>
+    match policy with
+    | scope_policy.AdmissionPolicy.HumanGatedOnly =>
+      ok scope_policy.ScopeAdmissionOutcome.RequireHumanReview
+    | scope_policy.AdmissionPolicy.PolicyAdmitted _ _ _ _ =>
+      ok scope_policy.ScopeAdmissionOutcome.RefusePolicyViolation
+  | scope_policy.ScopeTier.WorkingAgent =>
+    match policy with
+    | scope_policy.AdmissionPolicy.HumanGatedOnly =>
+      ok scope_policy.ScopeAdmissionOutcome.RequireHumanReview
+    | scope_policy.AdmissionPolicy.PolicyAdmitted min_independent_roots
+      allow_deterministic_extractor allow_verified_tool_outcome policy_version
+      =>
+      if policy_version = 0#u32
+      then ok scope_policy.ScopeAdmissionOutcome.RefusePolicyViolation
+      else
+        if evidence.policy_version_matches
+        then
+          if evidence.is_erasure_clean
+          then
+            if evidence.is_conflicted
+            then ok scope_policy.ScopeAdmissionOutcome.RequireHumanReview
+            else
+              let deterministic_ok ←
+                if allow_deterministic_extractor
+                then ok evidence.is_deterministic_extractor
+                else ok false
+              let tool_ok ←
+                if allow_verified_tool_outcome
+                then ok evidence.is_verified_tool_outcome
+                else ok false
+              let roots_ok ←
+                if min_independent_roots > 0#u32
+                then
+                  ok (evidence.independent_root_count >= min_independent_roots)
+                else ok false
+              if deterministic_ok
+              then
+                ok (scope_policy.ScopeAdmissionOutcome.AdmitByPolicy
+                  policy_version)
+              else
+                if tool_ok
+                then
+                  ok (scope_policy.ScopeAdmissionOutcome.AdmitByPolicy
+                    policy_version)
+                else
+                  if roots_ok
+                  then
+                    ok (scope_policy.ScopeAdmissionOutcome.AdmitByPolicy
+                      policy_version)
+                  else ok scope_policy.ScopeAdmissionOutcome.RequireHumanReview
+          else ok scope_policy.ScopeAdmissionOutcome.RefusePolicyViolation
+        else ok scope_policy.ScopeAdmissionOutcome.RefusePolicyViolation
+
+/-- [mneme_kernel::scope_policy::can_promote_across_tiers]:
+    Source: 'crates/mneme-kernel/src/scopepolicy.rs', lines 139:0-148:1
+    Visibility: public -/
+def scope_policy.can_promote_across_tiers
+  (facts : scope_policy.TierPromotionFacts) : Result Bool := do
+  if facts.is_erasure_clean
+  then
+    match facts.source_tier with
+    | scope_policy.ScopeTier.HumanGated => ok true
+    | scope_policy.ScopeTier.WorkingAgent =>
+      match facts.target_tier with
+      | scope_policy.ScopeTier.HumanGated =>
+        ok facts.has_explicit_human_decision
+      | scope_policy.ScopeTier.WorkingAgent => ok true
+  else ok false
+
 /-- [mneme_kernel::temporal::NEG_INF]
     Source: 'crates/mneme-kernel/src/temporal.rs', lines 15:0-15:36
     Visibility: public -/
