@@ -82,6 +82,7 @@ pub struct VaultGossipTopic {
     auth: crate::protocol::CapabilityAuthorizer,
     hlc: crate::protocol::SharedSyncHlc,
     tree_heads: crate::transparency::SharedTreeHeadTracker,
+    status: crate::watch::SharedNodeStatus,
     high_water: std::collections::BTreeMap<(mneme_core::ScopeId, iroh::EndpointId), u64>,
     topic: iroh_gossip::GossipTopic,
 }
@@ -273,13 +274,25 @@ impl VaultGossipTopic {
         {
             return None;
         }
-        let key = (scope, origin);
+        let key = (scope.clone(), origin);
         if let Some(&prev_seq) = self.high_water.get(&key)
             && announcement.seq <= prev_seq
         {
             return None;
         }
+        let Ok(revision_id) =
+            mneme_core::WorkspaceRevisionId::from_hex(&announcement.head_revision)
+        else {
+            return None;
+        };
         self.high_water.insert(key, announcement.seq);
+        self.status.record_gossip_head(
+            origin,
+            &announcement.vault_id,
+            scope,
+            announcement.seq,
+            revision_id,
+        );
         Some((origin, announcement))
     }
 }
@@ -292,6 +305,7 @@ pub struct SyncNode {
     router: iroh::protocol::Router,
     memory_lookup: iroh::address_lookup::memory::MemoryLookup,
     discovery: crate::protocol::DiscoveryMode,
+    relay: crate::protocol::RelayPreference,
     blinded_replay: crate::discovery::SharedBlindedReplayGuard,
     rendezvous_replay: crate::discovery::SharedRendezvousReplayGuard,
     private_relays: Option<crate::protocol::PrivateRelayAllowlist>,
@@ -300,6 +314,8 @@ pub struct SyncNode {
     hlc: crate::protocol::SharedSyncHlc,
     tree_heads: crate::transparency::SharedTreeHeadTracker,
     scopes: crate::protocol::SharedScopeTable,
+    status: crate::watch::SharedNodeStatus,
+    ping_metrics: std::sync::Arc<iroh_ping::Metrics>,
 }
 
 impl std::fmt::Debug for SyncNode {
@@ -331,7 +347,7 @@ impl SyncNode {
     /// node's confined [`iroh::protocol::Router`].
     ///
     /// Reserved built-in ALPNs ([`crate::protocol::SYNC_CONTROL_ALPN`], `iroh_blobs::ALPN`,
-    /// `iroh_gossip::ALPN`), empty or oversized ALPNs, and duplicate entries fail closed with
+    /// `iroh_gossip::ALPN`, `iroh_ping::ALPN`), empty or oversized ALPNs, and duplicate entries fail closed with
     /// [`crate::error::Failure::InvalidConfig`] before any socket is bound. The underlying
     /// `iroh::Endpoint` remains encapsulated, so `PrivateOnly` and `Disabled` relay policies
     /// apply identically to built-in and custom ALPNs.
@@ -407,25 +423,37 @@ impl SyncNode {
             confine_address_lookup(&endpoint, &memory_lookup, &confined)?;
         }
 
+        let status = crate::watch::SharedNodeStatus::new(endpoint.id());
+        let ping_metrics = std::sync::Arc::new(iroh_ping::Metrics::default());
+
         let blobs_events = crate::protocol::spawn_scoped_blobs_events(auth.clone());
         let blobs_handler = crate::protocol::CapabilityProtocol::new(
             auth.clone(),
             crate::capability::CapabilityAuthority::SyncPull,
             crate::blobstore::DiskBlobsProtocol::new(blobs.clone(), blobs_events),
-        );
+        )
+        .with_status(status.clone());
         let gossip_handler = crate::protocol::CapabilityProtocol::new(
             auth.clone(),
             crate::capability::CapabilityAuthority::SyncPull,
             gossip.clone(),
-        );
+        )
+        .with_status(status.clone());
         let hlc = crate::protocol::SharedSyncHlc::new(std::sync::Arc::clone(&config.clock));
         let control_handler =
-            crate::protocol::SyncControlHandler::new(auth.clone(), scopes.clone(), hlc.clone());
+            crate::protocol::SyncControlHandler::new(auth.clone(), scopes.clone(), hlc.clone())
+                .with_status(status.clone());
+        let ping_handler = crate::ping::AllowlistedPingProtocol::new(
+            auth.clone(),
+            std::sync::Arc::clone(&ping_metrics),
+            status.clone(),
+        );
 
         let mut router_builder = iroh::protocol::Router::builder(endpoint.clone())
             .accept(iroh_blobs::ALPN, blobs_handler)
             .accept(iroh_gossip::ALPN, gossip_handler)
-            .accept(crate::protocol::SYNC_CONTROL_ALPN, control_handler);
+            .accept(crate::protocol::SYNC_CONTROL_ALPN, control_handler)
+            .accept(iroh_ping::ALPN, ping_handler);
         for (alpn, handler) in extra_protocols {
             router_builder = router_builder.accept(alpn, handler);
         }
@@ -439,6 +467,7 @@ impl SyncNode {
             router,
             memory_lookup,
             discovery: config.discovery,
+            relay: config.relay,
             blinded_replay: crate::discovery::SharedBlindedReplayGuard::new(),
             rendezvous_replay: crate::discovery::SharedRendezvousReplayGuard::new(),
             private_relays,
@@ -447,6 +476,8 @@ impl SyncNode {
             hlc,
             tree_heads: crate::transparency::SharedTreeHeadTracker::new(),
             scopes,
+            status,
+            ping_metrics,
         })
     }
 
@@ -521,6 +552,70 @@ impl SyncNode {
     /// Return the active [`crate::protocol::DiscoveryMode`] configured for this node.
     pub const fn discovery_mode(&self) -> &crate::protocol::DiscoveryMode {
         &self.discovery
+    }
+
+    /// Build a canonical, secret-free [`crate::ticket::VaultPairingTicket`] advertising this node's
+    /// sanitized endpoint address, `vault_id`, bounded `scopes`, secret-free discovery mode, and
+    /// relay preference.
+    pub fn pairing_ticket(
+        &self,
+        vault_id: impl Into<String>,
+        scopes: Vec<mneme_core::ScopeId>,
+        issued_at_unix_secs: u64,
+    ) -> crate::error::Result<crate::ticket::VaultPairingTicket> {
+        let mut discovery =
+            crate::ticket::PairingDiscoveryMode::from_discovery_mode(&self.discovery)?;
+        if let crate::ticket::PairingDiscoveryMode::PrivateRendezvous { servers, .. } =
+            &mut discovery
+        {
+            for server in servers {
+                if self.relays_disabled {
+                    *server = strip_all_relay_addrs(server.clone());
+                } else if let Some(allowlist) = &self.private_relays {
+                    *server = allowlist.retain_permitted(server.clone());
+                }
+            }
+        }
+        crate::ticket::VaultPairingTicket::new(
+            self.sanitized_local_addr(),
+            vault_id,
+            scopes,
+            discovery,
+            self.relay.clone(),
+            issued_at_unix_secs,
+        )
+    }
+
+    /// Return a strictly read-only [`n0_watcher::Direct`] watcher observing this node's metadata status.
+    pub fn status_watcher(&self) -> n0_watcher::Direct<crate::watch::SyncNodeStatus> {
+        self.status.watch()
+    }
+
+    /// Return the latest read-only [`crate::watch::SyncNodeStatus`] metadata snapshot for this node.
+    pub fn status_snapshot(&self) -> crate::watch::SyncNodeStatus {
+        self.status.snapshot()
+    }
+
+    /// Send a bounded `iroh/ping/0` probe to `target` within `timeout`, validating the exact `PONG`
+    /// response without panicking and recording measured RTT and peer liveness in [`Self::status_watcher`].
+    pub async fn ping_peer(
+        &self,
+        target: impl Into<iroh::EndpointAddr>,
+        timeout: std::time::Duration,
+    ) -> crate::error::Result<crate::ping::PeerPingReport> {
+        crate::ping::execute_ping(
+            self.transport.endpoint(),
+            target.into(),
+            timeout,
+            &self.ping_metrics,
+            &self.status,
+        )
+        .await
+    }
+
+    /// Return the shared `iroh-ping` metrics counters for valid pings sent and received by this node.
+    pub const fn ping_metrics(&self) -> &std::sync::Arc<iroh_ping::Metrics> {
+        &self.ping_metrics
     }
 
     /// Return the count of Iroh address-lookup services currently active on this node's endpoint.
@@ -869,6 +964,12 @@ impl SyncNode {
             })?;
             authorized_hashes.insert(hash);
         }
+        let head_revision_id = mneme_core::WorkspaceRevisionId::from_hex(
+            &exported.info.head_revision,
+        )
+        .map_err(|reason| {
+            crate::error::Failure::Protocol(format!("invalid exported head revision: {reason}"))
+        })?;
         let entry = std::sync::Arc::new(crate::protocol::PublishedScopeEntry {
             info: exported.info.clone(),
             rbsr_set: exported.rbsr_set,
@@ -883,6 +984,16 @@ impl SyncNode {
         })?;
         guard.configured_vaults.insert(vault_id.to_owned());
         guard.published.insert(scope.clone(), entry);
+        drop(guard);
+        self.status.record_head(
+            vault_id,
+            scope.clone(),
+            crate::watch::SyncHeadState {
+                sequence: exported.info.sequence,
+                revision_id: head_revision_id,
+                eligibility_generation: exported.info.eligibility_generation,
+            },
+        );
         Ok(exported.info)
     }
 
@@ -916,6 +1027,7 @@ impl SyncNode {
             auth: self.auth.clone(),
             hlc: self.hlc.clone(),
             tree_heads: self.tree_heads.clone(),
+            status: self.status.clone(),
             high_water: std::collections::BTreeMap::new(),
             topic,
         })
@@ -1318,21 +1430,35 @@ impl SyncNode {
         capability: Option<&crate::capability::CapabilityToken>,
     ) -> crate::error::Result<PullOutcome> {
         validate_snapshot_info(&snapshot, &request.scope)?;
+        let peer = request.peer;
+        let scope = request.scope.clone();
 
-        if let Some(outcome) = self.try_idempotent_fast_path(&request, &snapshot, stats)? {
-            conn.close(0_u32.into(), b"done");
-            return Ok(outcome);
-        }
+        let outcome =
+            if let Some(outcome) = self.try_idempotent_fast_path(&request, &snapshot, stats)? {
+                conn.close(0_u32.into(), b"done");
+                outcome
+            } else {
+                let local_sequence = local_workspace_sequence(&request)?;
+                if local_sequence.is_some_and(|seq| seq > 0) {
+                    self.pull_delta_over_rbsr(conn, request, snapshot, stats, capability)
+                        .await?
+                } else {
+                    conn.close(0_u32.into(), b"done");
+                    self.pull_full_restore(request, snapshot, stats).await?
+                }
+            };
 
-        let local_sequence = local_workspace_sequence(&request)?;
-        let Some(local_seq) = local_sequence.filter(|seq| *seq > 0) else {
-            conn.close(0_u32.into(), b"done");
-            return self.pull_full_restore(request, snapshot, stats).await;
-        };
-        let _ = local_seq;
-
-        self.pull_delta_over_rbsr(conn, request, snapshot, stats, capability)
-            .await
+        self.status.record_pull_head(
+            peer,
+            &outcome.snapshot.vault_id,
+            scope,
+            crate::watch::SyncHeadState {
+                sequence: outcome.local_sequence,
+                revision_id: outcome.local_revision,
+                eligibility_generation: outcome.snapshot.eligibility_generation,
+            },
+        );
+        Ok(outcome)
     }
 
     async fn pull_delta_over_rbsr(
@@ -2265,10 +2391,11 @@ where
     A: AsRef<[u8]>,
     H: Into<Box<dyn iroh::protocol::DynProtocolHandler>>,
 {
-    const RESERVED_ALPNS: [&[u8]; 3] = [
+    const RESERVED_ALPNS: [&[u8]; 4] = [
         iroh_blobs::ALPN,
         iroh_gossip::ALPN,
         crate::protocol::SYNC_CONTROL_ALPN,
+        iroh_ping::ALPN,
     ];
     let mut seen = std::collections::BTreeSet::new();
     let mut validated = Vec::new();

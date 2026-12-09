@@ -41,8 +41,10 @@ getrandom = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 iroh = "1.5"
 iroh-base = "1.5"
-irpc = { version = "0.17", features = ["derive", "rpc", "noq_endpoint_setup", "stream"] }
-irpc-iroh = "0.17"
+iroh-ping = "1.0"
+iroh-tickets = "1.0"
+irpc = { version = "1.0", features = ["derive", "rpc", "iroh", "noq_endpoint_setup", "stream"] }
+n0-watcher = "1.0"
 noq = "1"
 num-bigint = "0.4"
 num-traits = "0.2"

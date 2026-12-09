@@ -1552,6 +1552,7 @@ pub(crate) struct CapabilityProtocol<P> {
     auth: CapabilityAuthorizer,
     required_authority: crate::capability::CapabilityAuthority,
     connection_limit: std::sync::Arc<tokio::sync::Semaphore>,
+    status: Option<crate::watch::SharedNodeStatus>,
     inner: P,
 }
 
@@ -1579,8 +1580,14 @@ impl<P> CapabilityProtocol<P> {
             connection_limit: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 MAX_CONCURRENT_TRANSPORT_SEMAPHORE,
             )),
+            status: None,
             inner,
         }
+    }
+
+    pub(crate) fn with_status(mut self, status: crate::watch::SharedNodeStatus) -> Self {
+        self.status = Some(status);
+        self
     }
 }
 
@@ -1594,6 +1601,9 @@ impl<P: iroh::protocol::ProtocolHandler> iroh::protocol::ProtocolHandler for Cap
             .auth
             .permits_connection(remote, self.required_authority)
         {
+            if let Some(status) = &self.status {
+                status.remove_peer(remote);
+            }
             connection.close(
                 iroh::endpoint::VarInt::from_u32(UNAUTHORIZED_CLOSE_CODE),
                 b"peer not authorized",
@@ -1611,6 +1621,9 @@ impl<P: iroh::protocol::ProtocolHandler> iroh::protocol::ProtocolHandler for Cap
                 crate::error::Failure::Transport("connection capacity exceeded".to_owned()),
             ));
         };
+        if let Some(status) = &self.status {
+            status.record_peer_connected(remote);
+        }
         self.inner.accept(connection).await
     }
 
@@ -1650,6 +1663,7 @@ pub(crate) struct SyncControlHandler {
     scopes: SharedScopeTable,
     hlc: SharedSyncHlc,
     connection_limit: std::sync::Arc<tokio::sync::Semaphore>,
+    status: Option<crate::watch::SharedNodeStatus>,
 }
 
 impl std::fmt::Debug for SyncControlHandler {
@@ -1671,7 +1685,13 @@ impl SyncControlHandler {
             connection_limit: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 MAX_CONCURRENT_CONTROL_SEMAPHORE,
             )),
+            status: None,
         }
+    }
+
+    pub(crate) fn with_status(mut self, status: crate::watch::SharedNodeStatus) -> Self {
+        self.status = Some(status);
+        self
     }
 
     fn lookup_authorized_scope(
@@ -2457,6 +2477,9 @@ impl SyncControlHandler {
             Ok(req) => req,
             Err(error) => {
                 if !self.auth.is_allowlisted(remote) {
+                    if let Some(status) = &self.status {
+                        status.remove_peer(remote);
+                    }
                     connection.close(
                         iroh::endpoint::VarInt::from_u32(UNAUTHORIZED_CLOSE_CODE),
                         b"peer not allowlisted",
@@ -2473,6 +2496,9 @@ impl SyncControlHandler {
             }
         };
         if request.capability().is_none() && !self.auth.is_allowlisted(remote) {
+            if let Some(status) = &self.status {
+                status.remove_peer(remote);
+            }
             connection.close(
                 iroh::endpoint::VarInt::from_u32(UNAUTHORIZED_CLOSE_CODE),
                 b"peer not allowlisted",
@@ -2482,6 +2508,25 @@ impl SyncControlHandler {
             ));
         }
         let response = self.resolve_request(remote, &request);
+        let is_authorized_success = matches!(
+            response,
+            SyncControlResponse::VaultHead(_)
+                | SyncControlResponse::RbsrReply(_)
+                | SyncControlResponse::DeltaMetadata { .. }
+                | SyncControlResponse::HeadAccepted { .. }
+                | SyncControlResponse::Revocations { .. }
+                | SyncControlResponse::KeyPunctures { .. }
+        );
+        if is_authorized_success && let Some(status) = &self.status {
+            status.record_peer_connected(remote);
+        } else if !is_authorized_success
+            && !self
+                .auth
+                .permits_connection(remote, crate::capability::CapabilityAuthority::ReadOnly)
+            && let Some(status) = &self.status
+        {
+            status.remove_peer(remote);
+        }
         let should_close_after = matches!(
             response,
             SyncControlResponse::CapabilityDenied { .. }

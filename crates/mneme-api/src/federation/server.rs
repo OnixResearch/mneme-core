@@ -1,10 +1,9 @@
 //! Strictly read-only `irpc` federation server across in-memory, Quinn (`noq`), and Iroh.
 #![allow(unknown_lints)] // Octet structural exception: irpc macro handler closures and async channels
 
-use irpc::rpc::RemoteService;
-
-const PERMISSION_DENIED_CODE: u32 = 1;
-const RATE_LIMITED_CODE: u32 = 2;
+// Application close codes >= 16 stay clear of irpc 1.0's reserved 1..=15 range.
+const PERMISSION_DENIED_CODE: u32 = 16;
+const RATE_LIMITED_CODE: u32 = 17;
 const DEFAULT_CHANNEL_CAPACITY: u32 = 64;
 const FALLBACK_CHANNEL_CAPACITY_SLOTS: usize = 64;
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
@@ -263,7 +262,7 @@ fn per_connection_handler(
         }
     });
     debug_assert!(!caller.as_bytes().is_empty());
-    let handler = super::protocol::VaultFederationProtocol::remote_handler(conn_tx.into());
+    let handler = irpc::rpc::Handler::from_sender(conn_tx);
     (handler, forwarder)
 }
 
@@ -279,9 +278,7 @@ async fn accept_noq_connection(
     match super::quinn::authenticated_peer_id(&connection) {
         Ok(peer_id) if authorizer.can_connect(&peer_id) => {
             let (handler, forwarder) = per_connection_handler(peer_id, channel_depth, backend);
-            let _closed = irpc::rpc::handle_connection(connection, handler)
-                .await
-                .is_err();
+            let _closed = handler.handle_connection(&connection).await.is_err();
             forwarder.abort();
         }
         Ok(_) | Err(_) => {
@@ -345,12 +342,10 @@ impl iroh::protocol::ProtocolHandler for IrohFederationHandler {
         debug_assert!(self.channel_depth > 0);
         let (handler, forwarder) =
             per_connection_handler(remote_id, self.channel_depth, self.backend.clone());
-        let result = irpc_iroh::handle_connection::<super::protocol::VaultFederationProtocol>(
-            &connection,
-            handler,
-        )
-        .await
-        .map_err(iroh::protocol::AcceptError::from_err);
+        let result = handler
+            .handle_connection(&connection)
+            .await
+            .map_err(iroh::protocol::AcceptError::from_err);
         forwarder.abort();
         result
     }
