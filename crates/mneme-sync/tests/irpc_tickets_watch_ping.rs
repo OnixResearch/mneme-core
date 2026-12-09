@@ -813,8 +813,15 @@ async fn ping_interop_allowlist_revocation_and_malformed_frames_fail_closed() {
     );
     raw_upstream_ep.close().await;
 
-    // 3. Unauthorized peer is rejected before reading any bytes and never increments metrics.
-    assert!(unauth.ping_peer(server.addr(), TEST_TIMEOUT).await.is_err());
+    // 3. Unauthorized peer is rejected before reading any bytes and maps to UnauthorizedPeer.
+    let unauth_err = unauth
+        .ping_peer(server.addr(), TEST_TIMEOUT)
+        .await
+        .expect_err("unauthorized peer must be rejected on ping ALPN");
+    assert!(
+        matches!(unauth_err, mneme_sync::Failure::UnauthorizedPeer(ref id) if id == &server.node_id().to_string()),
+        "expected Failure::UnauthorizedPeer for unauthorized ping, got: {unauth_err}"
+    );
     assert_eq!(server.ping_metrics().pings_recv.get(), 2);
     assert!(
         !server
@@ -885,9 +892,13 @@ async fn ping_interop_allowlist_revocation_and_malformed_frames_fail_closed() {
     let _inserted = shared_revocations
         .insert(tombstone)
         .expect("insert revocation");
+    let revoked_err = leased
+        .ping_peer(server.addr(), TEST_TIMEOUT)
+        .await
+        .expect_err("revoked peer must be rejected on ping ALPN");
     assert!(
-        leased.ping_peer(server.addr(), TEST_TIMEOUT).await.is_err(),
-        "revoked peer must be rejected on ping ALPN"
+        matches!(revoked_err, mneme_sync::Failure::UnauthorizedPeer(ref id) if id == &server.node_id().to_string()),
+        "expected Failure::UnauthorizedPeer for revoked ping, got: {revoked_err}"
     );
     assert_eq!(server.ping_metrics().pings_recv.get(), 3);
     assert!(

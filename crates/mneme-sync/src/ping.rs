@@ -180,6 +180,31 @@ fn monotonic_now() -> std::time::Instant {
     std::time::Instant::now()
 }
 
+fn is_unauthorized_close(reason: &iroh::endpoint::ConnectionError) -> bool {
+    matches!(
+        reason,
+        iroh::endpoint::ConnectionError::ApplicationClosed(frame)
+            if frame.error_code == iroh::endpoint::VarInt::from_u32(PING_UNAUTHORIZED_CLOSE_CODE)
+    )
+}
+
+fn map_ping_stream_failure(
+    peer: iroh::EndpointId,
+    conn: &iroh::endpoint::Connection,
+    close_reason: Option<&iroh::endpoint::ConnectionError>,
+    fallback: crate::error::Failure,
+) -> crate::error::Failure {
+    if close_reason.is_some_and(is_unauthorized_close)
+        || conn
+            .close_reason()
+            .as_ref()
+            .is_some_and(is_unauthorized_close)
+    {
+        return crate::error::Failure::UnauthorizedPeer(peer.to_string());
+    }
+    fallback
+}
+
 pub(crate) async fn execute_ping(
     endpoint: &iroh::Endpoint,
     target: iroh::EndpointAddr,
@@ -198,20 +223,52 @@ pub(crate) async fn execute_ping(
             .connect(target, PING_ALPN)
             .await
             .map_err(|error| crate::error::Failure::Transport(format!("ping connect: {error}")))?;
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|error| crate::error::Failure::Transport(format!("ping open_bi: {error}")))?;
+        let (mut send, mut recv) = conn.open_bi().await.map_err(|error| {
+            map_ping_stream_failure(
+                peer,
+                &conn,
+                Some(&error),
+                crate::error::Failure::Transport(format!("ping open_bi: {error}")),
+            )
+        })?;
         let started = monotonic_now();
-        send.write_all(PING_REQUEST_BYTES)
-            .await
-            .map_err(|error| crate::error::Failure::Transport(format!("ping write: {error}")))?;
-        send.finish()
-            .map_err(|error| crate::error::Failure::Transport(format!("ping finish: {error}")))?;
+        send.write_all(PING_REQUEST_BYTES).await.map_err(|error| {
+            let conn_err = match &error {
+                iroh::endpoint::WriteError::ConnectionLost(reason) => Some(reason),
+                _ => None,
+            };
+            map_ping_stream_failure(
+                peer,
+                &conn,
+                conn_err,
+                crate::error::Failure::Transport(format!("ping write: {error}")),
+            )
+        })?;
+        send.finish().map_err(|error| {
+            map_ping_stream_failure(
+                peer,
+                &conn,
+                None,
+                crate::error::Failure::Transport(format!("ping finish: {error}")),
+            )
+        })?;
         let response = recv
             .read_to_end(MAX_PING_FRAME_READ_BYTES)
             .await
-            .map_err(|error| crate::error::Failure::Protocol(format!("pong read: {error}")))?;
+            .map_err(|error| {
+                let conn_err = match &error {
+                    iroh::endpoint::ReadToEndError::Read(
+                        iroh::endpoint::ReadError::ConnectionLost(reason),
+                    ) => Some(reason),
+                    _ => None,
+                };
+                map_ping_stream_failure(
+                    peer,
+                    &conn,
+                    conn_err,
+                    crate::error::Failure::Protocol(format!("pong read: {error}")),
+                )
+            })?;
         if response.as_slice() != PING_RESPONSE_BYTES {
             conn.close(
                 iroh::endpoint::VarInt::from_u32(PING_PROTOCOL_ERROR_CLOSE_CODE),
