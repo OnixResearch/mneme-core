@@ -6,10 +6,13 @@ rust-version.workspace = true
 
 [features]
 trace-spec = ["mneme-store/trace-spec"]
+s3 = ["dep:reqwest", "dep:rustls"]
+iroh-blobs-remote = []
 
 [dependencies]
 blake3.workspace = true
 bytes = "1"
+chacha20poly1305.workspace = true
 getrandom.workspace = true
 iroh = { version = "1.5", default-features = false, features = ["tls-ring", "metrics"] }
 iroh-blobs = { version = "0.105", default-features = false }
@@ -24,18 +27,23 @@ mneme-store.workspace = true
 n0-future = "0.3"
 n0-watcher.workspace = true
 postcard.workspace = true
+reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
+zeroize.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
 mneme-retention.workspace = true
 proptest.workspace = true
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 
 [[bench]]
 name = "rbsr"

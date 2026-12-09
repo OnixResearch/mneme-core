@@ -21,6 +21,7 @@ pub mod node;
 pub mod ping;
 pub mod protocol;
 pub mod rbsr;
+pub mod remote;
 pub mod sim;
 pub mod state;
 pub mod ticket;
@@ -95,6 +96,21 @@ pub use rbsr::{
     RbsrFingerprint, RbsrItemKind, RbsrKey, RbsrOutcome, RbsrProbe, RbsrQueryRange, RbsrRequest,
     RbsrResolution, RbsrResponse, RbsrSession, RbsrSet, RbsrSubrange, reconcile_in_memory,
 };
+pub use remote::{
+    ArchivePushReport, ArchivePushRequest, ArchiveRestoreReport, ArchiveRestoreRequest,
+    BlobTransformConfig, BoxRemoteFuture, COMPRESSED_BLOB_MAGIC, CaRemote,
+    DEFAULT_MAX_DECOMPRESSED_BYTES, ENCRYPTED_BLOB_MAGIC, HydratedBlob, HydratedBlobSource,
+    MAX_REMOTE_KEY_BYTES, MAX_REMOTE_MANIFEST_BLOBS, MAX_REMOTE_MANIFEST_BYTES,
+    MAX_REMOTE_MANIFEST_LIST, MAX_REMOTE_VAULT_ID_BYTES, PutBlobDisposition,
+    REMOTE_MANIFEST_SCHEMA, RemoteBlobEntry, RemoteEncryptionKey, RemoteManifestSummary,
+    SignedRemoteManifest, blob_object_key, decode_remote_blob, encode_remote_blob,
+    hydrate_blob_with_fallback, manifest_object_key, parse_manifest_summary_key,
+    push_workspace_archive, restore_workspace_archive, validate_remote_key, validate_vault_id,
+};
+#[cfg(feature = "s3")]
+pub use remote::{DEFAULT_S3_TIMEOUT_SECS, S3CaRemote, S3Credentials, S3RemoteConfig};
+#[cfg(feature = "iroh-blobs-remote")]
+pub use remote::{DigestMappingTable, IrohBlobsRemote};
 pub use state::{SyncPaths, SyncReceipt, SyncState, resolve_vault_id, topic_id_for_vault};
 pub use ticket::{
     MAX_PAIRING_ENDPOINT_ADDRS, MAX_PAIRING_SCOPES, MAX_PAIRING_TICKET_BYTES,
