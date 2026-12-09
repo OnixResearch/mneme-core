@@ -87,6 +87,7 @@ pub use merkle::{
     hash_history_interior, hash_history_leaf,
 };
 pub use reads::{CustodyGuard, CustodyState, ReadTrace, ScanBudget, SnapshotHandle};
+pub use sweep::is_draft_session_artifact;
 mod validation;
 
 /// The ledger file name inside a workspace root.

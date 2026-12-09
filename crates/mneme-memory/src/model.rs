@@ -457,6 +457,17 @@ pub enum Stance {
     Hypothesis,
 }
 
+impl Stance {
+    /// Stable lower-case name for transport and reporting surfaces.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Stance::Affirm => "affirm",
+            Stance::Deny => "deny",
+            Stance::Hypothesis => "hypothesis",
+        }
+    }
+}
+
 /// The typed shape of a claim, which selects the extra evidence a claim needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimType {
@@ -700,6 +711,18 @@ impl DecisionKind {
             DecisionKind::Retraction => "retraction",
             DecisionKind::Supersession => "supersession",
             DecisionKind::Other(other) => other,
+        }
+    }
+
+    pub(crate) fn kernel_kind(&self) -> Option<mneme_kernel::claim::DecisionKind> {
+        match self {
+            DecisionKind::Acceptance => Some(mneme_kernel::claim::DecisionKind::Acceptance),
+            DecisionKind::ConflictResolution => {
+                Some(mneme_kernel::claim::DecisionKind::ConflictResolution)
+            }
+            DecisionKind::Retraction => Some(mneme_kernel::claim::DecisionKind::Retraction),
+            DecisionKind::Supersession => Some(mneme_kernel::claim::DecisionKind::Supersession),
+            DecisionKind::Other(_) => None,
         }
     }
 
@@ -1261,4 +1284,37 @@ pub fn revision_of(record: &mneme_core::RecordEnvelope) -> mneme_core::RevisionI
 /// The recorded time assigned by the coordinator.
 pub fn recorded_of(record: &mneme_core::RecordEnvelope) -> mneme_core::RecordedTime {
     record.recorded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stance_name_is_stable() {
+        assert_eq!(Stance::Affirm.name(), "affirm");
+        assert_eq!(Stance::Deny.name(), "deny");
+        assert_eq!(Stance::Hypothesis.name(), "hypothesis");
+    }
+
+    #[test]
+    fn decision_kind_kernel_mapping() {
+        assert_eq!(
+            DecisionKind::Acceptance.kernel_kind(),
+            Some(mneme_kernel::claim::DecisionKind::Acceptance)
+        );
+        assert_eq!(
+            DecisionKind::ConflictResolution.kernel_kind(),
+            Some(mneme_kernel::claim::DecisionKind::ConflictResolution)
+        );
+        assert_eq!(
+            DecisionKind::Retraction.kernel_kind(),
+            Some(mneme_kernel::claim::DecisionKind::Retraction)
+        );
+        assert_eq!(
+            DecisionKind::Supersession.kernel_kind(),
+            Some(mneme_kernel::claim::DecisionKind::Supersession)
+        );
+        assert_eq!(DecisionKind::Other("custom".to_owned()).kernel_kind(), None);
+    }
 }

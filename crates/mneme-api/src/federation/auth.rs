@@ -153,10 +153,14 @@ impl TokenId {
 
     /// Decode from 32 hexadecimal characters.
     pub fn from_hex(text: &str) -> Result<Self, String> {
-        let mut bytes = [0_u8; ID_BYTES_LEN];
-        decode_hex_exact(text, &mut bytes)?;
-        Ok(Self(bytes))
+        parse_id_bytes(text).map(Self)
     }
+}
+
+fn parse_id_bytes(text: &str) -> Result<[u8; ID_BYTES_LEN], String> {
+    let mut bytes = [0_u8; ID_BYTES_LEN];
+    decode_hex_exact(text, &mut bytes)?;
+    Ok(bytes)
 }
 
 impl std::fmt::Debug for TokenId {
@@ -211,9 +215,7 @@ impl TombstoneId {
 
     /// Decode from 32 hexadecimal characters.
     pub fn from_hex(text: &str) -> Result<Self, String> {
-        let mut bytes = [0_u8; ID_BYTES_LEN];
-        decode_hex_exact(text, &mut bytes)?;
-        Ok(Self(bytes))
+        parse_id_bytes(text).map(Self)
     }
 }
 

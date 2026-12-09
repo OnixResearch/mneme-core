@@ -875,7 +875,7 @@ impl DocumentReads {
             .iter()
             .filter(|record| {
                 record.kind == mneme_core::RecordKind::DocumentAnchor
-                    && optional_reference_target(record, "document") == Some(document_id)
+                    && record.reference_target("document") == Some(document_id)
                     && reference_is_pinned_to(record, "source-revision", document.source)
             })
             .map(|record| anchor_record(record, document.source))
@@ -941,8 +941,8 @@ impl DocumentView {
                 ));
             }
         };
-        let entity = optional_reference_target(&record, "entity");
-        let binding = optional_reference_target(&record, "binding");
+        let entity = record.reference_target("entity");
+        let binding = record.reference_target("binding");
         let path = record
             .payload
             .get("path")
@@ -1029,17 +1029,6 @@ fn required_text(record: &mneme_core::RecordEnvelope, name: &str) -> Result<Stri
         .ok_or(DocumentError::Invalid(
             "document record text field is malformed",
         ))
-}
-
-fn optional_reference_target(
-    record: &mneme_core::RecordEnvelope,
-    name: &str,
-) -> Option<mneme_core::RecordId> {
-    record
-        .payload
-        .get(name)
-        .and_then(|value| mneme_core::Reference::from_value(value, &mneme_core::Path::root()).ok())
-        .and_then(|reference| reference.target())
 }
 
 fn normalized_listing_key(text: &str) -> String {
@@ -2269,7 +2258,7 @@ fn revision_from_context(
         .iter()
         .filter(|record| {
             record.kind == mneme_core::RecordKind::DocumentAnchor
-                && optional_reference_target(record, "document") == Some(document.record.record_id)
+                && record.reference_target("document") == Some(document.record.record_id)
                 && reference_is_pinned_to(record, "source-revision", document.source)
         })
         .map(|record| record.record_id)
@@ -2857,7 +2846,7 @@ fn append_binding_record(
     // The source no longer declares a binding. Record that state so the last
     // committed binding does not stay current after the document dropped it;
     // the record keeps the entity it was bound to as metadata.
-    if let Some(previous) = optional_reference_target(record, "entity") {
+    if let Some(previous) = record.reference_target("entity") {
         records.push(mneme_store::RecordDraft {
             schema_version: DOCUMENT_SCHEMA_VERSION,
             kind: mneme_core::RecordKind::DocumentBinding,
@@ -3045,7 +3034,7 @@ fn current_binding_record(
 ) -> Option<&mneme_core::RecordEnvelope> {
     snapshot.records.iter().find(|record| {
         record.kind == mneme_core::RecordKind::DocumentBinding
-            && optional_reference_target(record, "document") == Some(document)
+            && record.reference_target("document") == Some(document)
     })
 }
 
@@ -3057,7 +3046,7 @@ fn current_anchor_record<'a>(
 ) -> Option<&'a mneme_core::RecordEnvelope> {
     snapshot.records.iter().find(|record| {
         record.kind == mneme_core::RecordKind::DocumentAnchor
-            && optional_reference_target(record, "document") == Some(document)
+            && record.reference_target("document") == Some(document)
             && record
                 .payload
                 .get("anchor")

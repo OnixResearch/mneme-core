@@ -74,8 +74,8 @@ impl SourceSpan {
         if record.label() != &crate::typed::Value::symbol("span") || record.fields().len() != 2 {
             return Err(type_error());
         }
-        let start = unsigned(&record.fields()[0]).ok_or_else(type_error)?;
-        let end = unsigned(&record.fields()[1]).ok_or_else(type_error)?;
+        let start = record.fields()[0].as_u64().ok_or_else(type_error)?;
+        let end = record.fields()[1].as_u64().ok_or_else(type_error)?;
         Self::new(start, end).map_err(|message| {
             crate::problem::Diagnostic::new(
                 crate::problem::Stage::Domain,
@@ -193,7 +193,7 @@ impl SourceContent {
                 }
                 let digest =
                     crate::hashing::ContentDigest::from_value(&record.fields()[1], &path.index(1))?;
-                let Some(byte_length) = unsigned(&record.fields()[2]) else {
+                let Some(byte_length) = record.fields()[2].as_u64() else {
                     return Err(type_error());
                 };
                 let Some(media_type) = record.fields()[3].as_symbol() else {
@@ -230,13 +230,6 @@ impl SourceContent {
             _ => Err(type_error()),
         }
     }
-}
-
-fn unsigned(value: &crate::typed::Value) -> Option<u64> {
-    use num_traits::ToPrimitive;
-    value
-        .as_integer()
-        .and_then(|integer| integer.as_bigint().to_u64())
 }
 
 #[cfg(test)]

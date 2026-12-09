@@ -45,6 +45,7 @@ pub use coordinator::{
     RecordRevisionCommitPage, RecoveryReport, RelationMetadata, RelationQuery, RevisionCommit,
     RevisionDelta, ScanBudget, SharedRecordCache, Snapshot, SnapshotHandle, Workspace,
     WorkspaceConfig, WorkspaceStatus, digest_to_kernel, hash_history_interior, hash_history_leaf,
+    is_draft_session_artifact,
 };
 pub use dedup::{BlobChunking, FastCdcConfig};
 pub use error::{Failure, Result};

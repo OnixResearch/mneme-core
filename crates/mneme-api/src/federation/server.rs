@@ -1239,23 +1239,6 @@ fn parse_bundle_document(
     })
 }
 
-fn bundle_calm_stratum(bundle: &mneme_datalog::RuleBundle) -> mneme_kernel::calm::CalmStratum {
-    let has_non_monotonic = bundle.rules.iter().any(|rule| {
-        rule.body.iter().any(|literal| {
-            matches!(
-                literal,
-                mneme_datalog::Literal::Negative(_) | mneme_datalog::Literal::Aggregate { .. }
-            )
-        })
-    });
-    let op = if has_non_monotonic {
-        mneme_kernel::calm::DistributedOp::NegatedFederatedDatalog
-    } else {
-        mneme_kernel::calm::DistributedOp::PositiveFederatedDatalog
-    };
-    mneme_kernel::calm::classify_op(op)
-}
-
 fn evaluate_calm_seal_facts(
     ctx: &ActorContext,
     scope: &str,
@@ -1283,7 +1266,7 @@ fn handle_evaluate_datalog(
     request.limits.check_within(&ctx.config.max_limits)?;
     let scope = parse_scope(&request.scope)?;
     let bundle = parse_bundle_document(&request.bundle_document)?;
-    let stratum = bundle_calm_stratum(&bundle);
+    let stratum = bundle.calm_stratum();
     let constants = decode_datalog_constants(&request.constant_documents)?;
     let datalog_limits = request.limits.to_datalog_limits()?;
     let max_result_rows = usize::try_from(request.max_rows).map_err(|_| {

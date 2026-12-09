@@ -128,6 +128,16 @@ impl Failure {
             source,
         }
     }
+
+    pub(crate) fn corrupt_blob(
+        digest: mneme_core::ContentDigest,
+        reason: impl Into<String>,
+    ) -> Self {
+        Failure::CorruptBlob {
+            digest: digest.to_hex(),
+            reason: reason.into(),
+        }
+    }
 }
 
 /// A store result.

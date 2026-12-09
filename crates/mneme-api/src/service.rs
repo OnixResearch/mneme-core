@@ -1941,7 +1941,7 @@ fn assertion_value(assertion: &mneme_memory::AssertionView) -> mneme_core::Value
         (mneme_core::Symbol::from("value"), assertion.value.clone()),
         (
             mneme_core::Symbol::from("stance"),
-            mneme_core::Value::symbol(stance_name(assertion.stance)),
+            mneme_core::Value::symbol(assertion.stance.name()),
         ),
         (
             mneme_core::Symbol::from("lifecycle"),
@@ -1981,14 +1981,6 @@ fn assertion_value(assertion: &mneme_memory::AssertionView) -> mneme_core::Value
                 .unwrap_or_else(none_value),
         ),
     ])
-}
-
-fn stance_name(stance: mneme_memory::Stance) -> &'static str {
-    match stance {
-        mneme_memory::Stance::Affirm => "affirm",
-        mneme_memory::Stance::Deny => "deny",
-        mneme_memory::Stance::Hypothesis => "hypothesis",
-    }
 }
 
 fn support_relation_name(relation: mneme_memory::SupportRelation) -> &'static str {
@@ -2032,27 +2024,7 @@ fn reasoning_error(error: mneme_prolog::CapabilityError) -> crate::error::ApiErr
 }
 
 fn reasoning_status(status: mneme_prolog::ExecutionStatus) -> &'static str {
-    match status {
-        mneme_prolog::ExecutionStatus::Complete => STATUS_OK,
-        mneme_prolog::ExecutionStatus::Partial
-        | mneme_prolog::ExecutionStatus::Timeout
-        | mneme_prolog::ExecutionStatus::Cancelled
-        | mneme_prolog::ExecutionStatus::Failed
-        | mneme_prolog::ExecutionStatus::Disabled => reasoning_execution_status(status),
-    }
-}
-
-/// Execution-status vocabulary shared with recall data (`complete`, not the
-/// transport's `ok`).
-fn reasoning_execution_status(status: mneme_prolog::ExecutionStatus) -> &'static str {
-    match status {
-        mneme_prolog::ExecutionStatus::Complete => "complete",
-        mneme_prolog::ExecutionStatus::Partial => "partial",
-        mneme_prolog::ExecutionStatus::Timeout => "timeout",
-        mneme_prolog::ExecutionStatus::Cancelled => "cancelled",
-        mneme_prolog::ExecutionStatus::Failed => "failed",
-        mneme_prolog::ExecutionStatus::Disabled => "disabled",
-    }
+    status.transport_name()
 }
 
 fn reasoning_disabled_value(mode: &mneme_prolog::QueryMode) -> mneme_core::Value {
@@ -2376,7 +2348,7 @@ fn reasoning_outcome_value(outcome: &mneme_prolog::Outcome) -> mneme_core::Value
         ),
         (
             mneme_core::Symbol::from("status"),
-            mneme_core::Value::symbol(reasoning_execution_status(outcome.status)),
+            mneme_core::Value::symbol(outcome.status.name()),
         ),
         (
             mneme_core::Symbol::from("operation-completed"),
@@ -2384,7 +2356,7 @@ fn reasoning_outcome_value(outcome: &mneme_prolog::Outcome) -> mneme_core::Value
         ),
         (
             mneme_core::Symbol::from("stop"),
-            mneme_core::Value::symbol(reasoning_stop_name(outcome.stop)),
+            mneme_core::Value::symbol(outcome.stop.name()),
         ),
         (
             mneme_core::Symbol::from("exhaustive"),
@@ -2830,21 +2802,6 @@ fn reasoning_atom_value(atom: &mneme_prolog::Atom) -> mneme_core::Value {
             mneme_core::Value::sequence(atom.terms.iter().map(reasoning_term_value).collect()),
         ],
     )
-}
-
-fn reasoning_stop_name(stop: mneme_prolog::SearchStop) -> &'static str {
-    match stop {
-        mneme_prolog::SearchStop::Exhausted => "exhausted",
-        mneme_prolog::SearchStop::GroundSuccess => "ground-success",
-        mneme_prolog::SearchStop::GroundFailure => "ground-failure",
-        mneme_prolog::SearchStop::FoundOne => "found-one",
-        mneme_prolog::SearchStop::ResultLimit => "result-limit",
-        mneme_prolog::SearchStop::OutputLimit => "output-limit",
-        mneme_prolog::SearchStop::Timeout => "timeout",
-        mneme_prolog::SearchStop::Cancelled => "cancelled",
-        mneme_prolog::SearchStop::EngineFailure => "engine-failure",
-        mneme_prolog::SearchStop::InvalidReadback => "invalid-readback",
-    }
 }
 
 fn optional_string_value(value: Option<&str>) -> mneme_core::Value {

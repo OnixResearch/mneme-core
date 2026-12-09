@@ -1081,6 +1081,29 @@ pub enum ExecutionStatus {
     Disabled,
 }
 
+impl ExecutionStatus {
+    /// Execution-status vocabulary shared with recall data (`complete`, not the
+    /// transport's `ok`).
+    pub const fn name(self) -> &'static str {
+        match self {
+            ExecutionStatus::Complete => "complete",
+            ExecutionStatus::Partial => "partial",
+            ExecutionStatus::Timeout => "timeout",
+            ExecutionStatus::Cancelled => "cancelled",
+            ExecutionStatus::Failed => "failed",
+            ExecutionStatus::Disabled => "disabled",
+        }
+    }
+
+    /// Transport-facing status vocabulary (`ok` for [`ExecutionStatus::Complete`]).
+    pub const fn transport_name(self) -> &'static str {
+        match self {
+            ExecutionStatus::Complete => "ok",
+            other => other.name(),
+        }
+    }
+}
+
 /// Input coverage at the pinned context.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputCoverage {
@@ -1141,6 +1164,24 @@ pub enum SearchStop {
     Cancelled,
     EngineFailure,
     InvalidReadback,
+}
+
+impl SearchStop {
+    /// Stable lower-case kebab name for transport and reporting surfaces.
+    pub const fn name(self) -> &'static str {
+        match self {
+            SearchStop::Exhausted => "exhausted",
+            SearchStop::GroundSuccess => "ground-success",
+            SearchStop::GroundFailure => "ground-failure",
+            SearchStop::FoundOne => "found-one",
+            SearchStop::ResultLimit => "result-limit",
+            SearchStop::OutputLimit => "output-limit",
+            SearchStop::Timeout => "timeout",
+            SearchStop::Cancelled => "cancelled",
+            SearchStop::EngineFailure => "engine-failure",
+            SearchStop::InvalidReadback => "invalid-readback",
+        }
+    }
 }
 
 /// Source availability for one premise.
@@ -4313,5 +4354,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn execution_status_and_search_stop_names_are_stable() {
+        assert_eq!(ExecutionStatus::Complete.name(), "complete");
+        assert_eq!(ExecutionStatus::Complete.transport_name(), "ok");
+        assert_eq!(ExecutionStatus::Partial.name(), "partial");
+        assert_eq!(ExecutionStatus::Partial.transport_name(), "partial");
+        assert_eq!(ExecutionStatus::Timeout.name(), "timeout");
+        assert_eq!(ExecutionStatus::Cancelled.name(), "cancelled");
+        assert_eq!(ExecutionStatus::Failed.name(), "failed");
+        assert_eq!(ExecutionStatus::Disabled.name(), "disabled");
+
+        assert_eq!(SearchStop::Exhausted.name(), "exhausted");
+        assert_eq!(SearchStop::GroundSuccess.name(), "ground-success");
+        assert_eq!(SearchStop::GroundFailure.name(), "ground-failure");
+        assert_eq!(SearchStop::FoundOne.name(), "found-one");
+        assert_eq!(SearchStop::ResultLimit.name(), "result-limit");
+        assert_eq!(SearchStop::OutputLimit.name(), "output-limit");
+        assert_eq!(SearchStop::Timeout.name(), "timeout");
+        assert_eq!(SearchStop::Cancelled.name(), "cancelled");
+        assert_eq!(SearchStop::EngineFailure.name(), "engine-failure");
+        assert_eq!(SearchStop::InvalidReadback.name(), "invalid-readback");
     }
 }

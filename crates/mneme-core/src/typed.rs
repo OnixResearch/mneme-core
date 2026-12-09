@@ -401,6 +401,21 @@ impl Value {
         Some(integer)
     }
 
+    /// Access this value as a non-negative `u64` integer, if representable.
+    pub fn as_u64(&self) -> Option<u64> {
+        use num_traits::ToPrimitive;
+        self.as_integer()
+            .and_then(|integer| integer.as_bigint().to_u64())
+    }
+
+    /// Extract the target [`crate::ids::RecordId`] when this value is a valid
+    /// [`crate::pointer::Reference`].
+    pub fn reference_target(&self) -> Option<crate::ids::RecordId> {
+        crate::pointer::Reference::from_value(self, &crate::problem::Path::root())
+            .ok()
+            .and_then(|reference| reference.target())
+    }
+
     /// Access a boolean, if this is one.
     pub fn as_boolean(&self) -> Option<bool> {
         let Value::Boolean(boolean) = self else {

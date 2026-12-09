@@ -221,6 +221,14 @@ impl RecordEnvelope {
         }
     }
 
+    /// Return the target [`crate::ids::RecordId`] of a reference payload field,
+    /// if the field is present and holds a resolvable reference.
+    pub fn reference_target(&self, field: &str) -> Option<crate::ids::RecordId> {
+        self.payload
+            .get(field)
+            .and_then(crate::typed::Value::reference_target)
+    }
+
     /// Encode the envelope as `<mneme-record …>`.
     ///
     /// Single-parent and root revisions encode field 4 identically to v1
@@ -378,7 +386,7 @@ fn envelope_record<'a>(
     if record.label() != &crate::typed::Value::symbol(RECORD_LABEL) {
         return Err(vec![expected_record_error()]);
     }
-    let Some(declared) = record.fields().first().and_then(unsigned) else {
+    let Some(declared) = record.fields().first().and_then(crate::typed::Value::as_u64) else {
         let message = "schema version must be a non-negative integer";
         return Err(vec![schema_version_error(message)]);
     };
@@ -565,13 +573,6 @@ fn push_id<T>(
             None
         }
     }
-}
-
-fn unsigned(value: &crate::typed::Value) -> Option<u64> {
-    use num_traits::ToPrimitive;
-    value
-        .as_integer()
-        .and_then(|integer| integer.as_bigint().to_u64())
 }
 
 /// The indexes and schema used to validate one record.

@@ -335,10 +335,7 @@ pub fn truncate_utf8_bytes(text: &str, max_bytes: u32) -> (String, bool) {
     if text.len() <= limit {
         return (text.to_owned(), false);
     }
-    let mut end = limit.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end = end.saturating_sub(1);
-    }
+    let end = text.floor_char_boundary(limit);
     (text[..end].to_owned(), true)
 }
 

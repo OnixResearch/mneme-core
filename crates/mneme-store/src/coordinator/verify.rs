@@ -2232,11 +2232,11 @@ impl ExpectedEntityRow {
     fn from_envelope(revision_id: [u8; 16], envelope: Option<&mneme_core::RecordEnvelope>) -> Self {
         let fields = envelope.map(|record| ExpectedEntityFields {
             scope: record.scope.to_string(),
-            entity_type: payload_symbol(&record.payload, "entity-type"),
+            entity_type: super::index::payload_symbol(&record.payload, "entity-type"),
             label: payload_text(&record.payload, "label")
                 .unwrap_or("")
                 .to_owned(),
-            external_id: extract_external_id(&record.payload),
+            external_id: super::index::extract_external_id(&record.payload),
         });
         Self {
             revision_id,
@@ -2261,10 +2261,10 @@ impl ExpectedRelationRow {
     fn from_envelope(revision_id: [u8; 16], envelope: Option<&mneme_core::RecordEnvelope>) -> Self {
         let fields = envelope.map(|record| ExpectedRelationFields {
             scope: record.scope.to_string(),
-            relation_type: payload_symbol(&record.payload, "relation-type"),
-            from_id: extract_reference_target(record.payload.get("from"))
+            relation_type: super::index::payload_symbol(&record.payload, "relation-type"),
+            from_id: super::index::extract_reference_target(record.payload.get("from"))
                 .map(|id| id.as_bytes().to_vec()),
-            to_id: extract_reference_target(record.payload.get("to"))
+            to_id: super::index::extract_reference_target(record.payload.get("to"))
                 .map(|id| id.as_bytes().to_vec()),
         });
         Self {
@@ -2294,7 +2294,9 @@ impl ExpectedDocumentRow {
             title: payload_text(&record.payload, "title")
                 .unwrap_or("")
                 .to_owned(),
-            source_revision_id: extract_reference_target(record.payload.get("source-revision"))
+            source_revision_id: super::index::extract_reference_target(
+                record.payload.get("source-revision"),
+            )
                 .map(|id| id.as_bytes().to_vec()),
         });
         Self {
@@ -2304,43 +2306,12 @@ impl ExpectedDocumentRow {
     }
 }
 
-fn payload_symbol(payload: &mneme_core::Payload, field: &str) -> String {
-    payload
-        .get(field)
-        .and_then(mneme_core::Value::as_symbol)
-        .map(|symbol| symbol.as_str().to_owned())
-        .unwrap_or_default()
-}
-
 fn payload_text<'a>(payload: &'a mneme_core::Payload, field: &str) -> Option<&'a str> {
     payload.get(field).and_then(mneme_core::Value::as_string)
 }
 
-fn extract_external_id(payload: &mneme_core::Payload) -> Option<String> {
-    let properties = payload
-        .get("properties")
-        .and_then(mneme_core::Value::as_dictionary)?;
-    let value = properties
-        .get(&mneme_core::Value::symbol("external-id"))
-        .or_else(|| properties.get(&mneme_core::Value::string("external-id")))?;
-    value
-        .as_string()
-        .map(str::to_owned)
-        .or_else(|| value.as_symbol().map(|symbol| symbol.as_str().to_owned()))
-}
-
-fn extract_reference_target(value: Option<&mneme_core::Value>) -> Option<mneme_core::RecordId> {
-    value
-        .and_then(|value| mneme_core::Reference::from_value(value, &mneme_core::Path::root()).ok())
-        .and_then(|reference| reference.target())
-}
-
 fn hex(bytes: &[u8]) -> String {
-    let mut output = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        output.push_str(&format!("{byte:02x}"));
-    }
-    output
+    mneme_core::encode_hex_bytes(bytes)
 }
 
 fn unhex(text: &str) -> Option<[u8; 32]> {

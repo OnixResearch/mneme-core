@@ -69,6 +69,17 @@ impl ApiError {
         Self::new(ApiErrorCode::InvalidInput, message)
     }
 
+    pub(crate) fn invalid_envelope(
+        path: mneme_core::Path,
+        code: mneme_core::ErrorCode,
+        message: impl Into<String>,
+    ) -> Self {
+        let message = message.into();
+        Self::new(ApiErrorCode::InvalidInput, message.clone()).with_diagnostic(
+            mneme_core::Diagnostic::new(mneme_core::Stage::Envelope, code, path, message),
+        )
+    }
+
     /// The session is not authorized for the requested scope.
     pub fn denied() -> Self {
         Self::new(

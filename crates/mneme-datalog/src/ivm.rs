@@ -2847,7 +2847,7 @@ fn compute_group_head_row(
     let Some(first) = first_binding else {
         return Ok(None);
     };
-    let agg_val = crate::engine::aggregate_value_crate(agg.function, values)?;
+    let agg_val = crate::engine::compute_aggregate_value(agg.function, values)?;
     let head_terms = head
         .terms
         .iter()

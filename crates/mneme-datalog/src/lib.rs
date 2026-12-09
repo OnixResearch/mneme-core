@@ -488,6 +488,22 @@ impl RuleBundle {
             rules: options.rules,
         }
     }
+
+    /// Classify the CALM coordination stratum for this bundle based on whether
+    /// any rule body contains negation or aggregation.
+    pub fn calm_stratum(&self) -> mneme_kernel::calm::CalmStratum {
+        let has_non_monotonic = self.rules.iter().any(|rule| {
+            rule.body.iter().any(|literal| {
+                matches!(literal, Literal::Negative(_) | Literal::Aggregate { .. })
+            })
+        });
+        let op = if has_non_monotonic {
+            mneme_kernel::calm::DistributedOp::NegatedFederatedDatalog
+        } else {
+            mneme_kernel::calm::DistributedOp::PositiveFederatedDatalog
+        };
+        mneme_kernel::calm::classify_op(op)
+    }
 }
 
 /// A registration diagnostic.
@@ -2645,4 +2661,55 @@ fn workspace_source_availability_overlay(
         Some((record.record_id, source.availability))
     }));
     Ok(overlay)
+}
+
+#[cfg(test)]
+mod calm_tests {
+    use super::*;
+
+    fn empty_bundle(rules: Vec<Rule>) -> RuleBundle {
+        RuleBundle::new(RuleBundleOptions {
+            id: "test".to_owned(),
+            version: "1".to_owned(),
+            schema_version: 1,
+            base_predicates: std::collections::BTreeMap::new(),
+            complete_predicates: std::collections::BTreeSet::new(),
+            rules,
+        })
+    }
+
+    #[test]
+    fn rule_bundle_calm_stratum_distinguishes_positive_and_non_monotonic() {
+        let atom = Atom {
+            predicate: "p".to_owned(),
+            terms: vec![Term::Variable("X".to_owned())],
+        };
+        let positive = empty_bundle(vec![Rule {
+            id: "pos".to_owned(),
+            head: atom.clone(),
+            body: vec![Literal::Positive(atom.clone())],
+            actions: Vec::new(),
+            lattice_merge: None,
+        }]);
+        assert_eq!(
+            positive.calm_stratum(),
+            mneme_kernel::calm::classify_op(
+                mneme_kernel::calm::DistributedOp::PositiveFederatedDatalog
+            )
+        );
+
+        let negated = empty_bundle(vec![Rule {
+            id: "neg".to_owned(),
+            head: atom.clone(),
+            body: vec![Literal::Negative(atom)],
+            actions: Vec::new(),
+            lattice_merge: None,
+        }]);
+        assert_eq!(
+            negated.calm_stratum(),
+            mneme_kernel::calm::classify_op(
+                mneme_kernel::calm::DistributedOp::NegatedFederatedDatalog
+            )
+        );
+    }
 }

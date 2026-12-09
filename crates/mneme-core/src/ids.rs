@@ -27,7 +27,7 @@ macro_rules! opaque_id {
 
             /// Render the canonical lowercase hexadecimal form.
             pub fn to_hex(self) -> String {
-                encode_hex(&self.0)
+                crate::attestation::encode_hex_bytes(&self.0)
             }
 
             /// The raw identifier bytes.
@@ -131,14 +131,6 @@ const fn nibble(byte: u8) -> u8 {
         // `parse_hex` has already refused every byte outside `0`-`9` and `a`-`f`.
         _ => byte - b'a' + 10,
     }
-}
-
-fn encode_hex(bytes: &[u8; 16]) -> String {
-    let mut output = String::with_capacity(32);
-    for byte in bytes {
-        output.push_str(&format!("{byte:02x}"));
-    }
-    output
 }
 
 #[cfg(test)]

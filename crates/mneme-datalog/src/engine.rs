@@ -1264,8 +1264,8 @@ fn load_relation_fact(
         .map(|symbol| mneme_core::Value::symbol(symbol.as_str().to_owned()))
         .unwrap_or_else(|| mneme_core::Value::symbol("unknown"));
     if let (Some(from), Some(to)) = (
-        reference_target(record, "from"),
-        reference_target(record, "to"),
+        record.reference_target("from"),
+        record.reference_target("to"),
     ) {
         // An endpoint outside every participating view is a foreign record
         // identity, so the edge cannot ground an in-scope fact.
@@ -1474,7 +1474,7 @@ fn load_document_fact(
     evaluation: &mut Evaluation<'_>,
 ) {
     assert_eq!(record.kind, mneme_core::RecordKind::Document);
-    let entity = match reference_target(record, "entity") {
+    let entity = match record.reference_target("entity") {
         // An entity outside every participating view is a foreign record identity,
         // so the document cannot contribute an in-scope fact.
         Some(entity) if !ctx.has_record(entity) => return,
@@ -3964,17 +3964,6 @@ fn aggregate_head_row(
     })
 }
 
-fn reference_target(
-    record: &mneme_core::RecordEnvelope,
-    name: &str,
-) -> Option<mneme_core::RecordId> {
-    record
-        .payload
-        .get(name)
-        .and_then(|value| mneme_core::Reference::from_value(value, &mneme_core::Path::root()).ok())
-        .and_then(|reference| reference.target())
-}
-
 pub(crate) fn compute_derived_coverage(
     bundle: &crate::RuleBundle,
     base_coverage: &std::collections::BTreeMap<String, crate::CoverageStatus>,
@@ -4136,13 +4125,6 @@ pub(crate) fn compare_values_crate(
     compare_values(op, left, right)
 }
 
-pub(crate) fn aggregate_value_crate(
-    function: crate::AggregateFunction,
-    values: Vec<mneme_core::Value>,
-) -> Result<mneme_core::Value, &'static str> {
-    aggregate_value(function, values)
-}
-
 pub(crate) fn aggregate_group_variables_crate(
     head: &crate::Atom,
     output: &str,
@@ -4168,7 +4150,7 @@ pub(crate) fn record_dependencies(
     match record.kind {
         mneme_core::RecordKind::Relation => collect_relation_deps(record, &mut deps),
         mneme_core::RecordKind::Document => {
-            if let Some(entity) = reference_target(record, "entity") {
+            if let Some(entity) = record.reference_target("entity") {
                 deps.push(entity);
             }
         }
@@ -4197,10 +4179,10 @@ fn collect_relation_deps(
     record: &mneme_core::RecordEnvelope,
     deps: &mut Vec<mneme_core::RecordId>,
 ) {
-    if let Some(from) = reference_target(record, "from") {
+    if let Some(from) = record.reference_target("from") {
         deps.push(from);
     }
-    if let Some(to) = reference_target(record, "to") {
+    if let Some(to) = record.reference_target("to") {
         deps.push(to);
     }
 }

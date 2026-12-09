@@ -600,7 +600,7 @@ fn upsert_record(
     }
 }
 
-fn payload_symbol(payload: &mneme_core::Payload, field: &str) -> String {
+pub(super) fn payload_symbol(payload: &mneme_core::Payload, field: &str) -> String {
     payload
         .get(field)
         .and_then(mneme_core::Value::as_symbol)
@@ -675,7 +675,7 @@ fn upsert_document(
     Ok(())
 }
 
-fn extract_external_id(payload: &mneme_core::Payload) -> Option<String> {
+pub(super) fn extract_external_id(payload: &mneme_core::Payload) -> Option<String> {
     let properties = payload
         .get("properties")
         .and_then(mneme_core::Value::as_dictionary)?;
@@ -688,10 +688,10 @@ fn extract_external_id(payload: &mneme_core::Payload) -> Option<String> {
         .or_else(|| value.as_symbol().map(|symbol| symbol.as_str().to_owned()))
 }
 
-fn extract_reference_target(value: Option<&mneme_core::Value>) -> Option<mneme_core::RecordId> {
-    value
-        .and_then(|value| mneme_core::Reference::from_value(value, &mneme_core::Path::root()).ok())
-        .and_then(|reference| reference.target())
+pub(super) fn extract_reference_target(
+    value: Option<&mneme_core::Value>,
+) -> Option<mneme_core::RecordId> {
+    value.and_then(mneme_core::Value::reference_target)
 }
 
 struct SqlFilterBuilder {

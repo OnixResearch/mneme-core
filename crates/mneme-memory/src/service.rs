@@ -1455,7 +1455,7 @@ fn cited_decision(
 ) -> crate::failure::Result<mneme_kernel::claim::CitedDecision> {
     let record = context.reference(&assertion.record, decision_id)?;
     let decision = crate::model::DecisionView::parse(record.clone())?;
-    let kind = kernel_decision_kind(&decision.decision_kind).ok_or_else(|| {
+    let kind = decision.decision_kind.kernel_kind().ok_or_else(|| {
         crate::failure::EvidenceError::policy("unknown decision kind cannot be committed")
     })?;
     Ok(mneme_kernel::claim::CitedDecision {
@@ -1474,27 +1474,6 @@ fn lifecycle_outcome(lifecycle: mneme_core::Lifecycle) -> Option<&'static str> {
         mneme_core::Lifecycle::Disputed => Some("disputed"),
         mneme_core::Lifecycle::Superseded => Some("superseded"),
         mneme_core::Lifecycle::Retracted => Some("retracted"),
-    }
-}
-
-/// The kernel decision kind for a parsed decision, or nothing when unknown.
-fn kernel_decision_kind(
-    kind: &crate::model::DecisionKind,
-) -> Option<mneme_kernel::claim::DecisionKind> {
-    match kind {
-        crate::model::DecisionKind::Acceptance => {
-            Some(mneme_kernel::claim::DecisionKind::Acceptance)
-        }
-        crate::model::DecisionKind::ConflictResolution => {
-            Some(mneme_kernel::claim::DecisionKind::ConflictResolution)
-        }
-        crate::model::DecisionKind::Retraction => {
-            Some(mneme_kernel::claim::DecisionKind::Retraction)
-        }
-        crate::model::DecisionKind::Supersession => {
-            Some(mneme_kernel::claim::DecisionKind::Supersession)
-        }
-        crate::model::DecisionKind::Other(_) => None,
     }
 }
 
@@ -1589,7 +1568,7 @@ fn validate_decision(
             "a decision must be made by the actor committing the batch",
         ));
     }
-    if kernel_decision_kind(&decision.decision_kind).is_none() {
+    if decision.decision_kind.kernel_kind().is_none() {
         return Err(crate::failure::EvidenceError::policy(
             "unknown decision kind cannot be committed",
         ));

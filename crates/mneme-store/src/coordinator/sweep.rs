@@ -1935,7 +1935,9 @@ fn parse_legacy_draft_name(name: &str) -> Option<&str> {
     Some(document)
 }
 
-fn parse_session_draft_name(name: &str) -> bool {
+/// Whether `name` is a recognized session-draft artifact filename (`.owner.lock`
+/// or a 20-digit version with `.json`, `.tmp`, or `.corrupt` extension).
+pub fn is_draft_session_artifact(name: &str) -> bool {
     if name == ".owner.lock" {
         return true;
     }
@@ -2073,7 +2075,7 @@ impl ParticipantInventory<'_> {
                 continue;
             };
             let artifact_name = artifact.file_name().to_string_lossy().into_owned();
-            if !parse_session_draft_name(&artifact_name) {
+            if !is_draft_session_artifact(&artifact_name) {
                 continue;
             }
             let Ok(metadata) = std::fs::symlink_metadata(artifact.path()) else {
@@ -2293,7 +2295,7 @@ fn audit_session_directory(
                 .file_name()
                 .into_string()
                 .map_err(|_| "participant-inventory-incomplete")?;
-            if !parse_session_draft_name(&name) {
+            if !is_draft_session_artifact(&name) {
                 return Err("participant-inventory-incomplete");
             }
             let metadata = std::fs::symlink_metadata(artifact.path())

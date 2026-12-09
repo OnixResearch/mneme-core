@@ -534,42 +534,42 @@ fn parse_cdc_header(
     max_total_bytes: u64,
 ) -> crate::error::Result<(u64, usize)> {
     let Some(header) = disk_bytes.get(..CDC_HEADER_LEN) else {
-        return Err(corrupt_manifest(
+        return Err(crate::error::Failure::corrupt_blob(
             digest,
             "chunk manifest header is truncated",
         ));
     };
     if &header[..CDC_MANIFEST_MAGIC.len()] != CDC_MANIFEST_MAGIC {
-        return Err(corrupt_manifest(
+        return Err(crate::error::Failure::corrupt_blob(
             digest,
             "stored bytes do not hash to the committed digest",
         ));
     }
     let expected_len = read_u64_le(&header[8..16])
-        .ok_or_else(|| corrupt_manifest(digest, "chunk manifest header is malformed"))?;
+        .ok_or_else(|| crate::error::Failure::corrupt_blob(digest, "chunk manifest header is malformed"))?;
     if expected_len > max_total_bytes {
-        return Err(corrupt_manifest(
+        return Err(crate::error::Failure::corrupt_blob(
             digest,
             "chunk manifest exceeds maximum supported size",
         ));
     }
     let chunk_count = read_u32_le(&header[16..20])
-        .ok_or_else(|| corrupt_manifest(digest, "chunk manifest header is malformed"))?;
+        .ok_or_else(|| crate::error::Failure::corrupt_blob(digest, "chunk manifest header is malformed"))?;
     let flags = read_u32_le(&header[20..24])
-        .ok_or_else(|| corrupt_manifest(digest, "chunk manifest header is malformed"))?;
+        .ok_or_else(|| crate::error::Failure::corrupt_blob(digest, "chunk manifest header is malformed"))?;
     if flags != 0 || chunk_count > MAX_CDC_CHUNKS {
-        return Err(corrupt_manifest(
+        return Err(crate::error::Failure::corrupt_blob(
             digest,
             "chunk manifest flags or count are unsupported",
         ));
     }
     let chunk_count_usize = usize::try_from(chunk_count)
-        .map_err(|_| corrupt_manifest(digest, "chunk manifest header is malformed"))?;
+        .map_err(|_| crate::error::Failure::corrupt_blob(digest, "chunk manifest header is malformed"))?;
     let expected_manifest_bytes = CDC_HEADER_LEN
         .checked_add(chunk_count_usize.saturating_mul(CDC_ENTRY_LEN))
-        .ok_or_else(|| corrupt_manifest(digest, "chunk manifest header is malformed"))?;
+        .ok_or_else(|| crate::error::Failure::corrupt_blob(digest, "chunk manifest header is malformed"))?;
     if disk_bytes.len() != expected_manifest_bytes {
-        return Err(corrupt_manifest(
+        return Err(crate::error::Failure::corrupt_blob(
             digest,
             "chunk manifest length does not match chunk count",
         ));
@@ -584,15 +584,15 @@ fn parse_cdc_entry(
     entry: &[u8; CDC_ENTRY_LEN],
 ) -> crate::error::Result<(mneme_core::ContentDigest, u64)> {
     let Ok(chunk_hash) = <[u8; 32]>::try_from(&entry[..32]) else {
-        return Err(corrupt_manifest(
+        return Err(crate::error::Failure::corrupt_blob(
             digest,
             "chunk manifest entry is malformed",
         ));
     };
     let chunk_len = read_u64_le(&entry[32..40])
-        .ok_or_else(|| corrupt_manifest(digest, "chunk manifest entry is malformed"))?;
+        .ok_or_else(|| crate::error::Failure::corrupt_blob(digest, "chunk manifest entry is malformed"))?;
     if chunk_len == 0 || chunk_len > u64::from(MAX_FASTCDC_CHUNK_BYTES) {
-        return Err(corrupt_manifest(
+        return Err(crate::error::Failure::corrupt_blob(
             digest,
             "chunk manifest contains out-of-range chunk length",
         ));
@@ -603,7 +603,7 @@ fn parse_cdc_entry(
         mneme_core::ValueBoundary::SourceBytes,
         chunk_hash,
     )
-    .map_err(|reason| corrupt_manifest(digest, reason))?;
+    .map_err(|reason| crate::error::Failure::corrupt_blob(digest, reason))?;
     debug_assert!(chunk_len > 0);
     debug_assert!(chunk_len <= u64::from(MAX_FASTCDC_CHUNK_BYTES));
     debug_assert_eq!(chunk_digest.algorithm(), digest.algorithm());
@@ -627,11 +627,11 @@ pub(crate) fn parse_cdc_manifest(
         let (chunk_digest, chunk_len) = parse_cdc_entry(digest, entry)?;
         total_len = total_len
             .checked_add(chunk_len)
-            .ok_or_else(|| corrupt_manifest(digest, "chunk manifest lengths overflow u64"))?;
+            .ok_or_else(|| crate::error::Failure::corrupt_blob(digest, "chunk manifest lengths overflow u64"))?;
         chunks.push((chunk_digest, chunk_len));
     }
     if total_len != expected_len {
-        return Err(corrupt_manifest(
+        return Err(crate::error::Failure::corrupt_blob(
             digest,
             "chunk manifest total length does not match header",
         ));
@@ -645,13 +645,6 @@ fn read_u64_le(bytes: &[u8]) -> Option<u64> {
 
 fn read_u32_le(bytes: &[u8]) -> Option<u32> {
     <[u8; 4]>::try_from(bytes).ok().map(u32::from_le_bytes)
-}
-
-fn corrupt_manifest(digest: mneme_core::ContentDigest, reason: &str) -> crate::error::Failure {
-    crate::error::Failure::CorruptBlob {
-        digest: digest.to_hex(),
-        reason: reason.to_owned(),
-    }
 }
 
 #[cfg(test)]

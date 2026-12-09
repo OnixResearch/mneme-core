@@ -1536,7 +1536,7 @@ impl View {
             return Ok(None);
         };
         let decision = self.decision(decision_id)?;
-        let Some(kind) = kernel_decision_kind(&decision.decision_kind) else {
+        let Some(kind) = decision.decision_kind.kernel_kind() else {
             // An unrecognized kind can never back a lifecycle.
             return Ok(Some(mneme_kernel::claim::CitedDecision {
                 kind: mneme_kernel::claim::DecisionKind::Acceptance,
@@ -2189,26 +2189,6 @@ fn rewrites_only_evidence(
 
 /// The kernel decision kind of a recorded decision, or `None` when the kind is
 /// not one the lifecycle rules understand.
-fn kernel_decision_kind(
-    kind: &crate::model::DecisionKind,
-) -> Option<mneme_kernel::claim::DecisionKind> {
-    match kind {
-        crate::model::DecisionKind::Acceptance => {
-            Some(mneme_kernel::claim::DecisionKind::Acceptance)
-        }
-        crate::model::DecisionKind::ConflictResolution => {
-            Some(mneme_kernel::claim::DecisionKind::ConflictResolution)
-        }
-        crate::model::DecisionKind::Retraction => {
-            Some(mneme_kernel::claim::DecisionKind::Retraction)
-        }
-        crate::model::DecisionKind::Supersession => {
-            Some(mneme_kernel::claim::DecisionKind::Supersession)
-        }
-        crate::model::DecisionKind::Other(_) => None,
-    }
-}
-
 /// The outcome word a decision must state to back this lifecycle.
 const fn expected_outcome(lifecycle: mneme_core::Lifecycle) -> Option<&'static str> {
     match lifecycle {

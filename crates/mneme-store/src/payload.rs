@@ -527,28 +527,21 @@ fn append_chunk_overlap(
         .saturating_add(request.chunk_len_bytes);
     let chunk_bytes = read_chunk(request.root, request.chunk_digest, request.chunk_len_bytes)?;
     let slice_start = usize::try_from(request.offset_bytes.saturating_sub(request.position_bytes))
-        .map_err(|_| corrupt_range_slice(request.blob_digest))?;
+        .map_err(|_| crate::error::Failure::corrupt_blob(request.blob_digest, "chunk length mismatch during range read"))?;
     let slice_end = usize::try_from(
         request
             .end_bytes
             .min(chunk_end_bytes)
             .saturating_sub(request.position_bytes),
     )
-    .map_err(|_| corrupt_range_slice(request.blob_digest))?;
+    .map_err(|_| crate::error::Failure::corrupt_blob(request.blob_digest, "chunk length mismatch during range read"))?;
     let Some(overlap) = chunk_bytes.get(slice_start..slice_end) else {
-        return Err(corrupt_range_slice(request.blob_digest));
+        return Err(crate::error::Failure::corrupt_blob(request.blob_digest, "chunk length mismatch during range read"));
     };
     debug_assert!(slice_start <= slice_end);
     result.extend_from_slice(overlap);
     debug_assert!(result.len() >= overlap.len());
     Ok(())
-}
-
-fn corrupt_range_slice(digest: mneme_core::ContentDigest) -> crate::error::Failure {
-    crate::error::Failure::CorruptBlob {
-        digest: digest.to_hex(),
-        reason: "chunk length mismatch during range read".to_owned(),
-    }
 }
 
 fn slice_range(
@@ -978,32 +971,32 @@ fn parse_zstd_dict_header(
     disk_bytes: &[u8],
 ) -> crate::error::Result<(u64, mneme_core::ContentDigest, &[u8])> {
     let Some(header) = disk_bytes.get(..ZSTD_DICT_HEADER_LEN) else {
-        return Err(corrupt_dict_header(
+        return Err(crate::error::Failure::corrupt_blob(
             digest,
             "compressed dictionary blob header is truncated",
         ));
     };
     if &header[..ZSTD_DICT_FRAME_MAGIC.len()] != ZSTD_DICT_FRAME_MAGIC {
-        return Err(corrupt_dict_header(
+        return Err(crate::error::Failure::corrupt_blob(
             digest,
             "stored bytes do not hash to the committed digest",
         ));
     }
     let Ok(length_bytes) = <[u8; 8]>::try_from(&header[8..16]) else {
-        return Err(corrupt_dict_header(
+        return Err(crate::error::Failure::corrupt_blob(
             digest,
             "compressed dictionary blob header is truncated",
         ));
     };
     let expected_len = u64::from_le_bytes(length_bytes);
     if expected_len > MAX_DECOMPRESSED_BLOB_BYTES {
-        return Err(corrupt_dict_header(
+        return Err(crate::error::Failure::corrupt_blob(
             digest,
             "compressed blob header exceeds maximum supported size",
         ));
     }
     let Ok(dict_hash) = <[u8; 32]>::try_from(&header[16..48]) else {
-        return Err(corrupt_dict_header(
+        return Err(crate::error::Failure::corrupt_blob(
             digest,
             "compressed dictionary blob header is truncated",
         ));
@@ -1012,7 +1005,7 @@ fn parse_zstd_dict_header(
         0 => mneme_core::HashAlgorithm::Sha256,
         1 => mneme_core::HashAlgorithm::Blake3,
         _ => {
-            return Err(corrupt_dict_header(
+            return Err(crate::error::Failure::corrupt_blob(
                 digest,
                 "compressed dictionary blob header names unsupported hash algorithm",
             ));
@@ -1024,7 +1017,7 @@ fn parse_zstd_dict_header(
         mneme_core::ValueBoundary::SourceBytes,
         dict_hash,
     )
-    .map_err(|reason| corrupt_dict_header(digest, reason))?;
+    .map_err(|reason| crate::error::Failure::corrupt_blob(digest, reason))?;
     debug_assert!(expected_len <= MAX_DECOMPRESSED_BLOB_BYTES);
     debug_assert!(disk_bytes.len() >= ZSTD_DICT_HEADER_LEN);
     Ok((
@@ -1032,13 +1025,6 @@ fn parse_zstd_dict_header(
         dict_digest,
         &disk_bytes[ZSTD_DICT_HEADER_LEN..],
     ))
-}
-
-fn corrupt_dict_header(digest: mneme_core::ContentDigest, reason: &str) -> crate::error::Failure {
-    crate::error::Failure::CorruptBlob {
-        digest: digest.to_hex(),
-        reason: reason.to_owned(),
-    }
 }
 
 fn decode_zstd_frame(
@@ -1319,19 +1305,19 @@ fn parse_enc_frame<'a>(
     if disk_bytes.len() < ENC_MIN_FRAME_LEN
         || &disk_bytes[..ENC_FRAME_MAGIC.len()] != ENC_FRAME_MAGIC
     {
-        return Err(corrupt_enc_frame(
+        return Err(crate::error::Failure::corrupt_blob(
             digest,
             "encrypted blob header is truncated",
         ));
     }
     let key_slot = <[u8; 4]>::try_from(&disk_bytes[8..12])
         .map(u32::from_le_bytes)
-        .map_err(|_| corrupt_enc_frame(digest, "encrypted blob key_slot is malformed"))?;
+        .map_err(|_| crate::error::Failure::corrupt_blob(digest, "encrypted blob key_slot is malformed"))?;
     let uncompressed_len = <[u8; 8]>::try_from(&disk_bytes[12..20])
         .map(u64::from_le_bytes)
-        .map_err(|_| corrupt_enc_frame(digest, "encrypted blob length is malformed"))?;
+        .map_err(|_| crate::error::Failure::corrupt_blob(digest, "encrypted blob length is malformed"))?;
     if uncompressed_len > MAX_DECOMPRESSED_BLOB_BYTES {
-        return Err(corrupt_enc_frame(
+        return Err(crate::error::Failure::corrupt_blob(
             digest,
             "encrypted blob length exceeds maximum supported size",
         ));
@@ -1339,9 +1325,9 @@ fn parse_enc_frame<'a>(
     let scope_len = <[u8; 2]>::try_from(&disk_bytes[20..22])
         .map(u16::from_le_bytes)
         .map(usize::from)
-        .map_err(|_| corrupt_enc_frame(digest, "encrypted blob scope length is malformed"))?;
+        .map_err(|_| crate::error::Failure::corrupt_blob(digest, "encrypted blob scope length is malformed"))?;
     if scope_len == 0 || scope_len > ENC_MAX_SCOPE_BYTES {
-        return Err(corrupt_enc_frame(
+        return Err(crate::error::Failure::corrupt_blob(
             digest,
             "encrypted blob scope length is out of bounds",
         ));
@@ -1349,18 +1335,18 @@ fn parse_enc_frame<'a>(
     let scope_end = ENC_FIXED_PREFIX_LEN.saturating_add(scope_len);
     let nonce_end = scope_end.saturating_add(ENC_NONCE_LEN);
     if disk_bytes.len() < nonce_end.saturating_add(ENC_TAG_LEN) {
-        return Err(corrupt_enc_frame(
+        return Err(crate::error::Failure::corrupt_blob(
             digest,
             "encrypted blob body is truncated",
         ));
     }
     let scope_bytes = &disk_bytes[ENC_FIXED_PREFIX_LEN..scope_end];
     let scope_str = std::str::from_utf8(scope_bytes)
-        .map_err(|_| corrupt_enc_frame(digest, "encrypted blob scope is not valid UTF-8"))?;
+        .map_err(|_| crate::error::Failure::corrupt_blob(digest, "encrypted blob scope is not valid UTF-8"))?;
     let scope = crate::keytree::parse_scope_str(scope_str)
-        .ok_or_else(|| corrupt_enc_frame(digest, "encrypted blob scope identifier is invalid"))?;
+        .ok_or_else(|| crate::error::Failure::corrupt_blob(digest, "encrypted blob scope identifier is invalid"))?;
     let nonce = <[u8; ENC_NONCE_LEN]>::try_from(&disk_bytes[scope_end..nonce_end])
-        .map_err(|_| corrupt_enc_frame(digest, "encrypted blob nonce is malformed"))?;
+        .map_err(|_| crate::error::Failure::corrupt_blob(digest, "encrypted blob nonce is malformed"))?;
     Ok(ParsedEncFrame {
         scope,
         scope_bytes,
@@ -1415,7 +1401,7 @@ pub fn decrypt_enc_frame(
                 aad: &aad,
             },
         )
-        .map_err(|_| corrupt_enc_frame(digest, "XChaCha20-Poly1305 authentication failed"))?;
+        .map_err(|_| crate::error::Failure::corrupt_blob(digest, "XChaCha20-Poly1305 authentication failed"))?;
     let plaintext = if inner.starts_with(ZSTD_FRAME_MAGIC)
         && hash_bytes(digest.algorithm(), &inner) != *digest.as_bytes()
     {
@@ -1465,7 +1451,7 @@ pub fn encrypt_cdc_chunk(
 ) -> crate::error::Result<Vec<u8>> {
     let dek = tree.derive_chunk_dek(key_slot, chunk_index, &chunk_digest.to_hex())?;
     let uncompressed_len = u64::try_from(chunk_plaintext.len())
-        .map_err(|_| corrupt_enc_frame(chunk_digest, "chunk length exceeds u64"))?;
+        .map_err(|_| crate::error::Failure::corrupt_blob(chunk_digest, "chunk length exceeds u64"))?;
     encode_enc_frame(&EncFrameInput {
         scope: tree.scope(),
         digest: chunk_digest,
@@ -1499,7 +1485,7 @@ pub fn decrypt_cdc_chunk(
                 aad: &aad,
             },
         )
-        .map_err(|_| corrupt_enc_frame(chunk_digest, "FastCDC chunk AEAD authentication failed"))?;
+        .map_err(|_| crate::error::Failure::corrupt_blob(chunk_digest, "FastCDC chunk AEAD authentication failed"))?;
     verify_decompressed(chunk_digest, &plaintext, parsed.uncompressed_len)?;
     Ok(plaintext)
 }
@@ -1509,13 +1495,6 @@ fn build_enc_aad(scope_bytes: &[u8], digest: mneme_core::ContentDigest) -> Vec<u
     aad.extend_from_slice(scope_bytes);
     aad.extend_from_slice(digest.as_bytes());
     aad
-}
-
-fn corrupt_enc_frame(digest: mneme_core::ContentDigest, reason: &str) -> crate::error::Failure {
-    crate::error::Failure::CorruptBlob {
-        digest: digest.to_hex(),
-        reason: reason.to_owned(),
-    }
 }
 
 fn verify_decompressed(
@@ -1879,7 +1858,7 @@ pub(crate) fn read_zstd_dict_header_info(
             .read(&mut header[read_so_far..])
             .map_err(|error| crate::error::Failure::io(path, error))?;
         if count == 0 {
-            return Err(corrupt_dict_header(
+            return Err(crate::error::Failure::corrupt_blob(
                 digest,
                 "compressed dictionary blob header is truncated",
             ));

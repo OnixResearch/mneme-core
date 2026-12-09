@@ -709,7 +709,7 @@ fn parse_reason_variables(
     path: &mneme_core::Path,
 ) -> crate::error::CallResult<Vec<mneme_prolog::QueryVariable>> {
     let sequence = value.as_sequence().ok_or_else(|| {
-        member_error(
+        crate::error::ApiError::invalid_envelope(
             path.clone(),
             mneme_core::ErrorCode::TypeMismatch,
             "query variables must be a sequence",
@@ -725,7 +725,7 @@ fn parse_reason_variables(
                 "output" => mneme_prolog::VariableRole::Output,
                 "local" => mneme_prolog::VariableRole::Local,
                 other => {
-                    return Err(member_error(
+                    return Err(crate::error::ApiError::invalid_envelope(
                         item_path.field("role"),
                         mneme_core::ErrorCode::UnsupportedValueKind,
                         format!("unsupported query variable role {other}"),
@@ -745,7 +745,7 @@ fn parse_reason_rules(
     path: &mneme_core::Path,
 ) -> crate::error::CallResult<Vec<mneme_prolog::Rule>> {
     let sequence = value.as_sequence().ok_or_else(|| {
-        member_error(
+        crate::error::ApiError::invalid_envelope(
             path.clone(),
             mneme_core::ErrorCode::TypeMismatch,
             "reasoning rules must be a sequence",
@@ -766,7 +766,7 @@ fn parse_reason_rule(
     let head = parse_reason_atom(fields.field("head")?, &path.field("head"))?;
     let body_value = fields.field("body")?;
     let body = body_value.as_sequence().ok_or_else(|| {
-        member_error(
+        crate::error::ApiError::invalid_envelope(
             path.field("body"),
             mneme_core::ErrorCode::TypeMismatch,
             "reasoning rule body must be a sequence",
@@ -782,7 +782,7 @@ fn parse_reason_rule(
             match fields.symbol("kind")? {
                 "positive" => Ok(mneme_prolog::Literal::Positive(atom)),
                 "negative" => Ok(mneme_prolog::Literal::Negative(atom)),
-                other => Err(member_error(
+                other => Err(crate::error::ApiError::invalid_envelope(
                     item_path.field("kind"),
                     mneme_core::ErrorCode::UnsupportedValueKind,
                     format!("unsupported reasoning rule literal {other}"),
@@ -803,7 +803,7 @@ fn parse_reason_assumptions(
     path: &mneme_core::Path,
 ) -> crate::error::CallResult<Vec<mneme_prolog::Assumption>> {
     let sequence = value.as_sequence().ok_or_else(|| {
-        member_error(
+        crate::error::ApiError::invalid_envelope(
             path.clone(),
             mneme_core::ErrorCode::TypeMismatch,
             "reasoning assumptions must be a sequence",
@@ -829,7 +829,7 @@ fn parse_reason_features(
     path: &mneme_core::Path,
 ) -> crate::error::CallResult<std::collections::BTreeSet<mneme_prolog::Feature>> {
     let sequence = value.as_sequence().ok_or_else(|| {
-        member_error(
+        crate::error::ApiError::invalid_envelope(
             path.clone(),
             mneme_core::ErrorCode::TypeMismatch,
             "reasoning features must be a sequence",
@@ -842,7 +842,7 @@ fn parse_reason_features(
             .as_symbol()
             .map(|symbol| symbol.as_str())
             .ok_or_else(|| {
-                member_error(
+                crate::error::ApiError::invalid_envelope(
                     feature_path.clone(),
                     mneme_core::ErrorCode::TypeMismatch,
                     "reasoning feature names must be symbols",
@@ -856,7 +856,7 @@ fn parse_reason_features(
             "aggregation" => mneme_prolog::Feature::Aggregation,
             "certified-proofs" => mneme_prolog::Feature::CertifiedProofs,
             other => {
-                return Err(member_error(
+                return Err(crate::error::ApiError::invalid_envelope(
                     feature_path,
                     mneme_core::ErrorCode::UnsupportedValueKind,
                     format!("unknown reasoning feature {other}"),
@@ -864,7 +864,7 @@ fn parse_reason_features(
             }
         };
         if !features.insert(feature) {
-            return Err(member_error(
+            return Err(crate::error::ApiError::invalid_envelope(
                 feature_path,
                 mneme_core::ErrorCode::DuplicateSetElement,
                 "duplicate reasoning feature",
@@ -950,7 +950,7 @@ enum ReasonTermTask<'a> {
 }
 
 fn incomplete_reasoning_term(path: mneme_core::Path) -> crate::error::ApiError {
-    member_error(
+    crate::error::ApiError::invalid_envelope(
         path,
         mneme_core::ErrorCode::UnsupportedValueKind,
         "reasoning term could not be assembled",
@@ -1028,7 +1028,7 @@ fn parse_reason_term_leaf(
                 })
                 .transpose()?,
         }),
-        _ => Err(member_error(
+        _ => Err(crate::error::ApiError::invalid_envelope(
             path.field("kind"),
             mneme_core::ErrorCode::UnsupportedValueKind,
             format!("unknown reasoning term kind {kind}"),
@@ -1056,7 +1056,7 @@ fn checked_reason_term_fields<'a>(
         "list" => Fields::checked(value, &["kind", "items"], path)?,
         "compound" => Fields::checked(value, &["kind", "functor", "args"], path)?,
         other => {
-            return Err(member_error(
+            return Err(crate::error::ApiError::invalid_envelope(
                 path.field("kind"),
                 mneme_core::ErrorCode::UnsupportedValueKind,
                 format!("unknown reasoning term kind {other}"),
@@ -1088,7 +1088,7 @@ fn parse_sources(
     path: &mneme_core::Path,
 ) -> crate::error::CallResult<Vec<mneme_store::SourceBlobDraft>> {
     let sequence = value.as_sequence().ok_or_else(|| {
-        member_error(
+        crate::error::ApiError::invalid_envelope(
             path.clone(),
             mneme_core::ErrorCode::TypeMismatch,
             "sources must be a sequence",
@@ -1121,7 +1121,7 @@ fn parse_modes(
     path: &mneme_core::Path,
 ) -> crate::error::CallResult<std::collections::BTreeSet<mneme_recall::Mode>> {
     let sequence = value.as_sequence().ok_or_else(|| {
-        member_error(
+        crate::error::ApiError::invalid_envelope(
             path.clone(),
             mneme_core::ErrorCode::TypeMismatch,
             "modes must be a sequence",
@@ -1132,7 +1132,7 @@ fn parse_modes(
         .enumerate()
         .map(|(index, value)| {
             let mode = |message: &str| {
-                member_error(
+                crate::error::ApiError::invalid_envelope(
                     path.index(index),
                     mneme_core::ErrorCode::TypeMismatch,
                     message,
@@ -1214,21 +1214,21 @@ fn parse_scope_text_at(
     path: &mneme_core::Path,
 ) -> crate::error::CallResult<mneme_core::ScopeId> {
     let (class, local) = text.split_once(':').ok_or_else(|| {
-        member_error(
+        crate::error::ApiError::invalid_envelope(
             path.clone(),
             mneme_core::ErrorCode::InvalidScope,
             "scope must be class:local",
         )
     })?;
     let class = mneme_core::ScopeClass::parse(class).ok_or_else(|| {
-        member_error(
+        crate::error::ApiError::invalid_envelope(
             path.clone(),
             mneme_core::ErrorCode::InvalidScope,
             "unknown scope class",
         )
     })?;
     mneme_core::ScopeId::new(class, local)
-        .map_err(|message| member_error(path.clone(), mneme_core::ErrorCode::InvalidScope, message))
+        .map_err(|message| crate::error::ApiError::invalid_envelope(path.clone(), mneme_core::ErrorCode::InvalidScope, message))
 }
 
 fn structured_path() -> mneme_core::Path {
@@ -1259,7 +1259,7 @@ fn parse_structured(value: &mneme_core::Value) -> crate::error::CallResult<Struc
         .map(parse_bundle_path)
         .transpose()?;
     if bundle.is_some() == bundle_path.is_some() {
-        return Err(member_error(
+        return Err(crate::error::ApiError::invalid_envelope(
             structured_path(),
             mneme_core::ErrorCode::TypeMismatch,
             "structured request needs exactly one of bundle or bundle-path",
@@ -1309,14 +1309,14 @@ fn parse_constant(
 fn parse_bundle_path(value: &mneme_core::Value) -> crate::error::CallResult<String> {
     let address = structured_path().field("bundle-path");
     let path = value.as_string().ok_or_else(|| {
-        member_error(
+        crate::error::ApiError::invalid_envelope(
             address.clone(),
             mneme_core::ErrorCode::TypeMismatch,
             "bundle-path must be text",
         )
     })?;
     if !mneme_kernel::text::is_canonical_relative_path(path.as_bytes()) {
-        return Err(member_error(
+        return Err(crate::error::ApiError::invalid_envelope(
             address,
             mneme_core::ErrorCode::TypeMismatch,
             "bundle-path must be a canonical workspace-relative path",
@@ -1368,7 +1368,7 @@ fn parse_text_set(
     path: &mneme_core::Path,
 ) -> crate::error::CallResult<std::collections::BTreeSet<String>> {
     let sequence = value.as_sequence().ok_or_else(|| {
-        member_error(
+        crate::error::ApiError::invalid_envelope(
             path.clone(),
             mneme_core::ErrorCode::TypeMismatch,
             format!("{path} must be a sequence"),
@@ -1379,7 +1379,7 @@ fn parse_text_set(
         .enumerate()
         .map(|(index, entry)| {
             entry.as_string().map(str::to_owned).ok_or_else(|| {
-                member_error(
+                crate::error::ApiError::invalid_envelope(
                     path.index(index),
                     mneme_core::ErrorCode::TypeMismatch,
                     format!("{path} must hold text"),
@@ -1457,7 +1457,7 @@ fn parse_base_predicate(
         .as_symbol()
         .map(|symbol| symbol.as_str())
         .ok_or_else(|| {
-            member_error(
+            crate::error::ApiError::invalid_envelope(
                 predicate_path.clone(),
                 mneme_core::ErrorCode::TypeMismatch,
                 "base predicate names must be symbols",
@@ -1468,7 +1468,7 @@ fn parse_base_predicate(
         .and_then(|integer| integer.to_i64())
         .and_then(|integer| usize::try_from(integer).ok())
         .ok_or_else(|| {
-            member_error(
+            crate::error::ApiError::invalid_envelope(
                 predicate_path,
                 mneme_core::ErrorCode::TypeMismatch,
                 "base predicate arities must be non-negative",
@@ -1610,7 +1610,7 @@ impl<'a> Fields<'a> {
         path: &mneme_core::Path,
     ) -> crate::error::CallResult<Self> {
         let values = value.as_dictionary().ok_or_else(|| {
-            member_error(
+            crate::error::ApiError::invalid_envelope(
                 path.clone(),
                 mneme_core::ErrorCode::TypeMismatch,
                 "expected an object",
@@ -1653,7 +1653,7 @@ impl<'a> Fields<'a> {
 
     /// A refusal addressed at one member of this object.
     fn refuse(&self, name: &str, message: impl Into<String>) -> crate::error::ApiError {
-        member_error(
+        crate::error::ApiError::invalid_envelope(
             self.member_path(name),
             mneme_core::ErrorCode::TypeMismatch,
             message,
@@ -1664,7 +1664,7 @@ impl<'a> Fields<'a> {
         self.values
             .get(&mneme_core::Value::symbol(name))
             .ok_or_else(|| {
-                member_error(
+                crate::error::ApiError::invalid_envelope(
                     self.member_path(name),
                     mneme_core::ErrorCode::MissingField,
                     format!("missing field {name}"),
@@ -1799,7 +1799,7 @@ impl<'a> Fields<'a> {
     fn timestamp(&self, name: &str) -> crate::error::CallResult<mneme_core::Timestamp> {
         let text = self.text(name)?;
         mneme_core::Timestamp::parse(text).map_err(|message| {
-            member_error(
+            crate::error::ApiError::invalid_envelope(
                 self.member_path(name),
                 mneme_core::ErrorCode::InvalidTimestamp,
                 format!("{name}: {message}"),
@@ -1817,7 +1817,7 @@ impl<'a> Fields<'a> {
                     .as_string()
                     .ok_or_else(|| self.refuse(name, format!("{name} must be text")))?;
                 mneme_core::Timestamp::parse(text).map_err(|message| {
-                    member_error(
+                    crate::error::ApiError::invalid_envelope(
                         self.member_path(name),
                         mneme_core::ErrorCode::InvalidTimestamp,
                         format!("{name}: {message}"),
@@ -1829,21 +1829,6 @@ impl<'a> Fields<'a> {
 }
 
 /// One refusal addressed at a known location.
-fn member_error(
-    path: mneme_core::Path,
-    code: mneme_core::ErrorCode,
-    message: impl Into<String>,
-) -> crate::error::ApiError {
-    let message = message.into();
-    crate::error::ApiError::new(crate::error::ApiErrorCode::InvalidInput, message.clone())
-        .with_diagnostic(mneme_core::Diagnostic::new(
-            mneme_core::Stage::Envelope,
-            code,
-            path,
-            message,
-        ))
-}
-
 /// Re-address a diagnostic decoded for one record inside the command payload.
 ///
 /// The record codec reports paths relative to the record value; the adapter

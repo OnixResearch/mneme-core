@@ -151,41 +151,21 @@ impl VaultFact {
         }
     }
 
-    fn assertion(vault: &str, assertion: &mneme_memory::AssertionView) -> Self {
-        Self::from_assertion_view(
-            AssertionFactKind {
-                record_name: "vault-assertion",
-                predicate_name: "vault_assertion",
-                with_short: true,
-            },
-            vault,
-            assertion,
-        )
-    }
-
-    fn denial(vault: &str, assertion: &mneme_memory::AssertionView) -> Self {
-        Self::from_assertion_view(
-            AssertionFactKind {
-                record_name: "vault-denial",
-                predicate_name: "vault_denial",
-                with_short: false,
-            },
-            vault,
-            assertion,
-        )
-    }
-
-    fn hypothesis(vault: &str, assertion: &mneme_memory::AssertionView) -> Self {
-        Self::from_assertion_view(
-            AssertionFactKind {
-                record_name: "vault-hypothesis",
-                predicate_name: "vault_hypothesis",
-                with_short: false,
-            },
-            vault,
-            assertion,
-        )
-    }
+    const ASSERTION_KIND: AssertionFactKind = AssertionFactKind {
+        record_name: "vault-assertion",
+        predicate_name: "vault_assertion",
+        with_short: true,
+    };
+    const DENIAL_KIND: AssertionFactKind = AssertionFactKind {
+        record_name: "vault-denial",
+        predicate_name: "vault_denial",
+        with_short: false,
+    };
+    const HYPOTHESIS_KIND: AssertionFactKind = AssertionFactKind {
+        record_name: "vault-hypothesis",
+        predicate_name: "vault_hypothesis",
+        with_short: false,
+    };
 
     fn from_assertion_view(
         kind: AssertionFactKind,
@@ -1063,8 +1043,8 @@ fn push_relation_vault_fact(
         .get("relation-type")
         .and_then(mneme_core::Value::as_symbol)
         .map_or_else(|| "unknown".to_owned(), |s| s.as_str().to_owned());
-    let from = reference_field_target(record, "from");
-    let to = reference_field_target(record, "to");
+    let from = record.reference_target("from");
+    let to = record.reference_target("to");
     if let (Some(from), Some(to)) = (from, to)
         && view_has_record(all_views, from)
         && view_has_record(all_views, to)
@@ -1092,31 +1072,32 @@ fn push_assertion_vault_fact(
     }
     match assertion.stance {
         mneme_memory::Stance::Affirm if epistemic == mneme_datalog::EpistemicStatus::Accepted => {
-            facts.push(VaultFact::assertion(ctx.alias, &assertion));
+            facts.push(VaultFact::from_assertion_view(
+                VaultFact::ASSERTION_KIND,
+                ctx.alias,
+                &assertion,
+            ));
         }
         mneme_memory::Stance::Deny if epistemic == mneme_datalog::EpistemicStatus::Accepted => {
-            facts.push(VaultFact::denial(ctx.alias, &assertion));
+            facts.push(VaultFact::from_assertion_view(
+                VaultFact::DENIAL_KIND,
+                ctx.alias,
+                &assertion,
+            ));
         }
         mneme_memory::Stance::Hypothesis
             if ctx.scope.class() == mneme_core::ScopeClass::Hypothesis =>
         {
-            facts.push(VaultFact::hypothesis(ctx.alias, &assertion));
+            facts.push(VaultFact::from_assertion_view(
+                VaultFact::HYPOTHESIS_KIND,
+                ctx.alias,
+                &assertion,
+            ));
         }
         mneme_memory::Stance::Affirm
         | mneme_memory::Stance::Deny
         | mneme_memory::Stance::Hypothesis => {}
     }
-}
-
-fn reference_field_target(
-    record: &mneme_core::RecordEnvelope,
-    field: &str,
-) -> Option<mneme_core::RecordId> {
-    record
-        .payload
-        .get(field)
-        .and_then(|v| mneme_core::Reference::from_value(v, &mneme_core::Path::root()).ok())
-        .and_then(|r| r.target())
 }
 
 fn view_has_record(views: &[&mneme_memory::View], id: mneme_core::RecordId) -> bool {

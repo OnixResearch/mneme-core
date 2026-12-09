@@ -64,14 +64,6 @@ fn entry_exists(path: &std::path::Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
-fn hex(bytes: &[u8; 32]) -> String {
-    let mut output = String::with_capacity(64);
-    for byte in bytes {
-        output.push_str(&format!("{byte:02x}"));
-    }
-    output
-}
-
 impl ArchiveWriter {
     /// Create a temporary sibling of `target`; an existing target is refused.
     pub(super) fn create(
@@ -196,7 +188,7 @@ impl ArchiveWriter {
         Ok(PublishedArchive {
             path: self.target,
             bytes: self.bytes,
-            checksum: hex(&checksum),
+            checksum: mneme_core::encode_hex_bytes(&checksum),
         })
     }
 }

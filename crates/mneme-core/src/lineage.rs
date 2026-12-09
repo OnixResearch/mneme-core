@@ -383,11 +383,14 @@ impl MediaExtent {
         };
         match kind.as_str() {
             "audio" if record.fields().len() == 5 => {
-                let duration_ticks = unsigned(&record.fields()[1])
+                let duration_ticks = record.fields()[1]
+                    .as_u64()
                     .ok_or_else(|| type_error(path, "positive audio duration"))?;
-                let numerator = unsigned(&record.fields()[2])
+                let numerator = record.fields()[2]
+                    .as_u64()
                     .ok_or_else(|| type_error(path, "positive time-base numerator"))?;
-                let denominator = unsigned(&record.fields()[3])
+                let denominator = record.fields()[3]
+                    .as_u64()
                     .ok_or_else(|| type_error(path, "positive time-base denominator"))?;
                 let channels = positive_u32(&record.fields()[4])
                     .ok_or_else(|| type_error(path, "positive channel count"))?;
@@ -1023,9 +1026,11 @@ impl CapturePart {
                     .ok_or_else(|| type_error(path, "16-byte region key"))?,
             },
             ("audio", 3) => CapturePart::Audio {
-                start_tick: unsigned(&fields[1])
+                start_tick: fields[1]
+                    .as_u64()
                     .ok_or_else(|| type_error(path, "non-negative audio start"))?,
-                end_tick: unsigned(&fields[2])
+                end_tick: fields[2]
+                    .as_u64()
                     .ok_or_else(|| type_error(path, "non-negative audio end"))?,
             },
             _ => return Err(type_error(path, "valid capture part")),
@@ -1043,14 +1048,18 @@ fn parse_audio_location(
     if fields.len() != 6 {
         return Err(type_error(path, "valid audio location"));
     }
-    let start_tick =
-        unsigned(&fields[1]).ok_or_else(|| type_error(path, "non-negative audio start"))?;
-    let end_tick =
-        unsigned(&fields[2]).ok_or_else(|| type_error(path, "non-negative audio end"))?;
-    let numerator =
-        unsigned(&fields[3]).ok_or_else(|| type_error(path, "positive time-base numerator"))?;
-    let denominator =
-        unsigned(&fields[4]).ok_or_else(|| type_error(path, "positive time-base denominator"))?;
+    let start_tick = fields[1]
+        .as_u64()
+        .ok_or_else(|| type_error(path, "non-negative audio start"))?;
+    let end_tick = fields[2]
+        .as_u64()
+        .ok_or_else(|| type_error(path, "non-negative audio end"))?;
+    let numerator = fields[3]
+        .as_u64()
+        .ok_or_else(|| type_error(path, "positive time-base numerator"))?;
+    let denominator = fields[4]
+        .as_u64()
+        .ok_or_else(|| type_error(path, "positive time-base denominator"))?;
     let channel =
         u32_value(&fields[5]).ok_or_else(|| type_error(path, "non-negative channel index"))?;
     let time_base =
@@ -1359,9 +1368,11 @@ impl RecognitionCoverage {
         if record.fields().len() != 2 {
             return Err(type_error(path, "recognition coverage pair"));
         }
-        let completed = unsigned(&record.fields()[0])
+        let completed = record.fields()[0]
+            .as_u64()
             .ok_or_else(|| type_error(path, "non-negative completed unit count"))?;
-        let total = unsigned(&record.fields()[1])
+        let total = record.fields()[1]
+            .as_u64()
             .ok_or_else(|| type_error(path, "positive total unit count"))?;
         Self::new(completed, total).map_err(|message| invalid_interval(path, message))
     }
@@ -1739,13 +1750,6 @@ fn invalid_interval(path: &crate::problem::Path, message: &str) -> crate::proble
         path.clone(),
         message,
     )
-}
-
-fn unsigned(value: &crate::typed::Value) -> Option<u64> {
-    use num_traits::ToPrimitive;
-    value
-        .as_integer()
-        .and_then(|integer| integer.as_bigint().to_u64())
 }
 
 fn u32_value(value: &crate::typed::Value) -> Option<u32> {

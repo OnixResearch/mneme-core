@@ -204,7 +204,7 @@ fn parse_lexical_version(
     match text {
         "bm25f-v3" => Ok(mneme_recall::LexicalVersion::Bm25fV3),
         "bm25-v2" => Ok(mneme_recall::LexicalVersion::Bm25V2),
-        other => Err(invalid_error(
+        other => Err(crate::error::ApiError::invalid_envelope(
             path,
             mneme_core::ErrorCode::TypeMismatch,
             format!("unsupported lexical-version {other:?}; expected \"bm25f-v3\" or \"bm25-v2\""),
@@ -220,7 +220,7 @@ fn parse_relative_temporal_policy(
     match text {
         "soft-proximity" => Ok(mneme_recall::RelativeTemporalPolicy::SoftProximity),
         "hard-filter" => Ok(mneme_recall::RelativeTemporalPolicy::HardFilter),
-        other => Err(invalid_error(
+        other => Err(crate::error::ApiError::invalid_envelope(
             path,
             mneme_core::ErrorCode::TypeMismatch,
             format!(
@@ -235,7 +235,7 @@ fn parse_language_hint(
     path: mneme_core::Path,
 ) -> crate::error::CallResult<String> {
     let text = value.as_string().ok_or_else(|| {
-        invalid_error(
+        crate::error::ApiError::invalid_envelope(
             path.clone(),
             mneme_core::ErrorCode::TypeMismatch,
             "language-hint must be text",
@@ -254,7 +254,7 @@ fn validate_language_hint_text(text: &str, path: mneme_core::Path) -> crate::err
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
     {
-        return Err(invalid_error(
+        return Err(crate::error::ApiError::invalid_envelope(
             path,
             mneme_core::ErrorCode::TypeMismatch,
             format!(
@@ -288,7 +288,7 @@ fn parse_temporal_constraint(
         .transpose()?;
 
     if valid_at.is_some() && valid_between.is_some() {
-        return Err(invalid_error(
+        return Err(crate::error::ApiError::invalid_envelope(
             path.clone(),
             mneme_core::ErrorCode::TypeMismatch,
             "temporal-constraint cannot specify both valid-at and valid-between",
@@ -310,7 +310,7 @@ fn parse_temporal_constraint(
             valid: Some(valid),
             recorded: Some(recorded),
         }),
-        _ => Err(invalid_error(
+        _ => Err(crate::error::ApiError::invalid_envelope(
             path.clone(),
             mneme_core::ErrorCode::MissingField,
             "temporal-constraint must specify at least one of valid-at, valid-between, or recorded-between",
@@ -325,14 +325,14 @@ fn validate_temporal_constraint(
     match *constraint {
         mneme_recall::TemporalConstraint::ValidAt { .. } => Ok(()),
         mneme_recall::TemporalConstraint::ValidBetween { start, end } if start > end => {
-            Err(invalid_error(
+            Err(crate::error::ApiError::invalid_envelope(
                 path.field("valid-between"),
                 mneme_core::ErrorCode::TypeMismatch,
                 "valid-between start timestamp must not exceed end timestamp",
             ))
         }
         mneme_recall::TemporalConstraint::RecordedBetween { start, end } if start > end => {
-            Err(invalid_error(
+            Err(crate::error::ApiError::invalid_envelope(
                 path.field("recorded-between"),
                 mneme_core::ErrorCode::TypeMismatch,
                 "recorded-between start timestamp must not exceed end timestamp",
@@ -341,7 +341,7 @@ fn validate_temporal_constraint(
         mneme_recall::TemporalConstraint::Bitemporal {
             valid: None,
             recorded: None,
-        } => Err(invalid_error(
+        } => Err(crate::error::ApiError::invalid_envelope(
             path.clone(),
             mneme_core::ErrorCode::MissingField,
             "temporal-constraint must specify at least one bound",
@@ -350,7 +350,7 @@ fn validate_temporal_constraint(
             if let Some((start, end)) = valid
                 && start > end
             {
-                return Err(invalid_error(
+                return Err(crate::error::ApiError::invalid_envelope(
                     path.field("valid-between"),
                     mneme_core::ErrorCode::TypeMismatch,
                     "valid-between start timestamp must not exceed end timestamp",
@@ -359,7 +359,7 @@ fn validate_temporal_constraint(
             if let Some((start, end)) = recorded
                 && start > end
             {
-                return Err(invalid_error(
+                return Err(crate::error::ApiError::invalid_envelope(
                     path.field("recorded-between"),
                     mneme_core::ErrorCode::TypeMismatch,
                     "recorded-between start timestamp must not exceed end timestamp",
@@ -394,7 +394,7 @@ fn parse_shard_search(
             "binary-prefilter-int8" => mneme_recall::QuantizationMode::BinaryPrefilterInt8,
             "float32" => mneme_recall::QuantizationMode::Float32,
             other => {
-                return Err(invalid_error(
+                return Err(crate::error::ApiError::invalid_envelope(
                     mode_path,
                     mneme_core::ErrorCode::TypeMismatch,
                     format!(
@@ -477,7 +477,7 @@ fn checked_dict<'a>(
 ) -> crate::error::CallResult<&'a std::collections::BTreeMap<mneme_core::Value, mneme_core::Value>>
 {
     let values = value.as_dictionary().ok_or_else(|| {
-        invalid_error(
+        crate::error::ApiError::invalid_envelope(
             path.clone(),
             mneme_core::ErrorCode::TypeMismatch,
             "expected an object",
@@ -521,7 +521,7 @@ fn symbol_or_text<'a>(
     if let Some(text) = value.as_string() {
         return Ok(text);
     }
-    Err(invalid_error(
+    Err(crate::error::ApiError::invalid_envelope(
         path.clone(),
         mneme_core::ErrorCode::TypeMismatch,
         format!("{name} must be a symbol or text"),
@@ -534,14 +534,14 @@ fn parse_timestamp_value(
     name: &str,
 ) -> crate::error::CallResult<mneme_core::Timestamp> {
     let text = value.as_string().ok_or_else(|| {
-        invalid_error(
+        crate::error::ApiError::invalid_envelope(
             path.clone(),
             mneme_core::ErrorCode::TypeMismatch,
             format!("{name} must be an RFC 3339 timestamp string"),
         )
     })?;
     mneme_core::Timestamp::parse(text).map_err(|message| {
-        invalid_error(
+        crate::error::ApiError::invalid_envelope(
             path,
             mneme_core::ErrorCode::InvalidTimestamp,
             format!("{name}: {message}"),
@@ -555,14 +555,14 @@ fn parse_timestamp_pair(
     name: &str,
 ) -> crate::error::CallResult<(mneme_core::Timestamp, mneme_core::Timestamp)> {
     let items = value.as_sequence().ok_or_else(|| {
-        invalid_error(
+        crate::error::ApiError::invalid_envelope(
             path.clone(),
             mneme_core::ErrorCode::TypeMismatch,
             format!("{name} must be a 2-element sequence [from, until] of RFC 3339 timestamps"),
         )
     })?;
     if items.len() != 2 {
-        return Err(invalid_error(
+        return Err(crate::error::ApiError::invalid_envelope(
             path.clone(),
             mneme_core::ErrorCode::TypeMismatch,
             format!("{name} must contain exactly two RFC 3339 timestamps [from, until]"),
@@ -571,7 +571,7 @@ fn parse_timestamp_pair(
     let start = parse_timestamp_value(&items[0], path.index(0), name)?;
     let end = parse_timestamp_value(&items[1], path.index(1), name)?;
     if start > end {
-        return Err(invalid_error(
+        return Err(crate::error::ApiError::invalid_envelope(
             path.clone(),
             mneme_core::ErrorCode::TypeMismatch,
             format!("{name} start timestamp must not exceed end timestamp"),
@@ -588,14 +588,14 @@ fn parse_bounded_u64(
     max: u64,
 ) -> crate::error::CallResult<u64> {
     let integer = value.as_integer().ok_or_else(|| {
-        invalid_error(
+        crate::error::ApiError::invalid_envelope(
             path.clone(),
             mneme_core::ErrorCode::TypeMismatch,
             format!("{name} must be an integer"),
         )
     })?;
     if integer < &mneme_core::SignedInteger::from(0_i64) {
-        return Err(invalid_error(
+        return Err(crate::error::ApiError::invalid_envelope(
             path,
             mneme_core::ErrorCode::TypeMismatch,
             format!("{name} must be a non-negative integer"),
@@ -613,21 +613,6 @@ fn parse_bounded_u64(
         .to_i64()
         .and_then(|number| u64::try_from(number).ok())
         .ok_or_else(|| limit_error(path, format!("{name} must be between {min} and {max}")))
-}
-
-fn invalid_error(
-    path: mneme_core::Path,
-    code: mneme_core::ErrorCode,
-    message: impl Into<String>,
-) -> crate::error::ApiError {
-    let message = message.into();
-    crate::error::ApiError::new(crate::error::ApiErrorCode::InvalidInput, message.clone())
-        .with_diagnostic(mneme_core::Diagnostic::new(
-            mneme_core::Stage::Envelope,
-            code,
-            path,
-            message,
-        ))
 }
 
 fn limit_error(path: mneme_core::Path, message: impl Into<String>) -> crate::error::ApiError {

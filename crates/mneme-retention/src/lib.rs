@@ -2139,7 +2139,7 @@ fn collect_session_artifacts(
                 continue;
             };
             let name = file.file_name().to_string_lossy().into_owned();
-            if !is_draft_session_artifact(&name) {
+            if !mneme_store::is_draft_session_artifact(&name) {
                 continue;
             }
             let Ok(metadata) = std::fs::symlink_metadata(file.path()) else {
@@ -2162,18 +2162,6 @@ fn is_draft_session_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn is_draft_session_artifact(value: &str) -> bool {
-    if value == ".owner.lock" {
-        return true;
-    }
-    let Some((version, extension)) = value.split_once('.') else {
-        return false;
-    };
-    version.len() == 20
-        && version.bytes().all(|byte| byte.is_ascii_digit())
-        && matches!(extension, "json" | "tmp" | "corrupt")
 }
 
 fn finish_forget_plan(request: &Request, state: &ForgetState, plan: &mut Plan) {

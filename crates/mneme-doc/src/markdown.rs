@@ -304,7 +304,7 @@ fn flush(
 }
 
 /// A thematic break: three or more `-`, `*` or `_` and nothing else.
-fn is_rule(content: &str) -> bool {
+pub fn is_rule(content: &str) -> bool {
     let mut marks = content
         .chars()
         .filter(|character| !character.is_whitespace());
@@ -567,7 +567,8 @@ fn list_item_html(html: &mut String, item: &str) {
 }
 
 /// The trimmed cells of one pipe table row.
-fn row_cells(row: &str) -> impl Iterator<Item = &str> {
+/// Split a Markdown pipe-table row into trimmed cell slices.
+pub fn row_cells(row: &str) -> impl Iterator<Item = &str> {
     let inner = row.trim();
     let inner = inner.strip_prefix('|').unwrap_or(inner);
     let inner = inner.strip_suffix('|').unwrap_or(inner);
@@ -903,5 +904,18 @@ mod tests {
         let source = format!("{long}\n\n{long}\n\n{long}\n");
         let bounded = render(&source, 1_000);
         assert!(bounded.is_truncated);
+    }
+
+    #[test]
+    fn thematic_rule_and_row_cells_public_helpers() {
+        assert!(is_rule("---"));
+        assert!(is_rule(" * * * "));
+        assert!(is_rule("___"));
+        assert!(!is_rule("--"));
+        assert!(!is_rule("-*-"));
+        assert!(!is_rule("--- text"));
+
+        let cells: Vec<&str> = row_cells("| A | B | C |").collect();
+        assert_eq!(cells, vec!["A", "B", "C"]);
     }
 }
