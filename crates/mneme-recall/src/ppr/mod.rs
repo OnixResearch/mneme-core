@@ -249,7 +249,7 @@ impl Graph {
 
     /// Precompute corroboration-cluster-normalized transition probabilities and
     /// effective degrees so adding `K` duplicate derivations sharing one source
-    /// root never inflates mass or perturbs entity degrees.
+    /// root never inflates mass or perturbs entity/source degrees.
     fn finalize_transitions(
         &mut self,
         budget: &mut crate::engine::WorkBudget,
@@ -257,6 +257,23 @@ impl Graph {
         self.transitions.clear();
         self.out_weight.clear();
         self.in_weight.clear();
+        let mut incoming_assertion_clusters: std::collections::BTreeMap<
+            (Node, &equivalence::RootClusterKey),
+            usize,
+        > = std::collections::BTreeMap::new();
+        for (&source, neighbors) in &self.adjacency {
+            if matches!(source, Node::Assertion(_))
+                && let Some(key) = self.root_clusters.get(&source)
+            {
+                for &target in neighbors {
+                    budget.charge(1)?;
+                    let slot = incoming_assertion_clusters
+                        .entry((target, key))
+                        .or_insert(0);
+                    *slot = slot.saturating_add(1);
+                }
+            }
+        }
         for (&node, neighbors) in &self.adjacency {
             if neighbors.is_empty() {
                 continue;
@@ -292,9 +309,22 @@ impl Graph {
                 continue;
             }
             self.out_weight.insert(node, total);
+            let source_assertion_key = matches!(node, Node::Assertion(_))
+                .then(|| self.root_clusters.get(&node))
+                .flatten();
             let mut probs = Vec::with_capacity(raw_weights.len());
             for (neighbor, weight) in raw_weights {
-                *self.in_weight.entry(neighbor).or_insert(0.0) += weight;
+                let incoming = if let Some(key) = source_assertion_key {
+                    let count = incoming_assertion_clusters
+                        .get(&(neighbor, key))
+                        .copied()
+                        .unwrap_or(1)
+                        .max(1);
+                    1.0 / (count as f64)
+                } else {
+                    weight
+                };
+                *self.in_weight.entry(neighbor).or_insert(0.0) += incoming;
                 probs.push((neighbor, weight / total));
             }
             self.transitions.insert(node, probs);
@@ -366,7 +396,7 @@ pub(crate) fn rank(inputs: RankInputs<'_>) -> crate::engine::AttemptResult<RunOu
         let (pi, work) = run_power_iteration(&graph, &seeds, config, budget)?;
         (pi, work, false)
     };
-    let ranking = project_citable(&graph, index, view, query_plan, &pi, config);
+    let ranking = project_citable(&graph, index, query_plan, &pi, config);
     Ok(RunOutput {
         ranking,
         work,
@@ -420,10 +450,8 @@ fn collect_indexed_nodes(
                 let node = Node::Assertion(assertion_id);
                 graph.nodes.insert(node);
                 graph.citable_ids.insert(node, document.id.clone());
-                graph.root_clusters.insert(
-                    node,
-                    equivalence::canonical_corroboration_key(document, view),
-                );
+                let key = equivalence::canonical_corroboration_key(document, view, budget)?;
+                graph.root_clusters.insert(node, key);
             }
         } else if document.kind == crate::model::ContentKind::SourceExcerpt {
             if let (Some(source_id), Some(source_rev)) = (document.source, document.source_revision)
@@ -431,10 +459,8 @@ fn collect_indexed_nodes(
                 let node = Node::Source(source_id, source_rev);
                 graph.nodes.insert(node);
                 graph.citable_ids.insert(node, document.id.clone());
-                graph.root_clusters.insert(
-                    node,
-                    equivalence::canonical_corroboration_key(document, view),
-                );
+                let key = equivalence::canonical_corroboration_key(document, view, budget)?;
+                graph.root_clusters.insert(node, key);
             }
         } else if document.kind == crate::model::ContentKind::EpisodeSummary
             && let Some(episode_id) = document.episode
@@ -573,23 +599,11 @@ fn connect_claim_evidence(
     let mut seen_roots: std::collections::BTreeSet<(mneme_core::RecordId, mneme_core::RevisionId)> =
         std::collections::BTreeSet::new();
     for evidence in evidence_list {
-        budget.charge(1)?;
-        if evidence.relation != mneme_memory::SupportRelation::Supports {
-            continue;
-        }
-        if evidence.withdrawn
-            || view.is_withdrawn(evidence.evidence)
-            || view.is_withdrawn(evidence.source)
-        {
-            continue;
-        }
-        let Some(source_rev) = evidence.source_revision else {
+        let Some(roots) = equivalence::resolve_evidence_roots(view, evidence, budget)? else {
             continue;
         };
-        let pin = mneme_core::SourcePin::new(evidence.source, source_rev);
-        let roots = match view.source_roots(pin) {
-            Ok(resolved) if !resolved.is_empty() => resolved,
-            _ => std::collections::BTreeSet::from([(evidence.source, source_rev)]),
+        let Some(source_rev) = evidence.source_revision else {
+            continue;
         };
         for (root_id, root_rev) in roots {
             if !seen_roots.insert((root_id, root_rev)) {
@@ -798,7 +812,6 @@ fn run_power_iteration(
 fn project_citable(
     graph: &Graph,
     index: &crate::model::CachedIndex,
-    view: &mneme_memory::View,
     query_plan: &crate::engine::QueryPlanContext<'_>,
     pi: &std::collections::BTreeMap<Node, f64>,
     config: &Config,
@@ -815,6 +828,8 @@ fn project_citable(
                 .collect()
         });
     let mut entries = Vec::with_capacity(graph.citable_ids.len());
+    let mut keys: std::collections::BTreeMap<String, equivalence::RootClusterKey> =
+        std::collections::BTreeMap::new();
     for (&node, &mass) in pi {
         if !mass.is_finite() || mass <= floor {
             continue;
@@ -827,21 +842,28 @@ fn project_citable(
                 continue;
             }
             entries.push((doc_id.clone(), mass));
+            if let Some(key) = graph.root_clusters.get(&node) {
+                keys.insert(doc_id.clone(), key.clone());
+            }
         }
     }
-    equivalence::attenuate_by_corroboration_cluster(entries, index, view)
+    equivalence::attenuate_with_keys(entries, &keys)
 }
 
 fn is_relation_type_allowed(record: &mneme_core::RecordEnvelope, config: &Config) -> bool {
     let rel_type = equivalence::status_text(record.payload.get("relation-type"));
+    // Unconditionally exclude `alias_of` (strictly Proposed-tier under
+    // `ExplicitOnly`) and `same_entity` (handled exclusively by
+    // `connect_alias_equivalences` when `config.include_alias_equivalences`
+    // is enabled).
+    if matches!(
+        rel_type,
+        Some(mneme_datalog::ALIAS_OF_RELATION | mneme_datalog::SAME_ENTITY_PREDICATE)
+    ) {
+        return false;
+    }
     if config.relation_types.is_empty() {
-        // Never silently promote `alias_of` proposals into accepted PPR edges;
-        // `same_entity` is handled explicitly by `connect_alias_equivalences`
-        // when `config.include_alias_equivalences` is enabled.
-        return !matches!(
-            rel_type,
-            Some(mneme_datalog::ALIAS_OF_RELATION | mneme_datalog::SAME_ENTITY_PREDICATE)
-        );
+        return true;
     }
     rel_type.is_some_and(|name| config.relation_types.contains(name))
 }

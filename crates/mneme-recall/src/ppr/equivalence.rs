@@ -5,8 +5,9 @@
 //! accepted, decision-backed, currently based, non-suppressed, non-withdrawn
 //! `same_entity` assertions and accepted `same_entity` relations bridge entities.
 //! Cross-scope records, cross-scope targets, forgotten/suppressed records,
-//! proposed/rejected/retracted/superseded records, and `alias_of` proposals are
-//! filtered BEFORE union-find so they never bridge entities or leak via degrees.
+//! proposed/disputed/rejected/retracted/superseded records, and `alias_of`
+//! proposals are filtered BEFORE union-find so they never bridge entities or
+//! leak via degrees.
 // Octet structural exception: domain-qualified names and macro-only imports are intentional
 
 /// Canonical corroboration-root cluster key for anti-inflation grouping.
@@ -50,13 +51,17 @@ impl EntityEquivalences {
         self.components.iter()
     }
 
-    /// All visible equivalent entities in `entity`'s equivalence class, if any.
-    pub(crate) fn members_of(
+    /// Canonical component root for `entity`, if `entity` is eligible.
+    pub(crate) fn root_of(&self, entity: mneme_core::RecordId) -> Option<mneme_core::RecordId> {
+        self.entity_root.get(&entity).copied()
+    }
+
+    /// All visible equivalent entities belonging to component `root`.
+    pub(crate) fn component(
         &self,
-        entity: mneme_core::RecordId,
+        root: mneme_core::RecordId,
     ) -> Option<&std::collections::BTreeSet<mneme_core::RecordId>> {
-        let root = self.entity_root.get(&entity)?;
-        self.components.get(root)
+        self.components.get(&root)
     }
 }
 
@@ -178,9 +183,13 @@ pub(crate) fn build_entity_equivalences(
             }
             mneme_core::RecordKind::Relation => {
                 budget.charge(1)?;
-                if let Some((left, right)) =
-                    accepted_same_entity_relation(record, eligible_entities, view, request)
-                {
+                if let Some((left, right)) = accepted_same_entity_relation(
+                    record,
+                    eligible_entities,
+                    view,
+                    request,
+                    temporal_constraint,
+                ) {
                     uf.union(left, right);
                 }
             }
@@ -246,6 +255,7 @@ fn accepted_same_entity_relation(
     eligible_entities: &std::collections::BTreeSet<mneme_core::RecordId>,
     view: &mneme_memory::View,
     request: &crate::model::Request,
+    temporal_constraint: Option<&crate::temporal::TemporalConstraint>,
 ) -> Option<(mneme_core::RecordId, mneme_core::RecordId)> {
     if !is_record_visible(request, &record.scope) {
         return None;
@@ -261,6 +271,11 @@ fn accepted_same_entity_relation(
     {
         return None;
     }
+    if let Some(constraint) = temporal_constraint
+        && !relation_matches_recorded_constraint(record.recorded.at(), constraint)
+    {
+        return None;
+    }
     let from_id = reference_target(record, "from")?;
     let to_id = reference_target(record, "to")?;
     if from_id == to_id
@@ -272,78 +287,128 @@ fn accepted_same_entity_relation(
     Some((from_id, to_id))
 }
 
-/// Resolve the canonical corroboration-root cluster key for one indexed document.
+/// Whether `record_id` is suppressed (`Forgotten` / `Pruned` / `Withdrawn`),
+/// withdrawn, or absent from `view` (fail-closed).
+pub(crate) fn is_record_suppressed_or_withdrawn(
+    view: &mneme_memory::View,
+    record_id: mneme_core::RecordId,
+) -> bool {
+    if view.is_withdrawn(record_id) {
+        return true;
+    }
+    match view.record(record_id) {
+        Ok(record) => view.suppression_for(record).is_some(),
+        Err(_) => true,
+    }
+}
+
+/// Resolve canonical corroboration roots for one supporting evidence citation,
+/// failing closed whenever evidence, source, or any ancestor is suppressed,
+/// withdrawn, cyclic, or unresolvable.
+pub(crate) fn resolve_evidence_roots(
+    view: &mneme_memory::View,
+    evidence: &crate::model::Evidence,
+    budget: &mut crate::engine::WorkBudget,
+) -> crate::engine::AttemptResult<
+    Option<std::collections::BTreeSet<(mneme_core::RecordId, mneme_core::RevisionId)>>,
+> {
+    budget.charge(1)?;
+    if evidence.relation != mneme_memory::SupportRelation::Supports {
+        return Ok(None);
+    }
+    if evidence.withdrawn
+        || is_record_suppressed_or_withdrawn(view, evidence.evidence)
+        || is_record_suppressed_or_withdrawn(view, evidence.source)
+    {
+        return Ok(None);
+    }
+    let Some(source_rev) = evidence.source_revision else {
+        return Ok(None);
+    };
+    let pin = mneme_core::SourcePin::new(evidence.source, source_rev);
+    let Ok(resolved) = view.source_roots(pin) else {
+        return Ok(None);
+    };
+    let mut roots = std::collections::BTreeSet::new();
+    for (root_id, root_rev) in resolved {
+        if is_record_suppressed_or_withdrawn(view, root_id) {
+            return Ok(None);
+        }
+        roots.insert((root_id, root_rev));
+    }
+    if roots.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(roots))
+    }
+}
+
+/// Resolve the canonical corroboration-root cluster key for one indexed document,
+/// charging `WorkBudget` for every `source_roots` walk and failing closed when
+/// ancestry cannot be resolved.
 pub(crate) fn canonical_corroboration_key(
     document: &crate::model::IndexedDocument,
     view: &mneme_memory::View,
-) -> RootClusterKey {
+    budget: &mut crate::engine::WorkBudget,
+) -> crate::engine::AttemptResult<RootClusterKey> {
     if document.kind == crate::model::ContentKind::Claim {
         let mut roots = std::collections::BTreeSet::new();
         for evidence in &document.evidence {
-            if evidence.relation != mneme_memory::SupportRelation::Supports {
-                continue;
-            }
-            if evidence.withdrawn
-                || view.is_withdrawn(evidence.evidence)
-                || view.is_withdrawn(evidence.source)
-            {
-                continue;
-            }
-            if let Some(source_rev) = evidence.source_revision {
-                let pin = mneme_core::SourcePin::new(evidence.source, source_rev);
-                match view.source_roots(pin) {
-                    Ok(resolved) if !resolved.is_empty() => roots.extend(resolved),
-                    _ => {
-                        roots.insert((evidence.source, source_rev));
-                    }
-                }
+            if let Some(resolved) = resolve_evidence_roots(view, evidence, budget)? {
+                roots.extend(resolved);
             }
         }
         if !roots.is_empty() {
-            return RootClusterKey::Roots(roots.into_iter().collect());
+            return Ok(RootClusterKey::Roots(roots.into_iter().collect()));
         }
-        if !document.ancestry_roots.is_empty() {
-            return RootClusterKey::Roots(document.ancestry_roots.iter().copied().collect());
-        }
-        return RootClusterKey::Document(document.id.clone());
+        return Ok(RootClusterKey::Document(document.id.clone()));
     }
     if document.kind == crate::model::ContentKind::SourceExcerpt {
         if !document.ancestry_roots.is_empty() {
-            return RootClusterKey::Roots(document.ancestry_roots.iter().copied().collect());
+            let mut roots = Vec::with_capacity(document.ancestry_roots.len());
+            for &(root_id, root_rev) in &document.ancestry_roots {
+                if is_record_suppressed_or_withdrawn(view, root_id) {
+                    return Ok(RootClusterKey::Document(document.id.clone()));
+                }
+                roots.push((root_id, root_rev));
+            }
+            return Ok(RootClusterKey::Roots(roots));
         }
         if let (Some(source_id), Some(source_rev)) = (document.source, document.source_revision) {
-            let pin = mneme_core::SourcePin::new(source_id, source_rev);
-            let roots = match view.source_roots(pin) {
-                Ok(resolved) if !resolved.is_empty() => resolved.into_iter().collect(),
-                _ => vec![(source_id, source_rev)],
-            };
-            return RootClusterKey::Roots(roots);
+            budget.charge(1)?;
+            if !is_record_suppressed_or_withdrawn(view, source_id)
+                && let Ok(resolved) =
+                    view.source_roots(mneme_core::SourcePin::new(source_id, source_rev))
+                && !resolved.is_empty()
+                && resolved
+                    .iter()
+                    .all(|&(root_id, _)| !is_record_suppressed_or_withdrawn(view, root_id))
+            {
+                return Ok(RootClusterKey::Roots(resolved.into_iter().collect()));
+            }
         }
-        return RootClusterKey::Document(document.id.clone());
+        return Ok(RootClusterKey::Document(document.id.clone()));
     }
-    if !document.ancestry_roots.is_empty() {
-        RootClusterKey::Roots(document.ancestry_roots.iter().copied().collect())
+    if !document.ancestry_roots.is_empty()
+        && document
+            .ancestry_roots
+            .iter()
+            .all(|&(root_id, _)| !is_record_suppressed_or_withdrawn(view, root_id))
+    {
+        Ok(RootClusterKey::Roots(
+            document.ancestry_roots.iter().copied().collect(),
+        ))
     } else {
-        RootClusterKey::Document(document.id.clone())
+        Ok(RootClusterKey::Document(document.id.clone()))
     }
 }
 
 /// Apply corroboration-root anti-inflation attenuation (`score / (1 + cluster_rank)`)
-/// and deterministic ordering (`score desc, root_count desc, id asc`).
-pub(crate) fn attenuate_by_corroboration_cluster(
+/// using caller-supplied precomputed cluster keys (zero redundant `source_roots` walks).
+pub(crate) fn attenuate_with_keys(
     mut entries: Vec<(String, f64)>,
-    index: &crate::model::CachedIndex,
-    view: &mneme_memory::View,
+    keys: &std::collections::BTreeMap<String, RootClusterKey>,
 ) -> Vec<(String, f64)> {
-    let mut keys: std::collections::BTreeMap<String, RootClusterKey> =
-        std::collections::BTreeMap::new();
-    for (doc_id, _) in &entries {
-        if let Some(document) = index.document(doc_id) {
-            keys.insert(doc_id.clone(), canonical_corroboration_key(document, view));
-        } else {
-            keys.insert(doc_id.clone(), RootClusterKey::Document(doc_id.clone()));
-        }
-    }
     // Sort raw candidates first so the top representative of each corroboration
     // cluster keeps full score (`cluster_rank == 0`).
     entries.sort_by(|left, right| {
@@ -388,11 +453,35 @@ pub(crate) fn attenuate_by_corroboration_cluster(
         .collect()
 }
 
+/// Resolve canonical corroboration keys (charging `WorkBudget`) and apply
+/// corroboration-root anti-inflation attenuation.
+pub(crate) fn attenuate_by_corroboration_cluster(
+    entries: Vec<(String, f64)>,
+    index: &crate::model::CachedIndex,
+    view: &mneme_memory::View,
+    budget: &mut crate::engine::WorkBudget,
+) -> crate::engine::AttemptResult<Vec<(String, f64)>> {
+    let mut keys: std::collections::BTreeMap<String, RootClusterKey> =
+        std::collections::BTreeMap::new();
+    for (doc_id, _) in &entries {
+        budget.charge(1)?;
+        if let Some(document) = index.document(doc_id) {
+            keys.insert(
+                doc_id.clone(),
+                canonical_corroboration_key(document, view, budget)?,
+            );
+        } else {
+            keys.insert(doc_id.clone(), RootClusterKey::Document(doc_id.clone()));
+        }
+    }
+    Ok(attenuate_with_keys(entries, &keys))
+}
+
 /// Bounded sublinear lift for genuinely independent corroboration roots (`root_count >= 2`).
 ///
 /// Strictly `1.0` for `root_count <= 1` (so single-root items and repeated derivations of
 /// one root never receive inflation) and strictly bounded below `1.05` so hop-distance
-/// monotonicity (`1 / (1 + d)`) is preserved for every finite `root_count`.
+/// monotonicity (`1 / (1 + d)`) is preserved for every finite `root_count` within `MAX_HOPS`.
 fn independent_corroboration_multiplier(root_count: usize) -> f64 {
     if root_count <= 1 {
         return 1.0;
@@ -423,14 +512,19 @@ pub(crate) fn is_claim_eligible(document: &crate::model::IndexedDocument) -> boo
     }
 }
 
+/// Strictly accept records whose explicit `lifecycle`, `status`, or
+/// `properties.status` field (when present) equals `"accepted"`.
+///
+/// Rejects `"proposed"`, `"disputed"`, `"rejected"`, `"retracted"`,
+/// `"superseded"`, and any unrecognized status value fail-closed.
 pub(crate) fn is_record_accepted(record: &mneme_core::RecordEnvelope) -> bool {
-    if let Some(status) = status_text(record.payload.get("lifecycle"))
-        && is_excluded_status(status)
+    if let Some(lifecycle) = record.payload.get("lifecycle")
+        && status_text(Some(lifecycle)) != Some("accepted")
     {
         return false;
     }
-    if let Some(status) = status_text(record.payload.get("status"))
-        && is_excluded_status(status)
+    if let Some(status) = record.payload.get("status")
+        && status_text(Some(status)) != Some("accepted")
     {
         return false;
     }
@@ -442,9 +536,7 @@ pub(crate) fn is_record_accepted(record: &mneme_core::RecordEnvelope) -> bool {
         let prop_status = properties
             .get(&mneme_core::Value::symbol("status"))
             .or_else(|| properties.get(&mneme_core::Value::string("status")));
-        if let Some(status) = status_text(prop_status)
-            && is_excluded_status(status)
-        {
+        if prop_status.is_some() && status_text(prop_status) != Some("accepted") {
             return false;
         }
     }
@@ -457,10 +549,6 @@ pub(crate) fn status_text(value: Option<&mneme_core::Value>) -> Option<&str> {
             .map(mneme_core::Symbol::as_str)
             .or_else(|| item.as_string())
     })
-}
-
-fn is_excluded_status(status: &str) -> bool {
-    matches!(status, "proposed" | "rejected" | "retracted" | "superseded")
 }
 
 pub(crate) fn reference_target(
@@ -545,5 +633,23 @@ fn assertion_matches_constraint(
             };
             valid_ok && recorded_ok
         }
+    }
+}
+
+fn relation_matches_recorded_constraint(
+    recorded_at: mneme_core::Timestamp,
+    constraint: &crate::temporal::TemporalConstraint,
+) -> bool {
+    match *constraint {
+        crate::temporal::TemporalConstraint::RecordedBetween { start, end } => {
+            recorded_at >= start && recorded_at <= end
+        }
+        crate::temporal::TemporalConstraint::Bitemporal {
+            recorded: Some((start, end)),
+            ..
+        } => recorded_at >= start && recorded_at <= end,
+        crate::temporal::TemporalConstraint::ValidAt { .. }
+        | crate::temporal::TemporalConstraint::ValidBetween { .. }
+        | crate::temporal::TemporalConstraint::Bitemporal { recorded: None, .. } => true,
     }
 }

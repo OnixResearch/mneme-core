@@ -45,7 +45,6 @@ pub(crate) fn hydrate_rows(
         extract_row_targets(
             &row.values,
             &eligible_entities,
-            index,
             &mut reached_entities,
             &mut reached_assertions,
         );
@@ -56,7 +55,6 @@ pub(crate) fn hydrate_rows(
             extract_row_targets(
                 &row.values,
                 &eligible_entities,
-                index,
                 &mut reached_entities,
                 &mut reached_assertions,
             );
@@ -97,11 +95,7 @@ pub(crate) fn hydrate_rows(
         .into_iter()
         .map(|(doc_id, dist)| (doc_id, distance_score(dist)))
         .collect();
-    Ok(crate::ppr::equivalence::attenuate_by_corroboration_cluster(
-        raw_entries,
-        index,
-        view,
-    ))
+    crate::ppr::equivalence::attenuate_by_corroboration_cluster(raw_entries, index, view, budget)
 }
 
 struct HydrationCollection<'a> {
@@ -131,15 +125,21 @@ fn expand_reached_equivalences(
         temporal_constraint,
         budget,
     )?;
-    let initial: Vec<(mneme_core::RecordId, u64)> = reached_entities
-        .iter()
-        .map(|(&entity, &dist)| (entity, dist))
-        .collect();
-    for (entity, dist) in initial {
-        if let Some(members) = equivalences.members_of(entity) {
+    // Aggregate the minimum hop distance per touched equivalence component root
+    // first so each component is expanded at most once in O(M) total work.
+    let mut component_min_dist: std::collections::BTreeMap<mneme_core::RecordId, u64> =
+        std::collections::BTreeMap::new();
+    for (&entity, &dist) in reached_entities.iter() {
+        budget.charge(1)?;
+        if let Some(root) = equivalences.root_of(entity) {
+            record_min_distance(&mut component_min_dist, root, dist);
+        }
+    }
+    for (root, min_dist) in component_min_dist {
+        if let Some(members) = equivalences.component(root) {
             for &member in members {
                 budget.charge(1)?;
-                record_min_distance(reached_entities, member, dist);
+                record_min_distance(reached_entities, member, min_dist);
             }
         }
     }
@@ -178,7 +178,7 @@ fn collect_hydrated_documents(
             )?;
         } else if document.kind == crate::model::ContentKind::SourceExcerpt
             && let (Some(source_id), Some(source_rev)) = (document.source, document.source_revision)
-            && !is_record_suppressed_or_withdrawn(ctx.view, source_id)
+            && !crate::ppr::equivalence::is_record_suppressed_or_withdrawn(ctx.view, source_id)
             && let Some(entity_id) = document.entity
             && let Some(&dist) = ctx.reached_entities.get(&entity_id)
         {
@@ -188,7 +188,7 @@ fn collect_hydrated_documents(
 
     for ((source_id, source_rev), dist) in hydrated_sources {
         budget.charge(1)?;
-        if is_record_suppressed_or_withdrawn(ctx.view, source_id) {
+        if crate::ppr::equivalence::is_record_suppressed_or_withdrawn(ctx.view, source_id) {
             continue;
         }
         let doc_id = format!("source:{source_id}:{source_rev}");
@@ -226,7 +226,7 @@ fn hydrate_claim_document(
         return Ok(());
     }
     if let Some(assertion_id) = document.assertion
-        && is_record_suppressed_or_withdrawn(ctx.view, assertion_id)
+        && crate::ppr::equivalence::is_record_suppressed_or_withdrawn(ctx.view, assertion_id)
     {
         return Ok(());
     }
@@ -241,40 +241,35 @@ fn hydrate_claim_document(
     };
     record_min_distance(hydrated_docs, document.id.clone(), dist);
     for evidence in &document.evidence {
-        budget.charge(1)?;
-        if evidence.relation != mneme_memory::SupportRelation::Supports {
+        let Some(roots) =
+            crate::ppr::equivalence::resolve_evidence_roots(ctx.view, evidence, budget)?
+        else {
             continue;
-        }
-        if evidence.withdrawn
-            || ctx.view.is_withdrawn(evidence.evidence)
-            || ctx.view.is_withdrawn(evidence.source)
-        {
-            continue;
-        }
+        };
         let Some(source_rev) = evidence.source_revision else {
             continue;
         };
         record_min_distance(hydrated_sources, (evidence.source, source_rev), dist);
-        let pin = mneme_core::SourcePin::new(evidence.source, source_rev);
-        if let Ok(roots) = ctx.view.source_roots(pin) {
-            for (root_id, root_rev) in roots {
-                record_min_distance(hydrated_sources, (root_id, root_rev), dist);
-            }
+        for (root_id, root_rev) in roots {
+            record_min_distance(hydrated_sources, (root_id, root_rev), dist);
         }
     }
     Ok(())
 }
 
+/// Strictly parse exact `Output::{Entities, Claims}` × `Order::{Distance, Record}`
+/// expansion rows with `dist <= MAX_HOPS`. Unexpected arities or out-of-range
+/// distances are ignored fail-closed.
 fn extract_row_targets(
     values: &[mneme_core::Value],
     eligible_entities: &std::collections::BTreeSet<mneme_core::RecordId>,
-    index: &crate::model::CachedIndex,
     reached_entities: &mut std::collections::BTreeMap<mneme_core::RecordId, u64>,
     reached_assertions: &mut std::collections::BTreeMap<mneme_core::RecordId, u64>,
 ) {
+    let max_hops = u64::from(crate::expansion::MAX_HOPS);
     if values.len() == 2 {
         if let (Some(dist), Some(entity)) = (
-            value_as_distance(&values[0]),
+            value_as_distance(&values[0], max_hops),
             crate::ppr::equivalence::same_entity_value_target(&values[1]),
         ) {
             if eligible_entities.contains(&entity) {
@@ -284,17 +279,18 @@ fn extract_row_targets(
         }
         if let (Some(entity), Some(dist)) = (
             crate::ppr::equivalence::same_entity_value_target(&values[0]),
-            value_as_distance(&values[1]),
+            value_as_distance(&values[1], max_hops),
         ) {
             if eligible_entities.contains(&entity) {
                 record_min_distance(reached_entities, entity, dist);
             }
             return;
         }
+        return;
     }
     if values.len() == 5 {
         if let (Some(dist), Some(entity), Some(assertion)) = (
-            value_as_distance(&values[0]),
+            value_as_distance(&values[0], max_hops),
             crate::ppr::equivalence::same_entity_value_target(&values[1]),
             crate::ppr::equivalence::same_entity_value_target(&values[4]),
         ) {
@@ -307,45 +303,21 @@ fn extract_row_targets(
         if let (Some(assertion), Some(entity), Some(dist)) = (
             crate::ppr::equivalence::same_entity_value_target(&values[0]),
             crate::ppr::equivalence::same_entity_value_target(&values[1]),
-            value_as_distance(&values[4]),
+            value_as_distance(&values[4], max_hops),
         ) {
             if eligible_entities.contains(&entity) {
                 record_min_distance(reached_entities, entity, dist);
             }
             record_min_distance(reached_assertions, assertion, dist);
-            return;
-        }
-    }
-    let dist = values.iter().find_map(value_as_distance).unwrap_or(0);
-    for value in values {
-        let Some(record_id) = crate::ppr::equivalence::same_entity_value_target(value) else {
-            continue;
-        };
-        if eligible_entities.contains(&record_id) {
-            record_min_distance(reached_entities, record_id, dist);
-        }
-        if index.document(&format!("assertion:{record_id}")).is_some() {
-            record_min_distance(reached_assertions, record_id, dist);
         }
     }
 }
 
-fn value_as_distance(value: &mneme_core::Value) -> Option<u64> {
+fn value_as_distance(value: &mneme_core::Value, max_hops: u64) -> Option<u64> {
     let integer = value.as_integer()?;
     let signed = integer.to_i64()?;
-    u64::try_from(signed).ok()
-}
-
-fn is_record_suppressed_or_withdrawn(
-    view: &mneme_memory::View,
-    record_id: mneme_core::RecordId,
-) -> bool {
-    if view.is_withdrawn(record_id) {
-        return true;
-    }
-    view.record(record_id)
-        .ok()
-        .is_some_and(|record| view.suppression_for(record).is_some())
+    let hops = u64::try_from(signed).ok()?;
+    (hops <= max_hops).then_some(hops)
 }
 
 fn record_min_distance<K: Ord>(map: &mut std::collections::BTreeMap<K, u64>, key: K, dist: u64) {

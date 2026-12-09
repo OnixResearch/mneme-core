@@ -2438,3 +2438,778 @@ fn single_claim_with_ten_derived_evidences_deduplicated_by_corroboration_root() 
         "2-root claim ({indep_score}) must strictly beat 10-derived-copy single-root claim ({deriv_score})"
     );
 }
+
+#[test]
+fn audit_b1_forgotten_ancestor_source_fails_closed_without_fabricating_roots() {
+    let (_temp, mut workspace) = new_workspace().expect("workspace");
+    let scope = mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "b1-forgotten-root")
+        .expect("scope");
+    let e_seed = rec(1, 0);
+    let e_indep = rec(1, 1);
+    let e_broken = rec(1, 2);
+    commit(
+        &mut workspace,
+        &scope,
+        "entities",
+        vec![
+            draft(
+                &scope,
+                mneme_core::RecordKind::Entity,
+                (e_seed, rev(1, 0)),
+                entity_payload("seed"),
+            ),
+            draft(
+                &scope,
+                mneme_core::RecordKind::Entity,
+                (e_indep, rev(1, 1)),
+                entity_payload("indep"),
+            ),
+            draft(
+                &scope,
+                mneme_core::RecordKind::Entity,
+                (e_broken, rev(1, 2)),
+                entity_payload("broken"),
+            ),
+            draft(
+                &scope,
+                mneme_core::RecordKind::Relation,
+                (rec(2, 1), rev(2, 1)),
+                relation_payload("depends", e_seed, e_indep, Some("accepted")),
+            ),
+            draft(
+                &scope,
+                mneme_core::RecordKind::Relation,
+                (rec(2, 2), rev(2, 2)),
+                relation_payload("depends", e_seed, e_broken, Some("accepted")),
+            ),
+        ],
+        Vec::new(),
+    )
+    .expect("entities");
+
+    // 1-root intact claim on `e_indep`.
+    let (c_intact, _, _) = add_claim_with_source(
+        &mut workspace,
+        &scope,
+        &ClaimSpec {
+            key: "intact",
+            subject: e_indep,
+            predicate: "state",
+            value: mneme_core::Value::string("Intact single-root claim."),
+            source_text: "Intact single-root claim.",
+            slot: 1,
+            accept: true,
+        },
+    )
+    .expect("intact");
+
+    // Claim `c_broken` on `e_broken` backed by 5 derived copies of `r_ancestor`,
+    // then `r_ancestor` is FORGOTTEN (retaining assertion metadata so Historical
+    // mode still sees `c_broken` in the index). Failing closed MUST prevent those
+    // 5 derived copies from fabricating `root_count = 5` and lifting `c_broken`
+    // above `c_intact`!
+    let r_ancestor = rec(50, 0);
+    let rv_ancestor = rev(50, 0);
+    let (s_anc, b_anc) = mneme_memory::build_source(
+        r_ancestor,
+        rv_ancestor,
+        &scope,
+        mneme_memory::SourceOptions {
+            bytes: b"Original root slated to be forgotten.",
+            media_type: "text/plain",
+            entity: Some(e_broken),
+            path_hint: None,
+        },
+    )
+    .expect("anc");
+    commit(&mut workspace, &scope, "anc-src", vec![s_anc], vec![b_anc]).expect("anc commit");
+    let parent_pin = mneme_core::SourcePin::new(r_ancestor, rv_ancestor);
+    let c_broken = rec(10, 2);
+    let mut drafts = Vec::new();
+    let mut ev_refs = Vec::new();
+    for idx in 1_u8..=5_u8 {
+        let d_id = rec(51, idx);
+        let d_rev = rev(51, idx);
+        let text = format!("Derived copy {idx} of forgotten ancestor.");
+        add_derived_source(
+            &mut workspace,
+            &scope,
+            &DerivedSourceSpec {
+                key: &format!("b1-d-{idx}"),
+                source_id: d_id,
+                source_rev: d_rev,
+                subject: e_broken,
+                parent: parent_pin,
+                text: &text,
+            },
+        )
+        .expect("d");
+        let ev_id = rec(52, idx);
+        drafts.push(mneme_memory::build_evidence(
+            ev_id,
+            rev(52, idx),
+            &scope,
+            mneme_memory::EvidenceOptions {
+                assertion: c_broken,
+                source: d_id,
+                source_revision: d_rev,
+                span: Some(
+                    mneme_core::SourceSpan::new(0, (text.len() as u64).saturating_sub(1))
+                        .expect("span"),
+                ),
+                anchor: Some("state"),
+                relation: mneme_memory::SupportRelation::Supports,
+                origin: mneme_core::Origin::AuthoredStatement,
+                ancestry: &[],
+            },
+        ));
+        ev_refs.push(mneme_core::Reference::local(
+            ev_id,
+            mneme_core::RecordKind::Evidence,
+        ));
+    }
+    drafts.push(mneme_memory::build_proposed_assertion(
+        c_broken,
+        rev(10, 2),
+        &scope,
+        mneme_memory::ProposedAssertionOptions {
+            subject: e_broken,
+            predicate: "state",
+            value: mneme_core::Value::string("Claim resting on forgotten ancestor."),
+            stance: mneme_memory::Stance::Affirm,
+            origin: mneme_core::Origin::AuthoredStatement,
+            asserted_by: ACTOR,
+            valid_time: mneme_core::ValidTime::always(),
+            evidence: &ev_refs,
+            extraction: None,
+            superseded_by: None,
+        },
+    ));
+    commit(&mut workspace, &scope, "c-broken", drafts, Vec::new()).expect("c-broken");
+    accept_assertion(&mut workspace, &scope, "c-broken", c_broken, 93).expect("accept broken");
+
+    // Forget `r_ancestor` with `retain_assertion_after_prune: true` so `c_broken`
+    // remains retained in Historical mode while its ancestry fails `source_roots`.
+    let base_revision = workspace.current_revision().expect("base rev");
+    mneme_retention::Engine::new(&mut workspace)
+        .execute(mneme_retention::Request {
+            actor: ACTOR.to_owned(),
+            scope: scope.clone(),
+            base_revision,
+            idempotency_key: "forget-ancestor".to_owned(),
+            operation: mneme_retention::OperationKind::Forget,
+            selector: mneme_retention::Selector::Source(r_ancestor),
+            effective: None,
+            policy: mneme_retention::Policy {
+                version: mneme_retention::POLICY_VERSION.to_owned(),
+                retain_assertion_after_prune: true,
+                block_content_replay: true,
+                retain_withdrawn_evidence_metadata: true,
+            },
+        })
+        .expect("forget ancestor");
+
+    let revision = workspace.current_revision().expect("rev");
+    let mut cfg = mneme_recall::ppr::Config::new();
+    cfg.seeds.insert(e_seed);
+    cfg.solver = mneme_recall::ppr::Solver::PowerIteration;
+    cfg.push_tolerance = 1e-6;
+    let mut req = mneme_recall::Request::lexical(
+        ACTOR,
+        scope,
+        revision,
+        mneme_core::Timestamp::from_nanos(2_000),
+        "state",
+    )
+    .with_graph_ppr(cfg);
+    req.temporal = mneme_recall::TemporalMode::Historical;
+    req.modes = std::collections::BTreeSet::from([mneme_recall::Mode::GraphPpr]);
+    let resp = mneme_recall::Service::new(&mut workspace)
+        .recall(req)
+        .expect("ppr");
+
+    let intact_id = format!("assertion:{c_intact}");
+    let broken_id = format!("assertion:{c_broken}");
+    let intact_pos = resp
+        .candidates
+        .iter()
+        .position(|c| c.id == intact_id)
+        .expect("intact present");
+    if let Some(broken_pos) = resp.candidates.iter().position(|c| c.id == broken_id) {
+        let intact_raw = resp.candidates[intact_pos]
+            .score_components
+            .get("graph-ppr")
+            .copied()
+            .unwrap_or(0.0);
+        let broken_raw = resp.candidates[broken_pos]
+            .score_components
+            .get("graph-ppr")
+            .copied()
+            .unwrap_or(0.0);
+        assert!(
+            intact_raw >= broken_raw,
+            "forgotten-ancestor claim ({broken_raw}) must never be lifted above intact claim ({intact_raw})"
+        );
+        assert!(resp.candidates[broken_pos].ancestry_roots.is_empty());
+        assert!(resp.candidates[broken_pos].support_limited);
+    }
+    // None of the derived sources whose ancestor was forgotten may appear.
+    for idx in 1_u8..=5_u8 {
+        let derived_doc = format!("source:{}:{}", rec(51, idx), rev(51, idx));
+        assert!(
+            !resp.candidates.iter().any(|c| c.id == derived_doc),
+            "derived source {derived_doc} with forgotten ancestor must not appear"
+        );
+    }
+}
+
+#[test]
+fn audit_b3_explicit_relation_types_and_disputed_same_entity_never_bypass_explicit_only() {
+    let (_temp, mut workspace) = new_workspace().expect("workspace");
+    let scope = mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "b3-explicit-only")
+        .expect("scope");
+    let e_seed = rec(1, 0);
+    let e_alias_of = rec(1, 1);
+    let e_same_accepted = rec(1, 2);
+    let e_same_disputed = rec(1, 3);
+    let e_same_unknown = rec(1, 4);
+    commit(
+        &mut workspace,
+        &scope,
+        "b3-graph",
+        vec![
+            draft(
+                &scope,
+                mneme_core::RecordKind::Entity,
+                (e_seed, rev(1, 0)),
+                entity_payload("seed"),
+            ),
+            draft(
+                &scope,
+                mneme_core::RecordKind::Entity,
+                (e_alias_of, rev(1, 1)),
+                entity_payload("alias-of-target"),
+            ),
+            draft(
+                &scope,
+                mneme_core::RecordKind::Entity,
+                (e_same_accepted, rev(1, 2)),
+                entity_payload("same-accepted-target"),
+            ),
+            draft(
+                &scope,
+                mneme_core::RecordKind::Entity,
+                (e_same_disputed, rev(1, 3)),
+                entity_payload("same-disputed-target"),
+            ),
+            draft(
+                &scope,
+                mneme_core::RecordKind::Entity,
+                (e_same_unknown, rev(1, 4)),
+                entity_payload("same-unknown-target"),
+            ),
+            draft(
+                &scope,
+                mneme_core::RecordKind::Relation,
+                (rec(2, 1), rev(2, 1)),
+                relation_payload(
+                    mneme_datalog::ALIAS_OF_RELATION,
+                    e_seed,
+                    e_alias_of,
+                    Some("accepted"),
+                ),
+            ),
+            draft(
+                &scope,
+                mneme_core::RecordKind::Relation,
+                (rec(2, 2), rev(2, 2)),
+                relation_payload(
+                    mneme_datalog::SAME_ENTITY_PREDICATE,
+                    e_seed,
+                    e_same_accepted,
+                    Some("accepted"),
+                ),
+            ),
+            draft(
+                &scope,
+                mneme_core::RecordKind::Relation,
+                (rec(2, 3), rev(2, 3)),
+                relation_payload(
+                    mneme_datalog::SAME_ENTITY_PREDICATE,
+                    e_seed,
+                    e_same_disputed,
+                    Some("disputed"),
+                ),
+            ),
+            draft(
+                &scope,
+                mneme_core::RecordKind::Relation,
+                (rec(2, 4), rev(2, 4)),
+                relation_payload(
+                    mneme_datalog::SAME_ENTITY_PREDICATE,
+                    e_seed,
+                    e_same_unknown,
+                    Some("unaccepted"),
+                ),
+            ),
+        ],
+        Vec::new(),
+    )
+    .expect("graph");
+
+    let (c_alias_of, _, _) = add_claim_with_source(
+        &mut workspace,
+        &scope,
+        &ClaimSpec {
+            key: "c-alias-of",
+            subject: e_alias_of,
+            predicate: "info",
+            value: mneme_core::Value::string("Alias-of target fact."),
+            source_text: "Alias-of target fact.",
+            slot: 1,
+            accept: true,
+        },
+    )
+    .expect("c_alias_of");
+    let (c_same_acc, _, _) = add_claim_with_source(
+        &mut workspace,
+        &scope,
+        &ClaimSpec {
+            key: "c-same-acc",
+            subject: e_same_accepted,
+            predicate: "info",
+            value: mneme_core::Value::string("Same-entity accepted target fact."),
+            source_text: "Same-entity accepted target fact.",
+            slot: 2,
+            accept: true,
+        },
+    )
+    .expect("c_same_acc");
+    let (c_same_disp, _, _) = add_claim_with_source(
+        &mut workspace,
+        &scope,
+        &ClaimSpec {
+            key: "c-same-disp",
+            subject: e_same_disputed,
+            predicate: "info",
+            value: mneme_core::Value::string("Disputed same-entity target secret."),
+            source_text: "Disputed same-entity target secret.",
+            slot: 3,
+            accept: true,
+        },
+    )
+    .expect("c_same_disp");
+    let (c_same_unk, _, _) = add_claim_with_source(
+        &mut workspace,
+        &scope,
+        &ClaimSpec {
+            key: "c-same-unk",
+            subject: e_same_unknown,
+            predicate: "info",
+            value: mneme_core::Value::string("Unaccepted same-entity target secret."),
+            source_text: "Unaccepted same-entity target secret.",
+            slot: 4,
+            accept: true,
+        },
+    )
+    .expect("c_same_unk");
+
+    let revision = workspace.current_revision().expect("rev");
+    let at = mneme_core::Timestamp::from_nanos(2_000);
+
+    // 1. Explicitly listing `"alias_of"` and `"same_entity"` in `relation_types`
+    // with `include_alias_equivalences = false` MUST NOT bridge ANY of them!
+    let mut cfg_disabled = mneme_recall::ppr::Config::new();
+    cfg_disabled.seeds.insert(e_seed);
+    cfg_disabled.include_alias_equivalences = false;
+    cfg_disabled
+        .relation_types
+        .insert(mneme_datalog::ALIAS_OF_RELATION.to_owned());
+    cfg_disabled
+        .relation_types
+        .insert(mneme_datalog::SAME_ENTITY_PREDICATE.to_owned());
+    let mut req_disabled =
+        mneme_recall::Request::lexical(ACTOR, scope.clone(), revision, at, "info")
+            .with_graph_ppr(cfg_disabled);
+    req_disabled.modes = std::collections::BTreeSet::from([mneme_recall::Mode::GraphPpr]);
+    let resp_disabled = mneme_recall::Service::new(&mut workspace)
+        .recall(req_disabled)
+        .expect("ppr disabled");
+    let disabled_ids: std::collections::BTreeSet<String> =
+        resp_disabled.candidates.into_iter().map(|c| c.id).collect();
+    assert!(!disabled_ids.contains(&format!("assertion:{c_alias_of}")));
+    assert!(!disabled_ids.contains(&format!("assertion:{c_same_acc}")));
+    assert!(!disabled_ids.contains(&format!("assertion:{c_same_disp}")));
+    assert!(!disabled_ids.contains(&format!("assertion:{c_same_unk}")));
+
+    // 2. With `include_alias_equivalences = true` (even with `"alias_of"` in `relation_types`),
+    // ONLY the accepted `same_entity` relation bridges; `alias_of`, `"disputed"`, and
+    // `"unaccepted"` NEVER bridge!
+    let mut cfg_enabled = mneme_recall::ppr::Config::new();
+    cfg_enabled.seeds.insert(e_seed);
+    cfg_enabled.include_alias_equivalences = true;
+    cfg_enabled
+        .relation_types
+        .insert(mneme_datalog::ALIAS_OF_RELATION.to_owned());
+    let mut req_enabled = mneme_recall::Request::lexical(ACTOR, scope, revision, at, "info")
+        .with_graph_ppr(cfg_enabled);
+    req_enabled.modes = std::collections::BTreeSet::from([mneme_recall::Mode::GraphPpr]);
+    let resp_enabled = mneme_recall::Service::new(&mut workspace)
+        .recall(req_enabled)
+        .expect("ppr enabled");
+    let enabled_ids: std::collections::BTreeSet<String> =
+        resp_enabled.candidates.into_iter().map(|c| c.id).collect();
+    assert!(enabled_ids.contains(&format!("assertion:{c_same_acc}")));
+    assert!(!enabled_ids.contains(&format!("assertion:{c_alias_of}")));
+    assert!(!enabled_ids.contains(&format!("assertion:{c_same_disp}")));
+    assert!(!enabled_ids.contains(&format!("assertion:{c_same_unk}")));
+}
+
+#[test]
+fn audit_m1_non_expansion_hydrated_structured_request_fails_closed() {
+    let (_temp, mut workspace) = new_workspace().expect("workspace");
+    let scope =
+        mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "m1-validate").expect("scope");
+    let revision = workspace.current_revision().expect("rev");
+
+    let custom_bundle = mneme_datalog::RuleBundle::new(mneme_datalog::RuleBundleOptions {
+        id: "custom-arbitrary-bundle".to_owned(),
+        version: "1".to_owned(),
+        schema_version: 3,
+        base_predicates: std::collections::BTreeMap::from([("entity".to_owned(), 3)]),
+        complete_predicates: std::collections::BTreeSet::new(),
+        rules: Vec::new(),
+    });
+    let mut req = mneme_recall::Request::lexical(
+        ACTOR,
+        scope,
+        revision,
+        mneme_core::Timestamp::from_nanos(2_000),
+        "test",
+    );
+    req.modes = std::collections::BTreeSet::from([mneme_recall::Mode::Structured]);
+    req.structured = Some(mneme_recall::StructuredRequest {
+        bundle: custom_bundle,
+        query: mneme_datalog::Query::all("custom_rel", 16),
+        limits: mneme_datalog::Limits::default(),
+        incomplete_extents: std::collections::BTreeSet::new(),
+        hydrate_citable: true,
+    });
+    let err = mneme_recall::Service::new(&mut workspace)
+        .recall(req)
+        .expect_err("non-expansion hydrated request must fail closed");
+    assert!(
+        matches!(err, mneme_recall::QueryError::InvalidRequest(_)),
+        "expected InvalidRequest, got {err:?}"
+    );
+}
+
+#[test]
+fn audit_b2_truncated_hydrated_expansion_degrades_to_partial_and_respects_allow_partial() {
+    let (_temp, mut workspace) = new_workspace().expect("workspace");
+    let scope =
+        mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "b2-truncated").expect("scope");
+    let e0 = rec(1, 0);
+    let e1 = rec(1, 1);
+    let e2 = rec(1, 2);
+    commit(
+        &mut workspace,
+        &scope,
+        "b2-chain",
+        vec![
+            draft(
+                &scope,
+                mneme_core::RecordKind::Entity,
+                (e0, rev(1, 0)),
+                entity_payload("n0"),
+            ),
+            draft(
+                &scope,
+                mneme_core::RecordKind::Entity,
+                (e1, rev(1, 1)),
+                entity_payload("n1"),
+            ),
+            draft(
+                &scope,
+                mneme_core::RecordKind::Entity,
+                (e2, rev(1, 2)),
+                entity_payload("n2"),
+            ),
+            draft(
+                &scope,
+                mneme_core::RecordKind::Relation,
+                (rec(2, 1), rev(2, 1)),
+                relation_payload("depends", e0, e1, Some("accepted")),
+            ),
+            draft(
+                &scope,
+                mneme_core::RecordKind::Relation,
+                (rec(2, 2), rev(2, 2)),
+                relation_payload("depends", e1, e2, Some("accepted")),
+            ),
+        ],
+        Vec::new(),
+    )
+    .expect("chain");
+    for (slot, subject, text) in [
+        (1_u8, e0, "Node zero ledger."),
+        (2_u8, e1, "Node one ledger."),
+        (3_u8, e2, "Node two ledger."),
+    ] {
+        add_claim_with_source(
+            &mut workspace,
+            &scope,
+            &ClaimSpec {
+                key: &format!("b2-c-{slot}"),
+                subject,
+                predicate: "ledger",
+                value: mneme_core::Value::string(text),
+                source_text: text,
+                slot,
+                accept: true,
+            },
+        )
+        .expect("claim");
+    }
+
+    let revision = workspace.current_revision().expect("rev");
+    let at = mneme_core::Timestamp::from_nanos(2_000);
+    // 3 entities are reachable within 2 hops, so `max_rows = 1` truncates `rows`!
+    let profile = mneme_recall::expansion::Profile {
+        seeds: std::collections::BTreeSet::from([e0]),
+        relation_types: std::collections::BTreeSet::from(["depends".to_owned()]),
+        hops: 2,
+        is_undirected: false,
+        output: mneme_recall::expansion::Output::Entities,
+        order: mneme_recall::expansion::Order::Distance,
+        max_rows: 1,
+        limits: mneme_datalog::Limits::default(),
+    };
+
+    // With `allow_partial = true`: degrades to `ModeStatus::Partial` + `Execution::Partial`.
+    let mut partial_req =
+        mneme_recall::Request::lexical(ACTOR, scope.clone(), revision, at, "ledger");
+    partial_req.modes = std::collections::BTreeSet::from([mneme_recall::Mode::Structured]);
+    partial_req.structured = Some(profile.hydrated_structured_request().expect("hydrated"));
+    partial_req.allow_partial = true;
+    let partial_resp = mneme_recall::Service::new(&mut workspace)
+        .recall(partial_req)
+        .expect("partial recall");
+    assert_eq!(partial_resp.status, mneme_recall::Execution::Partial);
+    assert!(!partial_resp.exhaustive);
+    assert!(!partial_resp.absence_established);
+    let mode = partial_resp
+        .modes
+        .iter()
+        .find(|m| m.mode == mneme_recall::Mode::Structured)
+        .expect("structured mode");
+    assert_eq!(mode.status, mneme_recall::ModeStatus::Partial);
+    assert!(!mode.coverage.complete);
+
+    // With `allow_partial = false`: partial results MUST be withheld!
+    let mut strict_req = mneme_recall::Request::lexical(ACTOR, scope, revision, at, "ledger");
+    strict_req.modes = std::collections::BTreeSet::from([mneme_recall::Mode::Structured]);
+    strict_req.structured = Some(profile.hydrated_structured_request().expect("hydrated"));
+    strict_req.allow_partial = false;
+    let strict_resp = mneme_recall::Service::new(&mut workspace)
+        .recall(strict_req)
+        .expect("strict recall");
+    assert_eq!(strict_resp.status, mneme_recall::Execution::Partial);
+    assert!(
+        strict_resp.candidates.is_empty(),
+        "truncated hydrated expansion must withhold candidates when allow_partial == false"
+    );
+}
+
+#[test]
+fn audit_m2_multi_seed_total_degree_invariant_under_duplicate_single_root_claims() {
+    let scope =
+        mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "m2-degree-inv").expect("scope");
+    let e_a = rec(1, 0);
+    let e_b = rec(1, 1);
+    let e_a_target = rec(1, 2);
+
+    let build_world = |dup_count: u8| -> (
+        tempfile::TempDir,
+        mneme_store::Workspace,
+        mneme_core::RecordId,
+    ) {
+        let (temp, mut ws) = new_workspace().expect("ws");
+        commit(
+            &mut ws,
+            &scope,
+            "graph",
+            vec![
+                draft(
+                    &scope,
+                    mneme_core::RecordKind::Entity,
+                    (e_a, rev(1, 0)),
+                    entity_payload("seed-a"),
+                ),
+                draft(
+                    &scope,
+                    mneme_core::RecordKind::Entity,
+                    (e_b, rev(1, 1)),
+                    entity_payload("seed-b"),
+                ),
+                draft(
+                    &scope,
+                    mneme_core::RecordKind::Entity,
+                    (e_a_target, rev(1, 2)),
+                    entity_payload("target-a"),
+                ),
+                draft(
+                    &scope,
+                    mneme_core::RecordKind::Relation,
+                    (rec(2, 1), rev(2, 1)),
+                    relation_payload("depends", e_a, e_a_target, Some("accepted")),
+                ),
+            ],
+            Vec::new(),
+        )
+        .expect("graph");
+        let (c_a, _, _) = add_claim_with_source(
+            &mut ws,
+            &scope,
+            &ClaimSpec {
+                key: "target-a-claim",
+                subject: e_a_target,
+                predicate: "fact",
+                value: mneme_core::Value::string("Seed A target claim."),
+                source_text: "Seed A target claim.",
+                slot: 1,
+                accept: true,
+            },
+        )
+        .expect("c_a");
+
+        // Attach `dup_count` claims on `e_b` ALL resting on ONE single root `r_single`.
+        let r_single = rec(60, 0);
+        let rv_single = rev(60, 0);
+        let (s_root, b_root) = mneme_memory::build_source(
+            r_single,
+            rv_single,
+            &scope,
+            mneme_memory::SourceOptions {
+                bytes: b"Single root attached to seed B.",
+                media_type: "text/plain",
+                entity: Some(e_b),
+                path_hint: None,
+            },
+        )
+        .expect("s_root");
+        commit(&mut ws, &scope, "single-root", vec![s_root], vec![b_root]).expect("root");
+        let parent_pin = mneme_core::SourcePin::new(r_single, rv_single);
+        for idx in 1_u8..=dup_count {
+            let d_id = rec(61, idx);
+            let d_rev = rev(61, idx);
+            let text = format!("Derived duplicate #{idx} on seed B.");
+            add_derived_source(
+                &mut ws,
+                &scope,
+                &DerivedSourceSpec {
+                    key: &format!("m2-d-{idx}"),
+                    source_id: d_id,
+                    source_rev: d_rev,
+                    subject: e_b,
+                    parent: parent_pin,
+                    text: &text,
+                },
+            )
+            .expect("d");
+            let claim_id = rec(62, idx);
+            let ev_id = rec(63, idx);
+            let ev = mneme_memory::build_evidence(
+                ev_id,
+                rev(63, idx),
+                &scope,
+                mneme_memory::EvidenceOptions {
+                    assertion: claim_id,
+                    source: d_id,
+                    source_revision: d_rev,
+                    span: Some(
+                        mneme_core::SourceSpan::new(0, (text.len() as u64).saturating_sub(1))
+                            .expect("span"),
+                    ),
+                    anchor: Some("dup"),
+                    relation: mneme_memory::SupportRelation::Supports,
+                    origin: mneme_core::Origin::AuthoredStatement,
+                    ancestry: &[],
+                },
+            );
+            let claim = mneme_memory::build_proposed_assertion(
+                claim_id,
+                rev(62, idx),
+                &scope,
+                mneme_memory::ProposedAssertionOptions {
+                    subject: e_b,
+                    predicate: "dup",
+                    value: mneme_core::Value::string(text),
+                    stance: mneme_memory::Stance::Affirm,
+                    origin: mneme_core::Origin::AuthoredStatement,
+                    asserted_by: ACTOR,
+                    valid_time: mneme_core::ValidTime::always(),
+                    evidence: &[mneme_core::Reference::local(
+                        ev_id,
+                        mneme_core::RecordKind::Evidence,
+                    )],
+                    extraction: None,
+                    superseded_by: None,
+                },
+            );
+            commit(
+                &mut ws,
+                &scope,
+                &format!("m2-claim-{idx}"),
+                vec![ev, claim],
+                Vec::new(),
+            )
+            .expect("dup claim");
+            accept_assertion(
+                &mut ws,
+                &scope,
+                &format!("m2-claim-{idx}"),
+                claim_id,
+                140 + idx,
+            )
+            .expect("accept dup");
+        }
+        (temp, ws, c_a)
+    };
+
+    let (_t1, mut ws_one, c_a_one) = build_world(1);
+    let (_t10, mut ws_ten, c_a_ten) = build_world(10);
+    assert_eq!(c_a_one, c_a_ten);
+
+    let run = |ws: &mut mneme_store::Workspace| -> f64 {
+        let rev_id = ws.current_revision().expect("rev");
+        let mut cfg = mneme_recall::ppr::Config::new();
+        cfg.seeds.insert(e_a);
+        cfg.seeds.insert(e_b);
+        cfg.solver = mneme_recall::ppr::Solver::PowerIteration;
+        cfg.push_tolerance = 1e-6;
+        let mut req = mneme_recall::Request::lexical(
+            ACTOR,
+            scope.clone(),
+            rev_id,
+            mneme_core::Timestamp::from_nanos(2_000),
+            "fact",
+        )
+        .with_graph_ppr(cfg);
+        req.modes = std::collections::BTreeSet::from([mneme_recall::Mode::GraphPpr]);
+        let resp = mneme_recall::Service::new(ws).recall(req).expect("ppr");
+        resp.candidates
+            .iter()
+            .find(|c| c.id == format!("assertion:{c_a_one}"))
+            .and_then(|c| c.score_components.get("graph-ppr"))
+            .copied()
+            .expect("c_a ranked")
+    };
+
+    let score_k1 = run(&mut ws_one);
+    let score_k10 = run(&mut ws_ten);
+    assert!(
+        (score_k1 - score_k10).abs() <= 1e-12,
+        "multi-seed score on unrelated component must be invariant to K=1 ({score_k1}) vs K=10 ({score_k10}) duplicate single-root claims"
+    );
+}
