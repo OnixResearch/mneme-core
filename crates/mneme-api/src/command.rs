@@ -162,6 +162,9 @@ pub enum ApiCommand {
         /// Boxed so a recall request stays close to the size of the other
         /// commands instead of making every command carry its full option set.
         structured: Option<Box<StructuredQuery>>,
+        /// Optional Wave 6/7 planner, analyzer, query-budget, and shard-search
+        /// overrides. Boxed to keep `ApiCommand` compact.
+        options: Option<Box<mneme_recall::RecallOptions>>,
         allow_stale: bool,
         allow_fallback: bool,
         allow_partial: bool,
@@ -454,6 +457,13 @@ fn recall(request_id: String, payload: &mneme_core::Value) -> Result<ApiCommand,
             "max-context-bytes",
             "max-quote-bytes",
             "max-time-ms",
+            "lexical-version",
+            "language-hint",
+            "temporal-constraint",
+            "relative-temporal-policy",
+            "query-budget-bytes",
+            "chunk-overlap-bytes",
+            "shard-search",
         ],
         &payload_path(),
     )?;
@@ -472,6 +482,7 @@ fn recall(request_id: String, payload: &mneme_core::Value) -> Result<ApiCommand,
         }
         None => None,
     };
+    let options = crate::recall::parse_recall_options(fields.values, &payload_path())?;
     Ok(ApiCommand::Recall {
         request_id,
         scope: fields.scope("scope")?,
@@ -484,6 +495,7 @@ fn recall(request_id: String, payload: &mneme_core::Value) -> Result<ApiCommand,
         },
         modes,
         structured,
+        options,
         allow_stale: fields.boolean_or("allow-stale", false)?,
         allow_fallback: fields.boolean_or("allow-fallback", true)?,
         allow_partial: fields.boolean_or("allow-partial", true)?,

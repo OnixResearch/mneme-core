@@ -61,6 +61,7 @@ pub struct ApiService {
     record_cache: Option<mneme_store::SharedRecordCache>,
     prolog: Option<PrologAdapter>,
     semantic: Option<mneme_recall::SemanticRequest>,
+    reranker: Option<mneme_recall::RerankerBinding>,
 }
 
 #[derive(Clone)]
@@ -77,6 +78,7 @@ impl std::fmt::Debug for ApiService {
             .field("has_record_cache", &self.record_cache.is_some())
             .field("has_prolog", &self.prolog.is_some())
             .field("has_semantic_backend", &self.semantic.is_some())
+            .field("has_reranker", &self.reranker.is_some())
             .finish()
     }
 }
@@ -89,6 +91,7 @@ impl ApiService {
             record_cache: None,
             prolog: None,
             semantic: None,
+            reranker: None,
         }
     }
 
@@ -116,6 +119,35 @@ impl ApiService {
         })?;
         self.semantic = Some(semantic);
         Ok(self)
+    }
+
+    /// Configure one immutable, operator-pinned local reranker backend.
+    ///
+    /// The reranker remains disabled unless this builder is called. Wire
+    /// request payloads cannot supply or replace the reranker adapter, model
+    /// identity, or operational bounds. Both identity and bounds are validated
+    /// fail-closed here.
+    pub fn with_reranker(
+        mut self,
+        reranker: std::sync::Arc<dyn mneme_recall::Reranker>,
+        config: mneme_recall::RerankerConfig,
+    ) -> crate::error::CallResult<Self> {
+        let binding = mneme_recall::RerankerBinding::new(reranker, config);
+        crate::recall::validate_reranker_binding(&binding)?;
+        self.reranker = Some(binding);
+        Ok(self)
+    }
+
+    /// Configure or clear the operator-pinned local reranker backend in place.
+    pub fn set_reranker(
+        &mut self,
+        binding: Option<mneme_recall::RerankerBinding>,
+    ) -> crate::error::CallResult<()> {
+        if let Some(binding) = &binding {
+            crate::recall::validate_reranker_binding(binding)?;
+        }
+        self.reranker = binding;
+        Ok(())
     }
 
     /// Explicitly configure the optional reasoning adapter.
@@ -404,10 +436,17 @@ impl ApiService {
         &self,
         command: &crate::command::ApiCommand,
     ) -> crate::error::CallResult<Dispatch> {
-        if !matches!(command, crate::command::ApiCommand::Recall { .. }) {
+        let crate::command::ApiCommand::Recall { options, .. } = command else {
             return Err(crate::error::ApiError::invalid(
                 "recall dispatch receives a recall command",
             ));
+        };
+        if let Some(opts) = options {
+            crate::recall::validate_recall_options(opts)?;
+        }
+        let mut effective_options = options.as_deref().cloned().unwrap_or_default();
+        if effective_options.reranker.is_none() {
+            effective_options.reranker = self.reranker.clone();
         }
         let mut workspace = self.open()?;
         let selection = self.recall_selection(&workspace, command)?;
@@ -418,18 +457,24 @@ impl ApiService {
                 .map_err(crate::error::ApiError::from_store)?,
         };
         let request = self.recall_request(command, &selection, revision)?;
-        let response = mneme_recall::Service::new(&mut workspace)
-            .recall(request)
+        let planned = mneme_recall::Service::new(&mut workspace)
+            .recall_with_options(request, effective_options.clone())
             .map_err(crate::error::ApiError::from_recall)?;
         let context = Context {
-            revision: response.context.served_revision,
+            revision: planned.response.context.served_revision,
             scope: selection.scope.clone(),
-            generation: response.context.eligibility_generation,
+            generation: planned.response.context.eligibility_generation,
         };
+        let include_extended = options.is_some()
+            || effective_options.reranker.is_some()
+            || planned.diagnostics.query_budget.truncated
+            || planned.diagnostics.temporal_plan.is_some()
+            || planned.diagnostics.shard.is_some()
+            || planned.diagnostics.rerank.is_some();
         Ok(Dispatch::qualified(
-            recall_value(&response),
+            recall_value(&planned, &effective_options, include_extended),
             Some(context),
-            execution_status(response.status),
+            execution_status(planned.response.status),
         ))
     }
 
@@ -2820,8 +2865,13 @@ fn forget_status(state: mneme_store::RetentionJobState) -> &'static str {
 }
 
 #[allow(unknown_lints)] // Octet structural exception: cohesive state-machine code; split tracked separately
-fn recall_value(response: &mneme_recall::Response) -> mneme_core::Value {
-    mneme_core::Value::symbol_dictionary([
+fn recall_value(
+    planned: &mneme_recall::PlannedResponse,
+    options: &mneme_recall::RecallOptions,
+    include_extended: bool,
+) -> mneme_core::Value {
+    let response = &planned.response;
+    let mut fields = vec![
         (
             mneme_core::Symbol::from("context"),
             recall_context_value(response),
@@ -2870,7 +2920,11 @@ fn recall_value(response: &mneme_recall::Response) -> mneme_core::Value {
             mneme_core::Symbol::from("boundary"),
             recall_boundary_value(response),
         ),
-    ])
+    ];
+    if include_extended {
+        crate::recall::append_recall_diagnostics(&mut fields, &planned.diagnostics, options);
+    }
+    mneme_core::Value::symbol_dictionary(fields)
 }
 
 fn recall_context_value(response: &mneme_recall::Response) -> mneme_core::Value {
