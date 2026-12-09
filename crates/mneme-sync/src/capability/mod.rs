@@ -16,6 +16,15 @@
 use std::str::FromStr;
 
 pub(crate) mod policy;
+#[path = "rcanbridge.rs"]
+pub mod rcan_bridge;
+
+pub use rcan_bridge::{
+    MAX_RCAN_BRIDGE_ABILITIES, MAX_RCAN_BRIDGE_ENVELOPE_BYTES, RCAN_ABILITY_READ_ONLY,
+    RCAN_ABILITY_SYNC_PULL, RCAN_ABILITY_SYNC_PUSH, RCAN_BRIDGE_FORMAT_VERSION, RcanBridgeAbility,
+    RcanBridgeEnvelope, RcanBridgeProofLink, RcanBridgeVerificationRequest, canonical_token_digest,
+    decode_and_verify_rcan_bridge, decode_rcan_bridge_token, encode_to_rcan_bridge,
+};
 
 /// Schema tag for persisted standalone capability tokens.
 pub const CAPABILITY_SCHEMA: &str = "mneme.sync-capability.v1";
