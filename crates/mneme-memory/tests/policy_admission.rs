@@ -1376,3 +1376,777 @@ fn policy_admitted_claims_are_fully_retractable_and_forgettable() {
         .expect_err("forgotten ancestry must refuse cross-tier promotion even with human decision");
     assert!(promo_err.to_string().contains("clean erasure"));
 }
+
+#[test]
+fn transitive_erased_ancestry_blocks_policy_admission_and_cross_tier_promotion() {
+    let (_temp, mut workspace) = common::setup();
+    let scope = agent_scope("transitive-erasure");
+    let canon_scope = common::scope();
+
+    // S_clean (retained) and S_erased (will be forgotten).
+    commit_source_in(
+        &mut workspace,
+        &scope,
+        "s-clean",
+        common::rid(0xd0),
+        common::rev(0xd1),
+        b"clean independent observation",
+    );
+    commit_source_in(
+        &mut workspace,
+        &scope,
+        "s-erased",
+        common::rid(0xd2),
+        common::rev(0xd3),
+        b"sensitive ephemeral source to be forgotten",
+    );
+
+    // Ancestor evidence E_old citing S_erased on an earlier assertion A_old.
+    let e_old = mneme_memory::build_evidence(
+        common::rid(0xd4),
+        common::rev(0xd5),
+        &scope,
+        mneme_memory::EvidenceOptions {
+            assertion: common::rid(0xd6),
+            source: common::rid(0xd2),
+            source_revision: common::rev(0xd3),
+            span: Some(mneme_core::SourceSpan::new(0, 15).expect("span")),
+            anchor: None,
+            relation: mneme_memory::SupportRelation::Supports,
+            origin: mneme_core::Origin::Observation,
+            ancestry: &[],
+        },
+    );
+    let a_old = mneme_memory::build_proposed_assertion(
+        common::rid(0xd6),
+        common::rev(0xd7),
+        &scope,
+        mneme_memory::ProposedAssertionOptions {
+            subject: mneme_core::fixtures::entity_id(),
+            predicate: "intermediate",
+            value: mneme_core::Value::string("raw"),
+            stance: mneme_memory::Stance::Affirm,
+            origin: mneme_core::Origin::Observation,
+            asserted_by: "extractor",
+            valid_time: mneme_core::ValidTime::always(),
+            evidence: &[mneme_core::Reference::local(
+                common::rid(0xd4),
+                mneme_core::RecordKind::Evidence,
+            )],
+            extraction: None,
+            superseded_by: None,
+        },
+    );
+
+    // Candidate assertion A cites BOTH E1 (clean) AND E2 (whose ancestry includes E_old -> S_erased).
+    let e1 = mneme_memory::build_evidence(
+        common::rid(0xd8),
+        common::rev(0xd9),
+        &scope,
+        mneme_memory::EvidenceOptions {
+            assertion: common::rid(0xdc),
+            source: common::rid(0xd0),
+            source_revision: common::rev(0xd1),
+            span: Some(mneme_core::SourceSpan::new(0, 15).expect("span")),
+            anchor: None,
+            relation: mneme_memory::SupportRelation::Supports,
+            origin: mneme_core::Origin::Observation,
+            ancestry: &[],
+        },
+    );
+    let e2 = mneme_memory::build_evidence(
+        common::rid(0xda),
+        common::rev(0xdb),
+        &scope,
+        mneme_memory::EvidenceOptions {
+            assertion: common::rid(0xdc),
+            source: common::rid(0xd0),
+            source_revision: common::rev(0xd1),
+            span: Some(mneme_core::SourceSpan::new(0, 15).expect("span")),
+            anchor: None,
+            relation: mneme_memory::SupportRelation::Supports,
+            origin: mneme_core::Origin::Observation,
+            ancestry: &[mneme_core::Reference::local(
+                common::rid(0xd4),
+                mneme_core::RecordKind::Evidence,
+            )],
+        },
+    );
+    let mut candidate = mneme_memory::build_proposed_assertion(
+        common::rid(0xdc),
+        common::rev(0xdd),
+        &scope,
+        mneme_memory::ProposedAssertionOptions {
+            subject: mneme_core::fixtures::entity_id(),
+            predicate: "combined-fact",
+            value: mneme_core::Value::string("derived"),
+            stance: mneme_memory::Stance::Affirm,
+            origin: mneme_core::Origin::Observation,
+            asserted_by: "extractor",
+            valid_time: mneme_core::ValidTime::always(),
+            evidence: &[
+                mneme_core::Reference::local(common::rid(0xd8), mneme_core::RecordKind::Evidence),
+                mneme_core::Reference::local(common::rid(0xda), mneme_core::RecordKind::Evidence),
+            ],
+            extraction: None,
+            superseded_by: None,
+        },
+    );
+    mneme_memory::attach_deterministic_extractor(&mut candidate, "det/v1").expect("attach");
+
+    common::engine(&mut workspace)
+        .commit(common::batch_in(
+            &scope,
+            "transitive-setup",
+            vec![e_old, a_old, e1, e2, candidate],
+            Vec::new(),
+        ))
+        .expect("commit transitive setup");
+
+    // Forget S_erased ONLY (E_old and E2 remain unsuppressed directly).
+    suppress_target(
+        &mut workspace,
+        &scope,
+        "forget-s-erased",
+        common::rid(0xd2),
+        "source-revision",
+        mneme_store::SuppressionMode::Forgotten,
+    );
+
+    let mut memory = common::engine(&mut workspace);
+    memory
+        .set_scope_admission_policy(
+            scope,
+            AdmissionPolicy::PolicyAdmitted {
+                min_independent_roots: 1,
+                allow_deterministic_extractor: true,
+                allow_verified_tool_outcome: true,
+                policy_version: 1,
+            },
+        )
+        .expect("set policy");
+
+    // Both `admit_by_policy` and `promote_claim_across_tiers` MUST refuse!
+    let admit_err = memory
+        .admit_by_policy(mneme_memory::PolicyAdmissionRequest {
+            assertion: common::rid(0xdc),
+            decision_id: common::rid(0xde),
+            decision_revision: common::rev(0xdf),
+            assertion_revision: common::rev(0xe0),
+            actor: "policy-bot".to_owned(),
+            idempotency_key: "admit-transitive-erased".to_owned(),
+            expected_policy_version: 1,
+            rationale: None,
+        })
+        .expect_err("transitive erased ancestor must block policy admission");
+    assert!(admit_err.to_string().contains("refused"));
+
+    let promo_err = memory
+        .promote_claim_across_tiers(mneme_memory::CrossTierPromotionRequest {
+            source_assertion: common::rid(0xdc),
+            target_scope: canon_scope,
+            target_assertion_id: common::rid(0xe1),
+            target_assertion_revision: common::rev(0xe2),
+            actor: "human-reviewer".to_owned(),
+            idempotency_key: "promo-transitive-erased".to_owned(),
+            human_decision: Some(mneme_memory::HumanPromotionDecision {
+                decision_id: common::rid(0xe3),
+                decision_revision: common::rev(0xe4),
+                accepted_revision: common::rev(0xe5),
+                policy: "human-review/v1".to_owned(),
+                rationale: "human tried to promote over erased transitive ancestor".to_owned(),
+            }),
+        })
+        .expect_err("transitive erased ancestor must block cross-tier promotion");
+    assert!(promo_err.to_string().contains("clean erasure"));
+}
+
+#[test]
+fn raw_commit_cannot_forge_policy_admitted_decisions_in_working_agent_scopes() {
+    let (_temp, mut workspace) = common::setup();
+    let scope = agent_scope("raw-forgery");
+    commit_source_in(
+        &mut workspace,
+        &scope,
+        "forgery-source",
+        common::rid(0xe6),
+        common::rev(0xe7),
+        b"status=ok vs status=bad",
+    );
+
+    let ev = mneme_memory::build_evidence(
+        common::rid(0xe8),
+        common::rev(0xe9),
+        &scope,
+        mneme_memory::EvidenceOptions {
+            assertion: common::rid(0xea),
+            source: common::rid(0xe6),
+            source_revision: common::rev(0xe7),
+            span: Some(mneme_core::SourceSpan::new(0, 9).expect("span")),
+            anchor: None,
+            relation: mneme_memory::SupportRelation::Supports,
+            origin: mneme_core::Origin::Observation,
+            ancestry: &[],
+        },
+    );
+    let mut claim = mneme_memory::build_proposed_assertion(
+        common::rid(0xea),
+        common::rev(0xeb),
+        &scope,
+        mneme_memory::ProposedAssertionOptions {
+            subject: mneme_core::fixtures::entity_id(),
+            predicate: "forgery-pred",
+            value: mneme_core::Value::string("ok"),
+            stance: mneme_memory::Stance::Affirm,
+            origin: mneme_core::Origin::Observation,
+            asserted_by: "extractor",
+            valid_time: mneme_core::ValidTime::always(),
+            evidence: &[mneme_core::Reference::local(
+                common::rid(0xe8),
+                mneme_core::RecordKind::Evidence,
+            )],
+            extraction: None,
+            superseded_by: None,
+        },
+    );
+    mneme_memory::attach_deterministic_extractor(&mut claim, "det/v1").expect("attach");
+    common::engine(&mut workspace)
+        .commit(common::batch_in(
+            &scope,
+            "forgery-prop",
+            vec![ev, claim],
+            vec![],
+        ))
+        .expect("propose claim");
+
+    // 1. Default HumanGatedOnly agent scope: raw commit with `policy-admitted = true` MUST fail.
+    let base = workspace.current_revision().expect("base");
+    let current = common::latest(&workspace, common::rid(0xea));
+    let forged_unconfigured = mneme_memory::build_policy_decision(
+        common::rid(0xec),
+        common::rev(0xed),
+        &scope,
+        mneme_memory::DecisionOptions {
+            kind: mneme_memory::DecisionKind::Acceptance,
+            target: common::rid(0xea),
+            actor: "test-author",
+            policy: "scope-policy/v1",
+            input_revision: base,
+            outcome: "accepted",
+            rationale: "forged on default HumanGatedOnly scope",
+            evidence: &[],
+            related: &[],
+        },
+        1,
+        &[mneme_memory::PolicyCriterion::DeterministicExtractor],
+    );
+    let accepted = mneme_memory::build_assertion_revision(
+        &current,
+        common::rev(0xee),
+        mneme_core::Lifecycle::Accepted,
+        mneme_core::Reference::local(common::rid(0xec), mneme_core::RecordKind::Decision),
+        None,
+    );
+    common::engine(&mut workspace)
+        .commit(common::batch_in(
+            &scope,
+            "forged-default-agent",
+            vec![forged_unconfigured, accepted.clone()],
+            Vec::new(),
+        ))
+        .expect_err("forged policy-admitted decision on HumanGatedOnly agent scope must fail");
+
+    // 2. Duplicate criteria in `policy-criteria` MUST be rejected (m2).
+    let policy = AdmissionPolicy::PolicyAdmitted {
+        min_independent_roots: 0,
+        allow_deterministic_extractor: true,
+        allow_verified_tool_outcome: false,
+        policy_version: 2,
+    };
+    {
+        let mut memory = common::engine(&mut workspace);
+        memory
+            .set_scope_admission_policy(scope.clone(), policy)
+            .expect("policy");
+        let dup_decision = mneme_memory::build_policy_decision(
+            common::rid(0xec),
+            common::rev(0xed),
+            &scope,
+            mneme_memory::DecisionOptions {
+                kind: mneme_memory::DecisionKind::Acceptance,
+                target: common::rid(0xea),
+                actor: "test-author",
+                policy: "scope-policy/v2",
+                input_revision: base,
+                outcome: "accepted",
+                rationale: "duplicate criteria",
+                evidence: &[],
+                related: &[],
+            },
+            2,
+            &[
+                mneme_memory::PolicyCriterion::DeterministicExtractor,
+                mneme_memory::PolicyCriterion::DeterministicExtractor,
+            ],
+        );
+        memory
+            .commit(common::batch_in(
+                &scope,
+                "forged-dup-criteria",
+                vec![dup_decision, accepted.clone()],
+                Vec::new(),
+            ))
+            .expect_err("duplicate policy-criteria must be rejected");
+
+        // 3. Declaring an unmatched criterion (VerifiedToolOutcome) MUST fail.
+        let wrong_crit = mneme_memory::build_policy_decision(
+            common::rid(0xec),
+            common::rev(0xed),
+            &scope,
+            mneme_memory::DecisionOptions {
+                kind: mneme_memory::DecisionKind::Acceptance,
+                target: common::rid(0xea),
+                actor: "test-author",
+                policy: "scope-policy/v2",
+                input_revision: base,
+                outcome: "accepted",
+                rationale: "forged criterion",
+                evidence: &[],
+                related: &[],
+            },
+            2,
+            &[mneme_memory::PolicyCriterion::VerifiedToolOutcome],
+        );
+        memory
+            .commit(common::batch_in(
+                &scope,
+                "forged-wrong-criterion",
+                vec![wrong_crit, accepted],
+                Vec::new(),
+            ))
+            .expect_err("unmatched criterion must be rejected");
+
+        // 4. Forging `policy-admitted = true` on a Retraction decision MUST fail.
+        let forged_retract = mneme_memory::build_policy_decision(
+            common::rid(0xef),
+            common::rev(0xf0),
+            &scope,
+            mneme_memory::DecisionOptions {
+                kind: mneme_memory::DecisionKind::Retraction,
+                target: common::rid(0xea),
+                actor: "test-author",
+                policy: "scope-policy/v2",
+                input_revision: base,
+                outcome: "retracted",
+                rationale: "forged policy retraction",
+                evidence: &[],
+                related: &[],
+            },
+            2,
+            &[mneme_memory::PolicyCriterion::DeterministicExtractor],
+        );
+        let retracted = mneme_memory::build_assertion_revision(
+            &current,
+            common::rev(0xf1),
+            mneme_core::Lifecycle::Retracted,
+            mneme_core::Reference::local(common::rid(0xef), mneme_core::RecordKind::Decision),
+            None,
+        );
+        memory
+            .commit(common::batch_in(
+                &scope,
+                "forged-retract-policy",
+                vec![forged_retract, retracted],
+                Vec::new(),
+            ))
+            .expect_err("policy-admitted on Retraction decision must fail");
+
+        // 5. Legitimate policy admission succeeds, then a conflicting claim cannot forge via raw commit.
+        memory
+            .admit_by_policy(mneme_memory::PolicyAdmissionRequest {
+                assertion: common::rid(0xea),
+                decision_id: common::rid(0xec),
+                decision_revision: common::rev(0xed),
+                assertion_revision: common::rev(0xee),
+                actor: "policy-bot".to_owned(),
+                idempotency_key: "legit-admit".to_owned(),
+                expected_policy_version: 2,
+                rationale: None,
+            })
+            .expect("legit admit");
+
+        let ev_rival = mneme_memory::build_evidence(
+            common::rid(0xf2),
+            common::rev(0xf3),
+            &scope,
+            mneme_memory::EvidenceOptions {
+                assertion: common::rid(0xf4),
+                source: common::rid(0xe6),
+                source_revision: common::rev(0xe7),
+                span: Some(mneme_core::SourceSpan::new(13, 22).expect("span")),
+                anchor: None,
+                relation: mneme_memory::SupportRelation::Supports,
+                origin: mneme_core::Origin::Observation,
+                ancestry: &[],
+            },
+        );
+        let mut rival = mneme_memory::build_proposed_assertion(
+            common::rid(0xf4),
+            common::rev(0xf5),
+            &scope,
+            mneme_memory::ProposedAssertionOptions {
+                subject: mneme_core::fixtures::entity_id(),
+                predicate: "forgery-pred",
+                value: mneme_core::Value::string("bad"),
+                stance: mneme_memory::Stance::Affirm,
+                origin: mneme_core::Origin::Observation,
+                asserted_by: "extractor",
+                valid_time: mneme_core::ValidTime::always(),
+                evidence: &[mneme_core::Reference::local(
+                    common::rid(0xf2),
+                    mneme_core::RecordKind::Evidence,
+                )],
+                extraction: None,
+                superseded_by: None,
+            },
+        );
+        mneme_memory::attach_deterministic_extractor(&mut rival, "det/v1").expect("attach");
+        memory
+            .commit(common::batch_in(
+                &scope,
+                "rival-prop",
+                vec![ev_rival, rival],
+                Vec::new(),
+            ))
+            .expect("rival prop");
+
+        let rival_base = memory.view().expect("view").revision();
+        let rival_cur = memory
+            .view()
+            .expect("view")
+            .assertion(common::rid(0xf4))
+            .expect("rival")
+            .record;
+        let forged_conflicted = mneme_memory::build_policy_decision(
+            common::rid(0xf6),
+            common::rev(0xf7),
+            &scope,
+            mneme_memory::DecisionOptions {
+                kind: mneme_memory::DecisionKind::Acceptance,
+                target: common::rid(0xf4),
+                actor: "test-author",
+                policy: "scope-policy/v2",
+                input_revision: rival_base,
+                outcome: "accepted",
+                rationale: "forged over conflict",
+                evidence: &[],
+                related: &[],
+            },
+            2,
+            &[mneme_memory::PolicyCriterion::DeterministicExtractor],
+        );
+        let rival_accepted = mneme_memory::build_assertion_revision(
+            &rival_cur,
+            common::rev(0xf8),
+            mneme_core::Lifecycle::Accepted,
+            mneme_core::Reference::local(common::rid(0xf6), mneme_core::RecordKind::Decision),
+            None,
+        );
+        memory
+            .commit(common::batch_in(
+                &scope,
+                "forged-conflicted-raw",
+                vec![forged_conflicted, rival_accepted],
+                Vec::new(),
+            ))
+            .expect_err("forged policy-admitted decision on conflicted assertion must fail");
+    }
+
+    // 6. Erasure-dirty assertion cannot forge `policy-admitted = true` via raw commit.
+    commit_source_in(
+        &mut workspace,
+        &scope,
+        "dirty-raw-src",
+        common::rid(0x03),
+        common::rev(0x04),
+        b"dirty raw observation",
+    );
+    let dirty_ev = mneme_memory::build_evidence(
+        common::rid(0x05),
+        common::rev(0x06),
+        &scope,
+        mneme_memory::EvidenceOptions {
+            assertion: common::rid(0x07),
+            source: common::rid(0x03),
+            source_revision: common::rev(0x04),
+            span: Some(mneme_core::SourceSpan::new(0, 9).expect("span")),
+            anchor: None,
+            relation: mneme_memory::SupportRelation::Supports,
+            origin: mneme_core::Origin::Observation,
+            ancestry: &[],
+        },
+    );
+    let mut dirty_claim = mneme_memory::build_proposed_assertion(
+        common::rid(0x07),
+        common::rev(0x08),
+        &scope,
+        mneme_memory::ProposedAssertionOptions {
+            subject: mneme_core::fixtures::entity_id(),
+            predicate: "dirty-raw-pred",
+            value: mneme_core::Value::string("x"),
+            stance: mneme_memory::Stance::Affirm,
+            origin: mneme_core::Origin::Observation,
+            asserted_by: "extractor",
+            valid_time: mneme_core::ValidTime::always(),
+            evidence: &[mneme_core::Reference::local(
+                common::rid(0x05),
+                mneme_core::RecordKind::Evidence,
+            )],
+            extraction: None,
+            superseded_by: None,
+        },
+    );
+    mneme_memory::attach_deterministic_extractor(&mut dirty_claim, "det/v1").expect("attach");
+    common::engine(&mut workspace)
+        .commit(common::batch_in(
+            &scope,
+            "dirty-raw-prop",
+            vec![dirty_ev, dirty_claim],
+            Vec::new(),
+        ))
+        .expect("dirty prop");
+    suppress_target(
+        &mut workspace,
+        &scope,
+        "forget-dirty-raw-src",
+        common::rid(0x03),
+        "source-revision",
+        mneme_store::SuppressionMode::Forgotten,
+    );
+    let dirty_base = workspace.current_revision().expect("dirty base");
+    let dirty_cur = common::latest(&workspace, common::rid(0x07));
+    let forged_dirty = mneme_memory::build_policy_decision(
+        common::rid(0x09),
+        common::rev(0x0a),
+        &scope,
+        mneme_memory::DecisionOptions {
+            kind: mneme_memory::DecisionKind::Acceptance,
+            target: common::rid(0x07),
+            actor: "test-author",
+            policy: "scope-policy/v2",
+            input_revision: dirty_base,
+            outcome: "accepted",
+            rationale: "forged over erased source",
+            evidence: &[],
+            related: &[],
+        },
+        2,
+        &[mneme_memory::PolicyCriterion::DeterministicExtractor],
+    );
+    let dirty_accepted = mneme_memory::build_assertion_revision(
+        &dirty_cur,
+        common::rev(0x0b),
+        mneme_core::Lifecycle::Accepted,
+        mneme_core::Reference::local(common::rid(0x09), mneme_core::RecordKind::Decision),
+        None,
+    );
+    let mut memory = common::engine(&mut workspace);
+    memory
+        .set_scope_admission_policy(scope.clone(), policy)
+        .expect("policy");
+    memory
+        .commit(common::batch_in(
+            &scope,
+            "forged-dirty-raw",
+            vec![forged_dirty, dirty_accepted],
+            Vec::new(),
+        ))
+        .expect_err("forged policy-admitted decision on erasure-dirty assertion must fail");
+}
+
+#[test]
+fn in_place_cross_scope_move_refuses_assertion_with_erased_evidence_and_prevalidates_promotion() {
+    let (_temp, mut workspace) = common::setup();
+    let hyp_scope = common::hypothesis_scope("erased-move");
+    let canon_scope = common::scope();
+
+    // Create a hypothesis assertion citing a source in `hyp_scope`, then forget the source.
+    commit_source_in(
+        &mut workspace,
+        &hyp_scope,
+        "hyp-src",
+        common::rid(0x12),
+        common::rev(0x13),
+        b"hypothesis source to be erased",
+    );
+    let hyp_ev = mneme_memory::build_evidence(
+        common::rid(0x14),
+        common::rev(0x15),
+        &hyp_scope,
+        mneme_memory::EvidenceOptions {
+            assertion: common::rid(0x16),
+            source: common::rid(0x12),
+            source_revision: common::rev(0x13),
+            span: Some(mneme_core::SourceSpan::new(0, 10).expect("span")),
+            anchor: None,
+            relation: mneme_memory::SupportRelation::Supports,
+            origin: mneme_core::Origin::Observation,
+            ancestry: &[],
+        },
+    );
+    let hyp_assertion = mneme_memory::build_proposed_assertion(
+        common::rid(0x16),
+        common::rev(0x17),
+        &hyp_scope,
+        mneme_memory::ProposedAssertionOptions {
+            subject: mneme_core::fixtures::entity_id(),
+            predicate: "hyp-pred",
+            value: mneme_core::Value::string("val"),
+            stance: mneme_memory::Stance::Affirm,
+            origin: mneme_core::Origin::Observation,
+            asserted_by: "planner",
+            valid_time: mneme_core::ValidTime::always(),
+            evidence: &[mneme_core::Reference::local(
+                common::rid(0x14),
+                mneme_core::RecordKind::Evidence,
+            )],
+            extraction: None,
+            superseded_by: None,
+        },
+    );
+    common::engine(&mut workspace)
+        .commit(common::batch_in(
+            &hyp_scope,
+            "hyp-prop",
+            vec![hyp_ev, hyp_assertion],
+            Vec::new(),
+        ))
+        .expect("hyp prop");
+
+    // Forget the hypothesis source ONLY (the assertion record itself is NOT directly suppressed).
+    suppress_target(
+        &mut workspace,
+        &hyp_scope,
+        "forget-hyp-src",
+        common::rid(0x12),
+        "source-revision",
+        mneme_store::SuppressionMode::Forgotten,
+    );
+
+    // Attempting an in-place cross-scope move (`Hypothesis -> Project`) MUST be refused by M1!
+    let base = workspace.current_revision().expect("base");
+    let prior = common::latest(&workspace, common::rid(0x16));
+    let decision = mneme_memory::build_decision(
+        common::rid(0x18),
+        common::rev(0x19),
+        &canon_scope,
+        mneme_memory::DecisionOptions {
+            kind: mneme_memory::DecisionKind::Acceptance,
+            target: common::rid(0x16),
+            actor: "test-author",
+            policy: "human-review/v1",
+            input_revision: base,
+            outcome: "accepted",
+            rationale: "attempted in-place move over erased source",
+            evidence: &[],
+            related: &[],
+        },
+    );
+    let mut moved = mneme_memory::build_assertion_revision(
+        &prior,
+        common::rev(0x1a),
+        mneme_core::Lifecycle::Accepted,
+        mneme_core::Reference::local(common::rid(0x18), mneme_core::RecordKind::Decision),
+        None,
+    );
+    moved.scope = canon_scope.clone();
+    let move_err = common::engine(&mut workspace)
+        .commit(common::batch_in(
+            &canon_scope,
+            "erased-in-place-move",
+            vec![decision, moved],
+            Vec::new(),
+        ))
+        .expect_err("in-place cross-scope move over erased evidence must be refused");
+    assert!(move_err.to_string().contains("clean erasure"));
+
+    // m3: pre-validation in `promote_claim_across_tiers` prevents orphan `:propose` writes
+    // when `human_decision` has colliding record id or empty actor.
+    let work_scope = agent_scope("preval");
+    commit_source_in(
+        &mut workspace,
+        &work_scope,
+        "preval-src",
+        common::rid(0x23),
+        common::rev(0x24),
+        b"clean working claim",
+    );
+    let pv_ev = mneme_memory::build_evidence(
+        common::rid(0x25),
+        common::rev(0x26),
+        &work_scope,
+        mneme_memory::EvidenceOptions {
+            assertion: common::rid(0x27),
+            source: common::rid(0x23),
+            source_revision: common::rev(0x24),
+            span: Some(mneme_core::SourceSpan::new(0, 10).expect("span")),
+            anchor: None,
+            relation: mneme_memory::SupportRelation::Supports,
+            origin: mneme_core::Origin::Observation,
+            ancestry: &[],
+        },
+    );
+    let pv_claim = mneme_memory::build_proposed_assertion(
+        common::rid(0x27),
+        common::rev(0x28),
+        &work_scope,
+        mneme_memory::ProposedAssertionOptions {
+            subject: mneme_core::fixtures::entity_id(),
+            predicate: "preval-pred",
+            value: mneme_core::Value::string("ok"),
+            stance: mneme_memory::Stance::Affirm,
+            origin: mneme_core::Origin::Observation,
+            asserted_by: "agent",
+            valid_time: mneme_core::ValidTime::always(),
+            evidence: &[mneme_core::Reference::local(
+                common::rid(0x25),
+                mneme_core::RecordKind::Evidence,
+            )],
+            extraction: None,
+            superseded_by: None,
+        },
+    );
+    common::engine(&mut workspace)
+        .commit(common::batch_in(
+            &work_scope,
+            "preval-prop",
+            vec![pv_ev, pv_claim],
+            Vec::new(),
+        ))
+        .expect("preval prop");
+
+    let before_rev = workspace.current_revision().expect("before rev");
+    let mut memory = common::engine(&mut workspace);
+    memory
+        .promote_claim_across_tiers(mneme_memory::CrossTierPromotionRequest {
+            source_assertion: common::rid(0x27),
+            target_scope: canon_scope,
+            target_assertion_id: common::rid(0x29),
+            target_assertion_revision: common::rev(0x2a),
+            actor: "human".to_owned(),
+            idempotency_key: "colliding-decision-id".to_owned(),
+            human_decision: Some(mneme_memory::HumanPromotionDecision {
+                decision_id: common::rid(0x29), // collides with target_assertion_id!
+                decision_revision: common::rev(0x2b),
+                accepted_revision: common::rev(0x2c),
+                policy: "human-review/v1".to_owned(),
+                rationale: "should fail before writing proposal".to_owned(),
+            }),
+        })
+        .expect_err("colliding decision_id must fail before committing :propose");
+    assert_eq!(
+        memory.view().expect("view").revision(),
+        before_rev,
+        "workspace revision must not advance on pre-validation failure"
+    );
+}

@@ -38,6 +38,10 @@ impl<'w> Engine<'w> {
     }
 
     /// Attach a preconfigured per-scope admission policy registry to this engine.
+    ///
+    /// The registry is ephemeral to this [`Engine`] handle and is not persisted
+    /// across workspace reopens; constructing a new [`Engine::new`] resets every
+    /// scope fail-closed to `HumanGatedOnly`.
     pub fn with_scope_policies(
         mut self,
         scope_policies: crate::scope_policy::ScopeAdmissionRegistry,
@@ -58,6 +62,10 @@ impl<'w> Engine<'w> {
 
     /// Register an opt-in scope admission policy on this engine, validated fail-closed
     /// through [`mneme_kernel::scope_policy::decide_scope_admission`].
+    ///
+    /// Policy configuration lives in-memory on this [`Engine`] handle and resets
+    /// fail-closed to `HumanGatedOnly` whenever a workspace is reopened or a fresh
+    /// [`Engine::new`] is constructed.
     pub fn set_scope_admission_policy(
         &mut self,
         scope: mneme_core::ScopeId,
@@ -362,6 +370,51 @@ impl<'w> Engine<'w> {
                 source.record.record_id, source.record.scope, request.target_scope
             )));
         }
+        // Pre-validate commit preconditions before writing `:propose` so preventable
+        // `:accept` failures never leave an orphan `Proposed` assertion in `target_scope`.
+        if request.actor.trim().is_empty() {
+            return Err(crate::failure::EvidenceError::policy(
+                "promotion actor must be non-empty",
+            ));
+        }
+        if view.envelope(request.target_assertion_id).is_ok() {
+            return Err(crate::failure::EvidenceError::policy(
+                "target assertion id already exists in the workspace",
+            ));
+        }
+        if let Some(human) = &request.human_decision {
+            if human.policy.trim().is_empty() || human.rationale.trim().is_empty() {
+                return Err(crate::failure::EvidenceError::policy(
+                    "human promotion decision policy and rationale must be non-empty",
+                ));
+            }
+            if human.decision_id == request.target_assertion_id
+                || human.decision_id == request.source_assertion
+                || view.envelope(human.decision_id).is_ok()
+            {
+                return Err(crate::failure::EvidenceError::policy(
+                    "human promotion decision id collides with an existing or target record",
+                ));
+            }
+            if human.accepted_revision == request.target_assertion_revision {
+                return Err(crate::failure::EvidenceError::policy(
+                    "human promotion accepted revision must differ from the proposed revision",
+                ));
+            }
+            if source.stance == crate::model::Stance::Deny {
+                let is_complete = source
+                    .record
+                    .payload
+                    .get("completeness")
+                    .and_then(mneme_core::Value::as_symbol)
+                    .is_some_and(|symbol| symbol.as_str() == "declared-complete");
+                if !is_complete {
+                    return Err(crate::failure::EvidenceError::policy(
+                        "cannot promote an accepted negative assertion without a declared-complete basis",
+                    ));
+                }
+            }
+        }
         let mut proposal_records = Vec::with_capacity(source.evidence.len().saturating_add(1));
         let mut evidence_refs: Vec<mneme_core::Reference> =
             Vec::with_capacity(source.evidence.len());
@@ -448,6 +501,12 @@ impl<'w> Engine<'w> {
             mneme_core::Symbol::from(crate::scope_policy::PROMOTED_FROM_KEY),
             reference(source.record.record_id, mneme_core::RecordKind::Assertion).to_value(),
         );
+        if let Some(completeness) = source.record.payload.get("completeness") {
+            promoted.payload.insert(
+                mneme_core::Symbol::from("completeness"),
+                completeness.clone(),
+            );
+        }
         proposal_records.push(promoted);
         let proposal_outcome = self.commit(Batch {
             actor: request.actor.clone(),
@@ -551,6 +610,7 @@ impl<'w> Engine<'w> {
             revision_sequences: &context.revision_sequences,
             suppressions: &suppressions,
             access: &self.access,
+            scope_policies: &self.scope_policies,
         })?;
         let outcome = self.workspace.commit_bound(
             mneme_store::CommitCommand {
@@ -770,6 +830,7 @@ fn validate_batch(inputs: BatchValidationInputs<'_>) -> crate::failure::Result<(
         revision_sequences,
         suppressions,
         access,
+        scope_policies,
     } = inputs;
     let max_batch_records = 1_000_000;
     if snapshot.records.len().saturating_add(batch.records.len()) > max_batch_records
@@ -779,6 +840,14 @@ fn validate_batch(inputs: BatchValidationInputs<'_>) -> crate::failure::Result<(
             "memory batch exceeds the 1M record or source bound",
         ));
     }
+    let pre_batch_view = crate::beliefs::View::with_retention(
+        snapshot.clone(),
+        root,
+        history.clone(),
+        revision_sequences.clone(),
+        suppressions.to_vec(),
+    )
+    .with_access(access.clone());
     let mut combined: std::collections::BTreeMap<mneme_core::RecordId, mneme_core::RecordEnvelope> =
         snapshot
             .records
@@ -786,7 +855,7 @@ fn validate_batch(inputs: BatchValidationInputs<'_>) -> crate::failure::Result<(
             .map(|record| (record.record_id, record.clone()))
             .collect();
     let supplied_sources = supplied_source_map(&batch.source_blobs)?;
-    extend_batch_records(&mut combined, batch, access, suppressions)?;
+    extend_batch_records(&mut combined, batch, access, &pre_batch_view)?;
     let view = batch_view(BatchViewInputs {
         snapshot,
         root,
@@ -798,6 +867,7 @@ fn validate_batch(inputs: BatchValidationInputs<'_>) -> crate::failure::Result<(
     });
     let context = BatchValidation {
         access,
+        scope_policies,
         batch_scope: &batch.scope,
         actor: &batch.actor,
         base: snapshot.revision,
@@ -806,6 +876,7 @@ fn validate_batch(inputs: BatchValidationInputs<'_>) -> crate::failure::Result<(
         root,
         combined,
         supplied_sources,
+        pre_batch_view,
         view,
         validated_texts: std::cell::RefCell::new(std::collections::BTreeMap::new()),
     };
@@ -855,13 +926,14 @@ struct BatchValidationInputs<'a> {
     revision_sequences: &'a std::collections::BTreeMap<mneme_core::WorkspaceRevisionId, u64>,
     suppressions: &'a [mneme_store::RetentionSuppression],
     access: &'a crate::authorization::Access,
+    scope_policies: &'a crate::scope_policy::ScopeAdmissionRegistry,
 }
 
 fn extend_batch_records(
     combined: &mut std::collections::BTreeMap<mneme_core::RecordId, mneme_core::RecordEnvelope>,
     batch: &Batch,
     access: &crate::authorization::Access,
-    suppressions: &[mneme_store::RetentionSuppression],
+    pre_batch_view: &crate::beliefs::View,
 ) -> crate::failure::Result<()> {
     for draft in &batch.records {
         let envelope = draft.clone().into_envelope(mneme_core::RecordedTime::new(
@@ -892,13 +964,18 @@ fn extend_batch_records(
                     "a new revision may not move a record out of its scope",
                 ));
             }
+            let is_erasure_clean = if prior.kind == mneme_core::RecordKind::Assertion {
+                crate::model::AssertionView::parse(prior.clone()).is_ok_and(|prior_assertion| {
+                    crate::scope_policy::assertion_erasure_clean(pre_batch_view, &prior_assertion)
+                })
+            } else {
+                pre_batch_view.suppression_for(prior).is_none()
+            };
             let tier_facts = mneme_kernel::scope_policy::TierPromotionFacts {
                 source_tier: crate::scope_policy::scope_tier_for(&prior.scope),
                 target_tier: crate::scope_policy::scope_tier_for(&envelope.scope),
                 has_explicit_human_decision: carries_human_acceptance_decision(batch, &envelope),
-                is_erasure_clean: !suppressions
-                    .iter()
-                    .any(|suppression| suppression.target == prior.record_id),
+                is_erasure_clean,
             };
             if !mneme_kernel::scope_policy::can_promote_across_tiers(&tier_facts) {
                 return Err(crate::failure::EvidenceError::policy(
@@ -1005,6 +1082,7 @@ struct BatchViewInputs<'a> {
 
 struct BatchValidation<'a> {
     access: &'a crate::authorization::Access,
+    scope_policies: &'a crate::scope_policy::ScopeAdmissionRegistry,
     batch_scope: &'a mneme_core::ScopeId,
     actor: &'a str,
     base: mneme_core::WorkspaceRevisionId,
@@ -1013,6 +1091,7 @@ struct BatchValidation<'a> {
     root: &'a std::path::Path,
     combined: std::collections::BTreeMap<mneme_core::RecordId, mneme_core::RecordEnvelope>,
     supplied_sources: std::collections::BTreeMap<mneme_core::ContentDigest, Vec<u8>>,
+    pre_batch_view: crate::beliefs::View,
     view: crate::beliefs::View,
     /// Text already read and checked as UTF-8 in this batch, by digest, so
     /// many segments over one text read it once.
@@ -1528,7 +1607,13 @@ fn validate_decision(
         ));
     }
     validate_decision_outcome(&decision, &target)?;
-    crate::scope_policy::validate_policy_decision_record(&decision)?;
+    crate::scope_policy::validate_policy_decision_record(
+        &decision,
+        &target,
+        &context.pre_batch_view,
+        &context.view,
+        context.scope_policies,
+    )?;
     for evidence in &decision.evidence {
         context.reference(&decision.record, *evidence)?;
     }

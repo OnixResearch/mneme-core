@@ -1672,17 +1672,38 @@ impl View {
         Ok(facts.roots.into_values().collect())
     }
 
+    /// Whether `evidence` and its full transitive ancestry resolve cleanly
+    /// within the walk bound, with no forgotten, withdrawn, erased, cyclic, or
+    /// incomplete ancestors.
+    pub fn evidence_ancestry_clean(&self, evidence: mneme_core::RecordId) -> bool {
+        let mut ancestry = Ancestry::new(self, MAX_ANCESTRY_NODES, true);
+        match ancestry.evaluate(evidence) {
+            Ok(facts) => !ancestry.exhausted && facts.complete && facts.eligible,
+            Err(_) => false,
+        }
+    }
+
     /// Fan-out of one assertion's support, computed from the full support set.
     pub fn corroboration(
         &self,
         assertion: mneme_core::RecordId,
     ) -> crate::failure::Result<Corroboration> {
+        let (corroboration, _complete) = self.corroboration_checked(assertion)?;
+        Ok(corroboration)
+    }
+
+    /// Fan-out of one assertion's support along with whether every cited
+    /// supporting evidence item resolved cleanly and completely.
+    pub fn corroboration_checked(
+        &self,
+        assertion: mneme_core::RecordId,
+    ) -> crate::failure::Result<(Corroboration, bool)> {
         let assertion = self.assertion(assertion)?;
-        let (corroboration, _complete, over_budget) = self.corroboration_inner(&assertion)?;
+        let (corroboration, is_complete, over_budget) = self.corroboration_inner(&assertion)?;
         if over_budget {
             return Err(crate::failure::EvidenceError::Truncated);
         }
-        Ok(corroboration)
+        Ok((corroboration, is_complete))
     }
 
     fn corroboration_inner(
