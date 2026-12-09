@@ -753,13 +753,29 @@ async fn ping_interop_allowlist_revocation_and_malformed_frames_fail_closed() {
         std::collections::BTreeSet::new(),
     )
     .await;
+    let mut allow_leased = mneme_sync::PeerAllowlist::new();
+    allow_leased.allow(mneme_sync::AllowedPeer {
+        node_id: key_server.public(),
+        label: Some("server".to_owned()),
+        allowance: mneme_sync::ScopeAllowance::Any,
+    });
     let leased = bind_loopback_node(
         0x75,
-        mneme_sync::SharedAllowlist::new(mneme_sync::PeerAllowlist::new()),
+        mneme_sync::SharedAllowlist::new(allow_leased),
         mneme_sync::SharedRevocationSet::new(mneme_sync::RevocationSet::new()),
         roots,
     )
     .await;
+
+    // 0. Zero ping timeout fails closed with InvalidConfig.
+    let zero_timeout_err = client
+        .ping_peer(server.addr(), std::time::Duration::ZERO)
+        .await
+        .expect_err("zero ping timeout must return InvalidConfig");
+    assert!(
+        matches!(zero_timeout_err, mneme_sync::Failure::InvalidConfig(_)),
+        "expected InvalidConfig for zero timeout, got: {zero_timeout_err}"
+    );
 
     // 1. Allowlisted SyncNode::ping_peer measures RTT and updates metrics.
     let report = client
@@ -839,8 +855,25 @@ async fn ping_interop_allowlist_revocation_and_malformed_frames_fail_closed() {
         .expect("leased peer ping before revocation");
     assert_eq!(leased_report.peer, server.node_id());
     assert_eq!(server.ping_metrics().pings_recv.get(), 3);
+    // Also measure RTT from server -> leased so server tracks leased in both connected_peers and peer_rtt_ms.
+    let _server_to_leased = server
+        .ping_peer(leased.addr(), TEST_TIMEOUT)
+        .await
+        .expect("server ping to leased before revocation");
+    assert!(
+        server
+            .status_snapshot()
+            .connected_peers
+            .contains(&key_leased.public())
+    );
+    assert!(
+        server
+            .status_snapshot()
+            .peer_rtt_ms
+            .contains_key(&key_leased.public())
+    );
 
-    // Revoke the capability token -> subsequent ping MUST fail closed immediately.
+    // Revoke the capability token -> subsequent ping MUST fail closed immediately and prune status.
     let tombstone = mneme_sync::RevocationTombstone::issue(
         &key_server,
         &vault_id,
@@ -857,6 +890,20 @@ async fn ping_interop_allowlist_revocation_and_malformed_frames_fail_closed() {
         "revoked peer must be rejected on ping ALPN"
     );
     assert_eq!(server.ping_metrics().pings_recv.get(), 3);
+    assert!(
+        !server
+            .status_snapshot()
+            .connected_peers
+            .contains(&key_leased.public()),
+        "revoked peer must be pruned from connected_peers on rejected reconnect"
+    );
+    assert!(
+        !server
+            .status_snapshot()
+            .peer_rtt_ms
+            .contains_key(&key_leased.public()),
+        "revoked peer must be pruned from peer_rtt_ms on rejected reconnect"
+    );
 
     // 5. Malformed frames (`b"NOPE"`, oversized `b"PING!"`, empty `b""`) fail cleanly without panic!
     for bad_frame in [b"NOPE".as_slice(), b"PING!".as_slice(), b"".as_slice()] {
@@ -955,4 +1002,276 @@ async fn ping_interop_allowlist_revocation_and_malformed_frames_fail_closed() {
     unauth.shutdown().await.expect("shutdown unauth");
     client.shutdown().await.expect("shutdown client");
     server.shutdown().await.expect("shutdown server");
+}
+
+#[derive(serde::Serialize)]
+struct RawWireEndpointAddr {
+    id: iroh::EndpointId,
+    addrs: Vec<iroh::TransportAddr>,
+}
+
+#[derive(serde::Serialize)]
+#[allow(dead_code)] // preserves exact postcard discriminant indices of WireRelayPreference
+enum RawWireRelayPreference {
+    Disabled,
+    Default,
+    Custom(iroh::RelayUrl),
+    PrivateOnly(Vec<iroh::RelayUrl>),
+}
+
+#[derive(serde::Serialize)]
+#[allow(dead_code)] // preserves exact postcard discriminant indices of WireDiscoveryMode
+enum RawWireDiscoveryMode {
+    OfflineLoopback,
+    MdnsOnly,
+    MdnsAndDht,
+    BlindedDht {
+        epoch_secs: u64,
+        announcement_ttl_secs: u64,
+        max_clock_skew_secs: u64,
+        max_peers_per_query: u64,
+    },
+    PrivateRendezvous {
+        topic_tag: [u8; 32],
+        servers: Vec<RawWireEndpointAddr>,
+        announcement_ttl_secs: u64,
+        max_clock_skew_secs: u64,
+        max_peers_per_query: u64,
+        request_timeout_secs: u64,
+    },
+}
+
+#[derive(serde::Serialize)]
+struct RawWirePairingTicket {
+    version: u8,
+    endpoint: RawWireEndpointAddr,
+    vault_id: String,
+    scopes: Vec<String>,
+    discovery: RawWireDiscoveryMode,
+    relay: RawWireRelayPreference,
+    issued_at_unix_secs: u64,
+}
+
+#[test]
+fn vault_pairing_ticket_rejects_non_canonical_wire_and_private_only_aliases() {
+    let key = deterministic_secret_key(0x81);
+    let ip_lo = iroh::TransportAddr::Ip(std::net::SocketAddr::from(([127, 0, 0, 1], 7001)));
+    let ip_hi = iroh::TransportAddr::Ip(std::net::SocketAddr::from(([127, 0, 0, 1], 7002)));
+    assert!(ip_lo < ip_hi);
+
+    // Baseline raw wire ticket encodes canonically and decodes cleanly.
+    let canonical_raw = RawWirePairingTicket {
+        version: mneme_sync::PAIRING_TICKET_VERSION,
+        endpoint: RawWireEndpointAddr {
+            id: key.public(),
+            addrs: vec![ip_lo.clone(), ip_hi.clone()],
+        },
+        vault_id: "vault-canon".to_owned(),
+        scopes: vec![scope_alpha().to_string(), scope_cedar().to_string()],
+        discovery: RawWireDiscoveryMode::OfflineLoopback,
+        relay: RawWireRelayPreference::Disabled,
+        issued_at_unix_secs: FIXED_TIME_SECS,
+    };
+    let canonical_bytes = postcard::to_stdvec(&canonical_raw).expect("encode canonical raw");
+    let decoded_canonical = mneme_sync::VaultPairingTicket::decode_bytes(&canonical_bytes)
+        .expect("canonical wire bytes must decode");
+    assert_eq!(decoded_canonical.encode_bytes(), canonical_bytes);
+
+    // 1. Mixed-case and uppercase Base32 ticket strings rejected everywhere.
+    let canonical_str = decoded_canonical.encode_string();
+    let upper_suffix = format!(
+        "{}{}",
+        mneme_sync::PAIRING_TICKET_KIND,
+        canonical_str
+            .strip_prefix(mneme_sync::PAIRING_TICKET_KIND)
+            .expect("prefix")
+            .to_ascii_uppercase()
+    );
+    assert!(mneme_sync::VaultPairingTicket::decode_string(&upper_suffix).is_err());
+    assert!(
+        upper_suffix
+            .parse::<mneme_sync::VaultPairingTicket>()
+            .is_err()
+    );
+    assert!(mneme_sync::decode_for_vault(&upper_suffix, "vault-canon").is_err());
+
+    let mut mixed_bytes = canonical_str.clone().into_bytes();
+    let prefix_len = mneme_sync::PAIRING_TICKET_KIND.len();
+    for slot in &mut mixed_bytes[prefix_len..] {
+        if slot.is_ascii_lowercase() {
+            *slot = slot.to_ascii_uppercase();
+            break;
+        }
+    }
+    let mixed_str = String::from_utf8(mixed_bytes).expect("utf8");
+    assert_ne!(mixed_str, canonical_str);
+    assert!(mneme_sync::VaultPairingTicket::decode_string(&mixed_str).is_err());
+    assert!(mneme_sync::decode_for_vault(&mixed_str, "vault-canon").is_err());
+
+    // 2. Unsorted endpoint.addrs rejected.
+    let unsorted_addrs = RawWirePairingTicket {
+        version: mneme_sync::PAIRING_TICKET_VERSION,
+        endpoint: RawWireEndpointAddr {
+            id: key.public(),
+            addrs: vec![ip_hi.clone(), ip_lo.clone()],
+        },
+        vault_id: "vault-canon".to_owned(),
+        scopes: vec![scope_alpha().to_string()],
+        discovery: RawWireDiscoveryMode::OfflineLoopback,
+        relay: RawWireRelayPreference::Disabled,
+        issued_at_unix_secs: FIXED_TIME_SECS,
+    };
+    let bytes = postcard::to_stdvec(&unsorted_addrs).expect("encode unsorted addrs");
+    assert!(mneme_sync::VaultPairingTicket::decode_bytes(&bytes).is_err());
+
+    // 3. Duplicate endpoint.addrs rejected.
+    let duplicate_addrs = RawWirePairingTicket {
+        version: mneme_sync::PAIRING_TICKET_VERSION,
+        endpoint: RawWireEndpointAddr {
+            id: key.public(),
+            addrs: vec![ip_lo.clone(), ip_lo.clone()],
+        },
+        vault_id: "vault-canon".to_owned(),
+        scopes: vec![scope_alpha().to_string()],
+        discovery: RawWireDiscoveryMode::OfflineLoopback,
+        relay: RawWireRelayPreference::Disabled,
+        issued_at_unix_secs: FIXED_TIME_SECS,
+    };
+    let bytes = postcard::to_stdvec(&duplicate_addrs).expect("encode duplicate addrs");
+    assert!(mneme_sync::VaultPairingTicket::decode_bytes(&bytes).is_err());
+
+    // 4. Unsorted wire scopes rejected.
+    let unsorted_scopes = RawWirePairingTicket {
+        version: mneme_sync::PAIRING_TICKET_VERSION,
+        endpoint: RawWireEndpointAddr {
+            id: key.public(),
+            addrs: vec![ip_lo.clone()],
+        },
+        vault_id: "vault-canon".to_owned(),
+        scopes: vec![scope_cedar().to_string(), scope_alpha().to_string()],
+        discovery: RawWireDiscoveryMode::OfflineLoopback,
+        relay: RawWireRelayPreference::Disabled,
+        issued_at_unix_secs: FIXED_TIME_SECS,
+    };
+    let bytes = postcard::to_stdvec(&unsorted_scopes).expect("encode unsorted scopes");
+    assert!(mneme_sync::VaultPairingTicket::decode_bytes(&bytes).is_err());
+
+    // 5. Duplicate wire scopes rejected.
+    let duplicate_scopes = RawWirePairingTicket {
+        version: mneme_sync::PAIRING_TICKET_VERSION,
+        endpoint: RawWireEndpointAddr {
+            id: key.public(),
+            addrs: vec![ip_lo.clone()],
+        },
+        vault_id: "vault-canon".to_owned(),
+        scopes: vec![scope_alpha().to_string(), scope_alpha().to_string()],
+        discovery: RawWireDiscoveryMode::OfflineLoopback,
+        relay: RawWireRelayPreference::Disabled,
+        issued_at_unix_secs: FIXED_TIME_SECS,
+    };
+    let bytes = postcard::to_stdvec(&duplicate_scopes).expect("encode duplicate scopes");
+    assert!(mneme_sync::VaultPairingTicket::decode_bytes(&bytes).is_err());
+
+    // 6. Untrimmed wire vault_id rejected.
+    let untrimmed_vault = RawWirePairingTicket {
+        version: mneme_sync::PAIRING_TICKET_VERSION,
+        endpoint: RawWireEndpointAddr {
+            id: key.public(),
+            addrs: vec![ip_lo.clone()],
+        },
+        vault_id: " vault-canon ".to_owned(),
+        scopes: vec![scope_alpha().to_string()],
+        discovery: RawWireDiscoveryMode::OfflineLoopback,
+        relay: RawWireRelayPreference::Disabled,
+        issued_at_unix_secs: FIXED_TIME_SECS,
+    };
+    let bytes = postcard::to_stdvec(&untrimmed_vault).expect("encode untrimmed vault");
+    assert!(mneme_sync::VaultPairingTicket::decode_bytes(&bytes).is_err());
+
+    // 7. Non-canonical PrivateOnly relay lists (unsorted & duplicate) rejected.
+    let relay_a = relay_url("https://a.internal/");
+    let relay_b = relay_url("https://b.internal/");
+    let unsorted_relays = RawWirePairingTicket {
+        version: mneme_sync::PAIRING_TICKET_VERSION,
+        endpoint: RawWireEndpointAddr {
+            id: key.public(),
+            addrs: vec![ip_lo.clone()],
+        },
+        vault_id: "vault-canon".to_owned(),
+        scopes: vec![scope_alpha().to_string()],
+        discovery: RawWireDiscoveryMode::OfflineLoopback,
+        relay: RawWireRelayPreference::PrivateOnly(vec![relay_b, relay_a.clone()]),
+        issued_at_unix_secs: FIXED_TIME_SECS,
+    };
+    let bytes = postcard::to_stdvec(&unsorted_relays).expect("encode unsorted relays");
+    assert!(mneme_sync::VaultPairingTicket::decode_bytes(&bytes).is_err());
+
+    let duplicate_relays = RawWirePairingTicket {
+        version: mneme_sync::PAIRING_TICKET_VERSION,
+        endpoint: RawWireEndpointAddr {
+            id: key.public(),
+            addrs: vec![ip_lo.clone()],
+        },
+        vault_id: "vault-canon".to_owned(),
+        scopes: vec![scope_alpha().to_string()],
+        discovery: RawWireDiscoveryMode::OfflineLoopback,
+        relay: RawWireRelayPreference::PrivateOnly(vec![relay_a.clone(), relay_a.clone()]),
+        issued_at_unix_secs: FIXED_TIME_SECS,
+    };
+    let bytes = postcard::to_stdvec(&duplicate_relays).expect("encode duplicate relays");
+    assert!(mneme_sync::VaultPairingTicket::decode_bytes(&bytes).is_err());
+
+    // 8. Trailing-dot alias on PrivateRendezvous server under PrivateOnly rejected fail-closed.
+    let allowed = relay_url("https://allowed.internal/");
+    let trailing_dot_alias = relay_url("https://allowed.internal./");
+    let allowlist = mneme_sync::PrivateRelayAllowlist::new([allowed.clone()]).expect("allowlist");
+    let rv_peer = deterministic_secret_key(0x82).public();
+    let alias_server = iroh::EndpointAddr::from_parts(
+        rv_peer,
+        [iroh::TransportAddr::Relay(trailing_dot_alias.clone())],
+    );
+    let alias_discovery = mneme_sync::PairingDiscoveryMode::PrivateRendezvous {
+        topic_tag: [0x33; 32],
+        servers: vec![alias_server],
+        announcement_ttl_secs: mneme_sync::DEFAULT_RENDEZVOUS_TTL_SECS,
+        max_clock_skew_secs: mneme_sync::DEFAULT_RENDEZVOUS_CLOCK_SKEW_SECS,
+        max_peers_per_query: mneme_sync::DEFAULT_RENDEZVOUS_MAX_PEERS,
+        request_timeout_secs: mneme_sync::DEFAULT_RENDEZVOUS_TIMEOUT_SECS,
+    };
+    assert!(
+        mneme_sync::VaultPairingTicket::new(
+            iroh::EndpointAddr::from_parts(key.public(), [ip_lo.clone()]),
+            "vault-canon",
+            vec![scope_alpha()],
+            alias_discovery,
+            mneme_sync::RelayPreference::PrivateOnly(allowlist),
+            FIXED_TIME_SECS,
+        )
+        .is_err()
+    );
+
+    let alias_wire = RawWirePairingTicket {
+        version: mneme_sync::PAIRING_TICKET_VERSION,
+        endpoint: RawWireEndpointAddr {
+            id: key.public(),
+            addrs: vec![ip_lo],
+        },
+        vault_id: "vault-canon".to_owned(),
+        scopes: vec![scope_alpha().to_string()],
+        discovery: RawWireDiscoveryMode::PrivateRendezvous {
+            topic_tag: [0x33; 32],
+            servers: vec![RawWireEndpointAddr {
+                id: rv_peer,
+                addrs: vec![iroh::TransportAddr::Relay(trailing_dot_alias)],
+            }],
+            announcement_ttl_secs: mneme_sync::DEFAULT_RENDEZVOUS_TTL_SECS,
+            max_clock_skew_secs: mneme_sync::DEFAULT_RENDEZVOUS_CLOCK_SKEW_SECS,
+            max_peers_per_query: mneme_sync::DEFAULT_RENDEZVOUS_MAX_PEERS,
+            request_timeout_secs: mneme_sync::DEFAULT_RENDEZVOUS_TIMEOUT_SECS,
+        },
+        relay: RawWireRelayPreference::PrivateOnly(vec![allowed]),
+        issued_at_unix_secs: FIXED_TIME_SECS,
+    };
+    let bytes = postcard::to_stdvec(&alias_wire).expect("encode alias wire");
+    assert!(mneme_sync::VaultPairingTicket::decode_bytes(&bytes).is_err());
 }

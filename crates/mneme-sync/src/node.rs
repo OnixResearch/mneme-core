@@ -347,7 +347,7 @@ impl SyncNode {
     /// node's confined [`iroh::protocol::Router`].
     ///
     /// Reserved built-in ALPNs ([`crate::protocol::SYNC_CONTROL_ALPN`], `iroh_blobs::ALPN`,
-    /// `iroh_gossip::ALPN`), empty or oversized ALPNs, and duplicate entries fail closed with
+    /// `iroh_gossip::ALPN`, `iroh_ping::ALPN`), empty or oversized ALPNs, and duplicate entries fail closed with
     /// [`crate::error::Failure::InvalidConfig`] before any socket is bound. The underlying
     /// `iroh::Endpoint` remains encapsulated, so `PrivateOnly` and `Disabled` relay policies
     /// apply identically to built-in and custom ALPNs.

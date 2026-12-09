@@ -1,8 +1,9 @@
 //! Strictly read-only `irpc` federation server across in-memory, Quinn (`noq`), and Iroh.
 #![allow(unknown_lints)] // Octet structural exception: irpc macro handler closures and async channels
 
-const PERMISSION_DENIED_CODE: u32 = 1;
-const RATE_LIMITED_CODE: u32 = 2;
+// Application close codes >= 16 stay clear of irpc 1.0's reserved 1..=15 range.
+const PERMISSION_DENIED_CODE: u32 = 16;
+const RATE_LIMITED_CODE: u32 = 17;
 const DEFAULT_CHANNEL_CAPACITY: u32 = 64;
 const FALLBACK_CHANNEL_CAPACITY_SLOTS: usize = 64;
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;

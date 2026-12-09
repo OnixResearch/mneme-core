@@ -80,6 +80,7 @@ impl iroh::protocol::ProtocolHandler for AllowlistedPingProtocol {
             .auth
             .permits_connection(remote, crate::capability::CapabilityAuthority::ReadOnly)
         {
+            self.status.remove_peer(remote);
             connection.close(
                 iroh::endpoint::VarInt::from_u32(PING_UNAUTHORIZED_CLOSE_CODE),
                 b"peer not authorized",
@@ -108,11 +109,18 @@ impl iroh::protocol::ProtocolHandler for AllowlistedPingProtocol {
         .await;
         match exchange {
             Ok(Ok(())) => {
-                let _closed = tokio::time::timeout(
+                if tokio::time::timeout(
                     std::time::Duration::from_millis(PING_CLOSE_WAIT_MS),
                     connection.closed(),
                 )
-                .await;
+                .await
+                .is_err()
+                {
+                    connection.close(
+                        iroh::endpoint::VarInt::from_u32(PING_OK_CLOSE_CODE),
+                        b"ping complete",
+                    );
+                }
                 Ok(())
             }
             Ok(Err(error)) => {

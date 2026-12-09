@@ -26,6 +26,12 @@ const MAX_PAIRING_ENDPOINT_ADDRS_USIZE: usize = 32;
 const MAX_PAIRING_TICKET_STRING_BYTES_USIZE: usize =
     PAIRING_TICKET_KIND.len() + ((MAX_PAIRING_TICKET_BYTES_USIZE * 8) / 5) + 16;
 const TOPIC_TAG_BYTES: usize = 32;
+const BASE32_BITS_PER_CHAR: u8 = 5;
+const BASE32_BYTE_BITS: u8 = 8;
+const BASE32_QUANTUM_CHARS: usize = 8;
+const BASE32_DIGIT_OFFSET: u8 = 26;
+const BASE32_BYTE_MASK: u32 = 0xff;
+const MAX_RENDEZVOUS_ADDRS_PER_PEER_USIZE: usize = 16;
 
 /// Secret-free discovery configuration embedded inside a [`VaultPairingTicket`].
 ///
@@ -262,22 +268,32 @@ impl std::str::FromStr for VaultPairingTicket {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct WireEndpointAddr {
     id: iroh::EndpointId,
-    addrs: std::collections::BTreeSet<iroh::TransportAddr>,
+    addrs: Vec<iroh::TransportAddr>,
 }
 
 impl WireEndpointAddr {
     fn from_iroh(addr: &iroh::EndpointAddr) -> Self {
         Self {
             id: addr.id,
-            addrs: addr.addrs.clone(),
+            addrs: addr.addrs.iter().cloned().collect(),
         }
     }
 
-    fn into_iroh(self) -> iroh::EndpointAddr {
-        iroh::EndpointAddr {
-            id: self.id,
-            addrs: self.addrs,
+    fn into_iroh_checked(
+        self,
+        max_addrs: usize,
+    ) -> std::result::Result<iroh::EndpointAddr, &'static str> {
+        if self.addrs.len() > max_addrs {
+            return Err("pairing ticket endpoint address count exceeds bound");
         }
+        for pair in self.addrs.windows(2) {
+            if let [left, right] = pair
+                && left >= right
+            {
+                return Err("pairing ticket endpoint addresses must be strictly sorted and unique");
+            }
+        }
+        Ok(iroh::EndpointAddr::from_parts(self.id, self.addrs))
     }
 }
 
@@ -379,22 +395,22 @@ impl WireDiscoveryMode {
         }
     }
 
-    fn into_pairing(self) -> PairingDiscoveryMode {
+    fn into_pairing_checked(self) -> std::result::Result<PairingDiscoveryMode, &'static str> {
         match self {
-            Self::OfflineLoopback => PairingDiscoveryMode::OfflineLoopback,
-            Self::MdnsOnly => PairingDiscoveryMode::MdnsOnly,
-            Self::MdnsAndDht => PairingDiscoveryMode::MdnsAndDht,
+            Self::OfflineLoopback => Ok(PairingDiscoveryMode::OfflineLoopback),
+            Self::MdnsOnly => Ok(PairingDiscoveryMode::MdnsOnly),
+            Self::MdnsAndDht => Ok(PairingDiscoveryMode::MdnsAndDht),
             Self::BlindedDht {
                 epoch_secs,
                 announcement_ttl_secs,
                 max_clock_skew_secs,
                 max_peers_per_query,
-            } => PairingDiscoveryMode::BlindedDht {
+            } => Ok(PairingDiscoveryMode::BlindedDht {
                 epoch_secs,
                 announcement_ttl_secs,
                 max_clock_skew_secs,
                 max_peers_per_query,
-            },
+            }),
             Self::PrivateRendezvous {
                 topic_tag,
                 servers,
@@ -402,17 +418,21 @@ impl WireDiscoveryMode {
                 max_clock_skew_secs,
                 max_peers_per_query,
                 request_timeout_secs,
-            } => PairingDiscoveryMode::PrivateRendezvous {
-                topic_tag,
-                servers: servers
-                    .into_iter()
-                    .map(WireEndpointAddr::into_iroh)
-                    .collect(),
-                announcement_ttl_secs,
-                max_clock_skew_secs,
-                max_peers_per_query,
-                request_timeout_secs,
-            },
+            } => {
+                let mut decoded_servers = Vec::with_capacity(servers.len());
+                for server in servers {
+                    decoded_servers
+                        .push(server.into_iroh_checked(MAX_RENDEZVOUS_ADDRS_PER_PEER_USIZE)?);
+                }
+                Ok(PairingDiscoveryMode::PrivateRendezvous {
+                    topic_tag,
+                    servers: decoded_servers,
+                    announcement_ttl_secs,
+                    max_clock_skew_secs,
+                    max_peers_per_query,
+                    request_timeout_secs,
+                })
+            }
         }
     }
 }
@@ -493,16 +513,24 @@ impl iroh_tickets::Ticket for VaultPairingTicket {
             }
             scopes.push(parsed);
         }
+        let endpoint = wire
+            .endpoint
+            .into_iroh_checked(MAX_PAIRING_ENDPOINT_ADDRS_USIZE)
+            .map_err(iroh_tickets::ParseError::verification_failed)?;
+        let discovery = wire
+            .discovery
+            .into_pairing_checked()
+            .map_err(iroh_tickets::ParseError::verification_failed)?;
         let relay = wire
             .relay
             .into_relay()
             .map_err(iroh_tickets::ParseError::verification_failed)?;
         let ticket = Self {
             version: wire.version,
-            endpoint: wire.endpoint.into_iroh(),
+            endpoint,
             vault_id: wire.vault_id,
             scopes,
-            discovery: wire.discovery.into_pairing(),
+            discovery,
             relay,
             issued_at_unix_secs: wire.issued_at_unix_secs,
         };
@@ -511,8 +539,69 @@ impl iroh_tickets::Ticket for VaultPairingTicket {
                 "pairing ticket failed fail-closed validation",
             )
         })?;
+        if Self::encode_bytes(&ticket) != bytes {
+            return Err(iroh_tickets::ParseError::verification_failed(
+                "pairing ticket wire encoding is not canonical",
+            ));
+        }
         Ok(ticket)
     }
+
+    fn decode_string(s: &str) -> std::result::Result<Self, iroh_tickets::ParseError> {
+        if s.len() > MAX_PAIRING_TICKET_STRING_BYTES_USIZE {
+            return Err(iroh_tickets::ParseError::verification_failed(
+                "pairing ticket string exceeds maximum size",
+            ));
+        }
+        let Some(rest) = s.strip_prefix(Self::KIND) else {
+            return Err(iroh_tickets::ParseError::wrong_prefix(Self::KIND));
+        };
+        let bytes = decode_lowercase_base32_nopad(rest)
+            .map_err(iroh_tickets::ParseError::verification_failed)?;
+        let ticket = Self::decode_bytes(&bytes)?;
+        if Self::encode_string(&ticket) != s {
+            return Err(iroh_tickets::ParseError::verification_failed(
+                "pairing ticket string encoding is not canonical",
+            ));
+        }
+        Ok(ticket)
+    }
+}
+
+fn decode_lowercase_base32_nopad(input: &str) -> std::result::Result<Vec<u8>, &'static str> {
+    if input.is_empty() {
+        return Err("pairing ticket payload is empty");
+    }
+    if matches!(input.len() % BASE32_QUANTUM_CHARS, 1 | 3 | 6) {
+        return Err("invalid base32 pairing ticket length");
+    }
+    let capacity =
+        (input.len() * usize::from(BASE32_BITS_PER_CHAR)) / usize::from(BASE32_BYTE_BITS);
+    if capacity > MAX_PAIRING_TICKET_BYTES_USIZE {
+        return Err("pairing ticket payload exceeds maximum size");
+    }
+    let mut out = Vec::with_capacity(capacity);
+    let mut buffer: u32 = 0;
+    let mut bits: u8 = 0;
+    for byte in input.bytes() {
+        let digit = match byte {
+            b'a'..=b'z' => byte - b'a',
+            b'2'..=b'7' => (byte - b'2') + BASE32_DIGIT_OFFSET,
+            _ => return Err("pairing ticket string must use strict lowercase base32"),
+        };
+        buffer = (buffer << BASE32_BITS_PER_CHAR) | u32::from(digit);
+        bits += BASE32_BITS_PER_CHAR;
+        if bits >= BASE32_BYTE_BITS {
+            bits -= BASE32_BYTE_BITS;
+            let value = ((buffer >> bits) & BASE32_BYTE_MASK) as u8;
+            out.push(value);
+            buffer &= (1_u32 << bits) - 1;
+        }
+    }
+    if bits > 0 && buffer != 0 {
+        return Err("non-canonical base32 padding bits in pairing ticket");
+    }
+    Ok(out)
 }
 
 fn validate_vault_id(vault_id: &str) -> crate::error::Result<()> {
@@ -760,7 +849,7 @@ fn validate_ticket_relay_compatibility(
             }
             if let PairingDiscoveryMode::PrivateRendezvous { servers, .. } = discovery {
                 for (index, server) in servers.iter().enumerate() {
-                    if !server.relay_urls().all(|url| allowlist.permits(url)) {
+                    if !allowlist.permits_endpoint_addr(server) {
                         return Err(crate::error::Failure::InvalidConfig(format!(
                             "pairing ticket rendezvous server #{index} carries a relay URL outside PrivateOnly allowlist"
                         )));

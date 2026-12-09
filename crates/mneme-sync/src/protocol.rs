@@ -1601,6 +1601,9 @@ impl<P: iroh::protocol::ProtocolHandler> iroh::protocol::ProtocolHandler for Cap
             .auth
             .permits_connection(remote, self.required_authority)
         {
+            if let Some(status) = &self.status {
+                status.remove_peer(remote);
+            }
             connection.close(
                 iroh::endpoint::VarInt::from_u32(UNAUTHORIZED_CLOSE_CODE),
                 b"peer not authorized",
@@ -2474,6 +2477,9 @@ impl SyncControlHandler {
             Ok(req) => req,
             Err(error) => {
                 if !self.auth.is_allowlisted(remote) {
+                    if let Some(status) = &self.status {
+                        status.remove_peer(remote);
+                    }
                     connection.close(
                         iroh::endpoint::VarInt::from_u32(UNAUTHORIZED_CLOSE_CODE),
                         b"peer not allowlisted",
@@ -2490,6 +2496,9 @@ impl SyncControlHandler {
             }
         };
         if request.capability().is_none() && !self.auth.is_allowlisted(remote) {
+            if let Some(status) = &self.status {
+                status.remove_peer(remote);
+            }
             connection.close(
                 iroh::endpoint::VarInt::from_u32(UNAUTHORIZED_CLOSE_CODE),
                 b"peer not allowlisted",
@@ -2510,6 +2519,13 @@ impl SyncControlHandler {
         );
         if is_authorized_success && let Some(status) = &self.status {
             status.record_peer_connected(remote);
+        } else if !is_authorized_success
+            && !self
+                .auth
+                .permits_connection(remote, crate::capability::CapabilityAuthority::ReadOnly)
+            && let Some(status) = &self.status
+        {
+            status.remove_peer(remote);
         }
         let should_close_after = matches!(
             response,
