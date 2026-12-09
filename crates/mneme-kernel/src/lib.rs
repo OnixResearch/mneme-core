@@ -59,6 +59,8 @@ pub mod opinion;
 pub mod publish;
 pub mod purge;
 pub mod restore;
+#[path = "scopepolicy.rs"]
+pub mod scope_policy;
 pub mod temporal;
 pub mod text;
 pub mod verdict;

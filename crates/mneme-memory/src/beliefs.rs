@@ -1819,6 +1819,37 @@ impl View {
         self.assertion_has_basis(assertion, &mut ancestry)
     }
 
+    /// Whether `assertion` and all of its cited evidence, sources, and ancestry
+    /// are free of retention suppressions, withdrawals, and erasures.
+    pub fn assertion_erasure_clean(&self, assertion: &crate::model::AssertionView) -> bool {
+        crate::scope_policy::assertion_erasure_clean(self, assertion)
+    }
+
+    /// Evaluate policy-tiered scope admission for `assertion` under `policy` and
+    /// `expected_policy_version`, delegating the final verdict to
+    /// [`mneme_kernel::scope_policy::decide_scope_admission`].
+    pub fn evaluate_scope_admission(
+        &self,
+        assertion: mneme_core::RecordId,
+        policy: mneme_kernel::scope_policy::AdmissionPolicy,
+        expected_policy_version: u32,
+    ) -> crate::failure::Result<(
+        mneme_kernel::scope_policy::ScopeAdmissionOutcome,
+        mneme_kernel::scope_policy::AdmissionEvidence,
+        Vec<crate::scope_policy::PolicyCriterion>,
+    )> {
+        let parsed = self.assertion(assertion)?;
+        let tier = crate::scope_policy::scope_tier_for(&parsed.record.scope);
+        let (evidence, matched) = crate::scope_policy::evaluate_admission_evidence(
+            self,
+            &parsed,
+            policy,
+            expected_policy_version,
+        )?;
+        let outcome = mneme_kernel::scope_policy::decide_scope_admission(tier, policy, evidence);
+        Ok((outcome, evidence, matched))
+    }
+
     fn assertion_has_basis(
         &self,
         assertion: &crate::model::AssertionView,

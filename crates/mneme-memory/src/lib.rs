@@ -24,6 +24,8 @@ pub mod failure;
 mod inbound;
 pub mod model;
 pub mod playbook;
+#[path = "scopepolicy.rs"]
+pub mod scope_policy;
 pub mod service;
 
 pub use authorization::Access;
@@ -67,6 +69,13 @@ pub use playbook::{
     PlaybookView, ProceduralPlaybook, ReverifyPlaybookOptions, TriggerPattern, build_playbook,
     build_retracted_playbook, build_reverified_playbook, build_superseded_playbook,
     evaluate_playbook_eligibility, is_playbook_record,
+};
+pub use scope_policy::{
+    CrossTierPromotionRequest, DETERMINISTIC_EXTRACTOR_KEY, HumanPromotionDecision,
+    POLICY_ADMITTED_KEY, POLICY_CRITERIA_KEY, POLICY_VERSION_KEY, PROMOTED_FROM_KEY,
+    PolicyAdmissionProvenance, PolicyAdmissionReport, PolicyAdmissionRequest, PolicyCriterion,
+    ScopeAdmissionRegistry, attach_deterministic_extractor, build_policy_decision, scope_tier_for,
+    scope_tier_for_name,
 };
 pub use service::{
     Batch, CheckpointOptions, CommentOptions, DecisionOptions, DerivationOptions, Engine,

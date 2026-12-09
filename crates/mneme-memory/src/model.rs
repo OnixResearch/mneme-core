@@ -757,6 +757,16 @@ impl DecisionView {
             record,
         })
     }
+
+    /// Whether this decision represents an automated policy-tiered admission.
+    pub fn is_policy_admitted(&self) -> bool {
+        crate::scope_policy::is_policy_admitted_decision(&self.record)
+    }
+
+    /// Explicit policy-admission provenance carried by this decision, if any.
+    pub fn policy_admission(&self) -> Option<crate::scope_policy::PolicyAdmissionProvenance> {
+        crate::scope_policy::parse_policy_admission_provenance(&self.record)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

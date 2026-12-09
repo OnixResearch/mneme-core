@@ -21,6 +21,7 @@ pub struct Batch {
 pub struct Engine<'w> {
     workspace: &'w mut mneme_store::Workspace,
     access: crate::authorization::Access,
+    scope_policies: crate::scope_policy::ScopeAdmissionRegistry,
 }
 
 impl<'w> Engine<'w> {
@@ -29,7 +30,40 @@ impl<'w> Engine<'w> {
         workspace: &'w mut mneme_store::Workspace,
         access: crate::authorization::Access,
     ) -> Self {
-        Engine { workspace, access }
+        Engine {
+            workspace,
+            access,
+            scope_policies: crate::scope_policy::ScopeAdmissionRegistry::new(),
+        }
+    }
+
+    /// Attach a preconfigured per-scope admission policy registry to this engine.
+    pub fn with_scope_policies(
+        mut self,
+        scope_policies: crate::scope_policy::ScopeAdmissionRegistry,
+    ) -> Self {
+        self.scope_policies = scope_policies;
+        self
+    }
+
+    /// Inspect the per-scope admission policy registry.
+    pub fn scope_policies(&self) -> &crate::scope_policy::ScopeAdmissionRegistry {
+        &self.scope_policies
+    }
+
+    /// Mutably access the per-scope admission policy registry.
+    pub fn scope_policies_mut(&mut self) -> &mut crate::scope_policy::ScopeAdmissionRegistry {
+        &mut self.scope_policies
+    }
+
+    /// Register an opt-in scope admission policy on this engine, validated fail-closed
+    /// through [`mneme_kernel::scope_policy::decide_scope_admission`].
+    pub fn set_scope_admission_policy(
+        &mut self,
+        scope: mneme_core::ScopeId,
+        policy: mneme_kernel::scope_policy::AdmissionPolicy,
+    ) -> crate::failure::Result<()> {
+        self.scope_policies.set_policy(scope, policy)
     }
 
     /// The current pinned view.
@@ -175,6 +209,298 @@ impl<'w> Engine<'w> {
         base: mneme_core::WorkspaceRevisionId,
     ) -> crate::failure::Result<mneme_store::CommitOutcome> {
         self.commit_inner(batch, Some(base))
+    }
+
+    /// Evaluate policy-tiered admission for a committed `Proposed` assertion in a
+    /// `working:`/`agent:` scope and, if [`mneme_kernel::scope_policy::decide_scope_admission`]
+    /// returns `AdmitByPolicy`, commit an attributed acceptance decision carrying
+    /// explicit `policy-admitted`, `policy-version`, and `policy-criteria` metadata.
+    pub fn admit_by_policy(
+        &mut self,
+        request: crate::scope_policy::PolicyAdmissionRequest,
+    ) -> crate::failure::Result<crate::scope_policy::PolicyAdmissionReport> {
+        let view = self.view()?;
+        let base = view.revision();
+        let assertion = view.assertion(request.assertion)?;
+        if !self.access.allows(&assertion.record.scope) {
+            return Err(crate::failure::EvidenceError::policy(
+                "caller is not authorized for the target assertion scope",
+            ));
+        }
+        if assertion.lifecycle != mneme_core::Lifecycle::Proposed {
+            return Err(crate::failure::EvidenceError::policy(
+                "only proposed assertions may be evaluated for policy admission",
+            ));
+        }
+        let policy = self.scope_policies.policy_for(&assertion.record.scope);
+        let (outcome, evidence, matched_criteria) = view.evaluate_scope_admission(
+            request.assertion,
+            policy,
+            request.expected_policy_version,
+        )?;
+        match outcome {
+            mneme_kernel::scope_policy::ScopeAdmissionOutcome::RefusePolicyViolation => {
+                Err(crate::failure::EvidenceError::policy(format!(
+                    "policy admission refused for assertion {} in scope {}",
+                    assertion.record.record_id, assertion.record.scope
+                )))
+            }
+            mneme_kernel::scope_policy::ScopeAdmissionOutcome::RequireHumanReview => {
+                Ok(crate::scope_policy::PolicyAdmissionReport {
+                    outcome,
+                    evidence,
+                    matched_criteria,
+                    commit: None,
+                })
+            }
+            mneme_kernel::scope_policy::ScopeAdmissionOutcome::AdmitByPolicy { policy_version } => {
+                let policy_label = format!("scope-policy/v{policy_version}");
+                let rationale = request
+                    .rationale
+                    .as_deref()
+                    .unwrap_or("admitted by verified scope policy");
+                let evidence_refs: Vec<mneme_core::Reference> = assertion
+                    .evidence
+                    .iter()
+                    .map(|id| reference(*id, mneme_core::RecordKind::Evidence))
+                    .collect();
+                let decision = crate::scope_policy::build_policy_decision(
+                    request.decision_id,
+                    request.decision_revision,
+                    &assertion.record.scope,
+                    DecisionOptions {
+                        kind: crate::model::DecisionKind::Acceptance,
+                        target: assertion.record.record_id,
+                        actor: &request.actor,
+                        policy: &policy_label,
+                        input_revision: base,
+                        outcome: "accepted",
+                        rationale,
+                        evidence: &evidence_refs,
+                        related: &[],
+                    },
+                    policy_version,
+                    &matched_criteria,
+                );
+                let accepted = build_assertion_revision(
+                    &assertion.record,
+                    request.assertion_revision,
+                    mneme_core::Lifecycle::Accepted,
+                    reference(request.decision_id, mneme_core::RecordKind::Decision),
+                    None,
+                );
+                let commit = self.commit_at_base(
+                    Batch {
+                        actor: request.actor,
+                        scope: assertion.record.scope.clone(),
+                        idempotency_key: request.idempotency_key,
+                        records: vec![decision, accepted],
+                        source_blobs: Vec::new(),
+                        publications: Vec::new(),
+                    },
+                    base,
+                )?;
+                Ok(crate::scope_policy::PolicyAdmissionReport {
+                    outcome,
+                    evidence,
+                    matched_criteria,
+                    commit: Some(commit),
+                })
+            }
+        }
+    }
+
+    /// Commit a candidate proposal batch and immediately evaluate policy-tiered
+    /// admission on the nominated candidate assertion.
+    pub fn commit_candidate_with_policy(
+        &mut self,
+        batch: Batch,
+        admission: crate::scope_policy::PolicyAdmissionRequest,
+    ) -> crate::failure::Result<(
+        mneme_store::CommitOutcome,
+        crate::scope_policy::PolicyAdmissionReport,
+    )> {
+        let proposal_commit = self.commit(batch)?;
+        let report = self.admit_by_policy(admission)?;
+        Ok((proposal_commit, report))
+    }
+
+    /// Promote a claim from one scope into another across scope governance tiers,
+    /// enforcing [`mneme_kernel::scope_policy::can_promote_across_tiers`].
+    ///
+    /// Promoting from a `WorkingAgent` scope (`working:`/`agent:`) into a
+    /// `HumanGated` scope strictly requires an explicit human promotion decision
+    /// and erasure-clean ancestry; silent escalation is refused with zero writes.
+    pub fn promote_claim_across_tiers(
+        &mut self,
+        request: crate::scope_policy::CrossTierPromotionRequest,
+    ) -> crate::failure::Result<mneme_store::CommitOutcome> {
+        let view = self.view()?;
+        let source = view.assertion(request.source_assertion)?;
+        if !self.access.allows(&source.record.scope) || !self.access.allows(&request.target_scope) {
+            return Err(crate::failure::EvidenceError::policy(
+                "caller is not authorized for both source and target promotion scopes",
+            ));
+        }
+        let source_tier = crate::scope_policy::scope_tier_for(&source.record.scope);
+        let target_tier = crate::scope_policy::scope_tier_for(&request.target_scope);
+        let is_erasure_clean = view.assertion_erasure_clean(&source);
+        let has_explicit_human_decision = request.human_decision.as_ref().is_some_and(|human| {
+            !human.policy.trim().is_empty() && !human.rationale.trim().is_empty()
+        });
+        let allowed = mneme_kernel::scope_policy::can_promote_across_tiers(
+            &mneme_kernel::scope_policy::TierPromotionFacts {
+                source_tier,
+                target_tier,
+                has_explicit_human_decision,
+                is_erasure_clean,
+            },
+        );
+        if !allowed {
+            return Err(crate::failure::EvidenceError::policy(format!(
+                "cannot promote assertion {} from {} ({source_tier:?}) to {} ({target_tier:?}) without explicit human decision and clean erasure status",
+                source.record.record_id, source.record.scope, request.target_scope
+            )));
+        }
+        let mut proposal_records = Vec::with_capacity(source.evidence.len().saturating_add(1));
+        let mut evidence_refs: Vec<mneme_core::Reference> =
+            Vec::with_capacity(source.evidence.len());
+        for source_evidence_id in &source.evidence {
+            let source_ev = view.evidence(*source_evidence_id)?;
+            let mneme_core::Reference::Pinned {
+                revision: source_revision,
+                ..
+            } = source_ev.source_reference
+            else {
+                return Err(crate::failure::EvidenceError::policy(
+                    "promoted evidence must pin an exact source revision",
+                ));
+            };
+            let digest = mneme_core::request_fingerprint(&mneme_core::Value::record_named(
+                "promoted-evidence-id",
+                vec![
+                    request.target_assertion_id.to_value(),
+                    source_evidence_id.to_value(),
+                    request.target_scope.to_value(),
+                ],
+            ));
+            let bytes = digest.as_bytes();
+            let mut ev_id_bytes = [0_u8; 16];
+            let mut ev_rev_bytes = [0_u8; 16];
+            ev_id_bytes.copy_from_slice(&bytes[0..16]);
+            ev_rev_bytes.copy_from_slice(&bytes[16..32]);
+            let promoted_ev_id = mneme_core::RecordId::from_bytes(ev_id_bytes);
+            let promoted_ev_rev = mneme_core::RevisionId::from_bytes(ev_rev_bytes);
+            let mut ancestry_refs: Vec<mneme_core::Reference> = source_ev
+                .ancestry
+                .iter()
+                .map(|id| {
+                    let kind = view
+                        .envelope(*id)
+                        .map(|record| record.kind)
+                        .unwrap_or(mneme_core::RecordKind::Evidence);
+                    reference(*id, kind)
+                })
+                .collect();
+            ancestry_refs.push(reference(
+                *source_evidence_id,
+                mneme_core::RecordKind::Evidence,
+            ));
+            proposal_records.push(build_evidence(
+                promoted_ev_id,
+                promoted_ev_rev,
+                &request.target_scope,
+                EvidenceOptions {
+                    assertion: request.target_assertion_id,
+                    source: source_ev.source,
+                    source_revision,
+                    span: source_ev.span,
+                    anchor: source_ev.anchor.as_deref(),
+                    relation: source_ev.relation,
+                    origin: source_ev.origin,
+                    ancestry: &ancestry_refs,
+                },
+            ));
+            evidence_refs.push(reference(promoted_ev_id, mneme_core::RecordKind::Evidence));
+        }
+        let extraction_pair = source
+            .extraction
+            .as_ref()
+            .map(|extraction| (extraction.model.as_str(), extraction.prompt.as_str()));
+        let mut promoted = build_proposed_assertion(
+            request.target_assertion_id,
+            request.target_assertion_revision,
+            &request.target_scope,
+            ProposedAssertionOptions {
+                subject: source.subject,
+                predicate: &source.predicate,
+                value: source.value.clone(),
+                stance: source.stance,
+                origin: source.origin,
+                asserted_by: &source.asserted_by,
+                valid_time: source.valid_time,
+                evidence: &evidence_refs,
+                extraction: extraction_pair,
+                superseded_by: None,
+            },
+        );
+        promoted.payload.insert(
+            mneme_core::Symbol::from(crate::scope_policy::PROMOTED_FROM_KEY),
+            reference(source.record.record_id, mneme_core::RecordKind::Assertion).to_value(),
+        );
+        proposal_records.push(promoted);
+        let proposal_outcome = self.commit(Batch {
+            actor: request.actor.clone(),
+            scope: request.target_scope.clone(),
+            idempotency_key: format!("{}:propose", request.idempotency_key),
+            records: proposal_records,
+            source_blobs: Vec::new(),
+            publications: Vec::new(),
+        })?;
+        let Some(human) = request.human_decision else {
+            return Ok(proposal_outcome);
+        };
+        let next_view = self.view()?;
+        let next_base = next_view.revision();
+        let promoted_envelope = next_view.assertion(request.target_assertion_id)?.record;
+        let related = [reference(
+            source.record.record_id,
+            mneme_core::RecordKind::Assertion,
+        )];
+        let decision = build_decision(
+            human.decision_id,
+            human.decision_revision,
+            &request.target_scope,
+            DecisionOptions {
+                kind: crate::model::DecisionKind::Acceptance,
+                target: request.target_assertion_id,
+                actor: &request.actor,
+                policy: &human.policy,
+                input_revision: next_base,
+                outcome: "accepted",
+                rationale: &human.rationale,
+                evidence: &evidence_refs,
+                related: &related,
+            },
+        );
+        let accepted = build_assertion_revision(
+            &promoted_envelope,
+            human.accepted_revision,
+            mneme_core::Lifecycle::Accepted,
+            reference(human.decision_id, mneme_core::RecordKind::Decision),
+            None,
+        );
+        self.commit_at_base(
+            Batch {
+                actor: request.actor,
+                scope: request.target_scope,
+                idempotency_key: format!("{}:accept", request.idempotency_key),
+                records: vec![decision, accepted],
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+            },
+            next_base,
+        )
     }
 
     /// Commit one batch, replaying a recorded outcome before any validation.
@@ -460,7 +786,7 @@ fn validate_batch(inputs: BatchValidationInputs<'_>) -> crate::failure::Result<(
             .map(|record| (record.record_id, record.clone()))
             .collect();
     let supplied_sources = supplied_source_map(&batch.source_blobs)?;
-    extend_batch_records(&mut combined, batch, access)?;
+    extend_batch_records(&mut combined, batch, access, suppressions)?;
     let view = batch_view(BatchViewInputs {
         snapshot,
         root,
@@ -535,6 +861,7 @@ fn extend_batch_records(
     combined: &mut std::collections::BTreeMap<mneme_core::RecordId, mneme_core::RecordEnvelope>,
     batch: &Batch,
     access: &crate::authorization::Access,
+    suppressions: &[mneme_store::RetentionSuppression],
 ) -> crate::failure::Result<()> {
     for draft in &batch.records {
         let envelope = draft.clone().into_envelope(mneme_core::RecordedTime::new(
@@ -565,10 +892,46 @@ fn extend_batch_records(
                     "a new revision may not move a record out of its scope",
                 ));
             }
+            let tier_facts = mneme_kernel::scope_policy::TierPromotionFacts {
+                source_tier: crate::scope_policy::scope_tier_for(&prior.scope),
+                target_tier: crate::scope_policy::scope_tier_for(&envelope.scope),
+                has_explicit_human_decision: carries_human_acceptance_decision(batch, &envelope),
+                is_erasure_clean: !suppressions
+                    .iter()
+                    .any(|suppression| suppression.target == prior.record_id),
+            };
+            if !mneme_kernel::scope_policy::can_promote_across_tiers(&tier_facts) {
+                return Err(crate::failure::EvidenceError::policy(
+                    "cross-tier scope promotion requires an explicit human decision and clean erasure status",
+                ));
+            }
         }
         combined.insert(envelope.record_id, envelope);
     }
     Ok(())
+}
+
+/// Whether the batch commits an explicit non-policy acceptance decision cited by this revision.
+fn carries_human_acceptance_decision(batch: &Batch, envelope: &mneme_core::RecordEnvelope) -> bool {
+    let Some(cited) = crate::model::optional_reference_target(envelope, "decision")
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    batch.records.iter().any(|draft| {
+        draft.kind == mneme_core::RecordKind::Decision
+            && draft.record_id == cited
+            && crate::model::DecisionView::parse(draft.clone().into_envelope(
+                mneme_core::RecordedTime::new(mneme_core::Timestamp::from_nanos(0), 0),
+            ))
+            .is_ok_and(|decision| {
+                decision.decision_kind == crate::model::DecisionKind::Acceptance
+                    && decision.outcome == "accepted"
+                    && decision.target == envelope.record_id
+                    && !decision.is_policy_admitted()
+            })
+    })
 }
 
 /// Whether the batch commits an acceptance decision that this revision cites.
@@ -869,6 +1232,63 @@ fn validate_assertion(
         }
     }
     validate_assertion_evidence(&assertion, context)?;
+    validate_assertion_tier_promotion(&assertion, context)?;
+    Ok(())
+}
+
+/// Enforce `mneme_kernel::scope_policy::can_promote_across_tiers` on assertions
+/// carrying a `promoted-from` link to another scope.
+fn validate_assertion_tier_promotion(
+    assertion: &crate::model::AssertionView,
+    context: &BatchValidation<'_>,
+) -> crate::failure::Result<()> {
+    let Some(source_id) = crate::scope_policy::promoted_from_assertion(&assertion.record)? else {
+        return Ok(());
+    };
+    let source_envelope = context.reference(&assertion.record, source_id)?;
+    if source_envelope.kind != mneme_core::RecordKind::Assertion {
+        return Err(crate::failure::EvidenceError::policy(
+            "promoted-from must reference an assertion record",
+        ));
+    }
+    let source_assertion = crate::model::AssertionView::parse(source_envelope.clone())?;
+    let source_tier = crate::scope_policy::scope_tier_for(&source_envelope.scope);
+    let target_tier = crate::scope_policy::scope_tier_for(&assertion.record.scope);
+    let is_erasure_clean =
+        crate::scope_policy::assertion_erasure_clean(&context.view, &source_assertion);
+    if !is_erasure_clean {
+        return Err(crate::failure::EvidenceError::policy(
+            "cannot promote an assertion whose source or supporting ancestry is erased or suppressed",
+        ));
+    }
+    if assertion.lifecycle == mneme_core::Lifecycle::Accepted {
+        let has_explicit_human_decision = assertion.decision.is_some_and(|decision_id| {
+            context.batch_records.contains(&decision_id)
+                && context
+                    .combined
+                    .get(&decision_id)
+                    .and_then(|record| crate::model::DecisionView::parse(record.clone()).ok())
+                    .is_some_and(|decision| {
+                        decision.decision_kind == crate::model::DecisionKind::Acceptance
+                            && decision.outcome == "accepted"
+                            && decision.target == assertion.record.record_id
+                            && !decision.is_policy_admitted()
+                    })
+        });
+        let allowed = mneme_kernel::scope_policy::can_promote_across_tiers(
+            &mneme_kernel::scope_policy::TierPromotionFacts {
+                source_tier,
+                target_tier,
+                has_explicit_human_decision,
+                is_erasure_clean,
+            },
+        );
+        if !allowed {
+            return Err(crate::failure::EvidenceError::policy(
+                "cross-tier promotion to a human-gated scope requires an explicit human decision",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1108,6 +1528,7 @@ fn validate_decision(
         ));
     }
     validate_decision_outcome(&decision, &target)?;
+    crate::scope_policy::validate_policy_decision_record(&decision)?;
     for evidence in &decision.evidence {
         context.reference(&decision.record, *evidence)?;
     }
