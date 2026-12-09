@@ -2562,6 +2562,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "bytes",
+ "chacha20poly1305",
  "criterion",
  "getrandom 0.4.3",
  "iroh",
@@ -2580,12 +2581,17 @@ dependencies = [
  "patchbay",
  "postcard",
  "proptest",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "zeroize",
+ "zstd",
 ]
 
 [[package]]
