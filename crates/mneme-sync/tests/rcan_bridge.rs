@@ -489,8 +489,8 @@ fn tampered_rcan_envelope_fields_fail_closed() {
         .is_err()
     );
 
-    // 8. Tampered token_digest.
-    let mut env_digest = valid_env;
+    // 8. Tampered token_digest and uppercase token_digest.
+    let mut env_digest = valid_env.clone();
     env_digest.token_digest = "0".repeat(DIGEST_HEX_LEN);
     assert!(
         mneme_sync::decode_and_verify_rcan_bridge(&mneme_sync::RcanBridgeVerificationRequest {
@@ -505,6 +505,93 @@ fn tampered_rcan_envelope_fields_fail_closed() {
         })
         .is_err()
     );
+    let mut env_upper_digest = valid_env.clone();
+    env_upper_digest.token_digest = valid_env.token_digest.to_ascii_uppercase();
+    if env_upper_digest.token_digest != valid_env.token_digest {
+        assert!(mneme_sync::decode_rcan_bridge_token(&env_upper_digest).is_err());
+    }
+
+    // 9. Tampered leaf token_id, parent_id, remaining_depth, and signature.
+    let mut env_token_id = valid_env.clone();
+    env_token_id.token_id = mneme_sync::TokenId::from_bytes([FORGED_LINK_BYTE; 16]);
+    assert!(mneme_sync::decode_rcan_bridge_token(&env_token_id).is_err());
+
+    let mut env_parent_id = valid_env.clone();
+    env_parent_id.parent_id = Some(mneme_sync::TokenId::from_bytes([FORGED_LINK_BYTE; 16]));
+    assert!(mneme_sync::decode_rcan_bridge_token(&env_parent_id).is_err());
+
+    let mut env_depth = valid_env.clone();
+    env_depth.remaining_depth = env_depth.remaining_depth.saturating_sub(1);
+    assert!(mneme_sync::decode_rcan_bridge_token(&env_depth).is_err());
+
+    let mut env_sig = valid_env.clone();
+    env_sig.signature =
+        mneme_sync::CapabilitySignature::from_iroh(iroh::Signature::from_bytes(&[0_u8; 64]));
+    assert!(mneme_sync::decode_rcan_bridge_token(&env_sig).is_err());
+
+    // 10. Uppercase subject vault hex, duplicate abilities, and unsorted abilities.
+    let mut env_upper_sub = valid_env.clone();
+    let test_vault_upper_hex: String = TEST_VAULT
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect();
+    env_upper_sub.subject = format!("mneme:vault/{test_vault_upper_hex}");
+    assert!(mneme_sync::decode_rcan_bridge_token(&env_upper_sub).is_err());
+
+    let mut env_dup_abilities = valid_env.clone();
+    let first_ability = env_dup_abilities.abilities[0].clone();
+    env_dup_abilities.abilities.push(first_ability);
+    assert!(mneme_sync::decode_rcan_bridge_token(&env_dup_abilities).is_err());
+
+    let two_scope_token = mneme_sync::CapabilityToken::grant(
+        &root_key,
+        mneme_sync::GrantRequest {
+            vault_id: TEST_VAULT.to_owned(),
+            subject: peer_key.public(),
+            scope: mneme_sync::CapabilityScope::from_scopes([scope("alpha"), scope("beta")])
+                .expect("two scopes"),
+            authority: mneme_sync::CapabilityAuthority::ReadOnly,
+            issued_at_secs: BASE_TIME_SECS,
+            expires_at_secs: BASE_TIME_SECS + ROOT_TTL_SECS,
+            max_delegation_depth: ROOT_DEPTH_BUDGET,
+        },
+    )
+    .expect("grant two-scope token");
+    let mut env_unsorted_abilities =
+        mneme_sync::encode_to_rcan_bridge(&two_scope_token).expect("encode two-scope");
+    env_unsorted_abilities.abilities.reverse();
+    assert!(mneme_sync::decode_rcan_bridge_token(&env_unsorted_abilities).is_err());
+
+    // 11. Non-canonical wire JSON (trailing whitespace, uppercase hex, explicit null parentId,
+    // and duplicate scope entries in mnemeToken) fails closed in decode_json.
+    let canonical_wire = valid_env.encode_json().expect("encode canonical wire");
+    let mut trailing_ws = canonical_wire.clone();
+    trailing_ws.push(b' ');
+    assert!(mneme_sync::RcanBridgeEnvelope::decode_json(&trailing_ws).is_err());
+
+    let canonical_text = String::from_utf8(canonical_wire.clone()).expect("utf8 json");
+    let sig_hex = valid_env.signature.to_hex();
+    let upper_sig_text = canonical_text.replacen(&sig_hex, &sig_hex.to_ascii_uppercase(), 1);
+    if upper_sig_text != canonical_text {
+        assert!(mneme_sync::RcanBridgeEnvelope::decode_json(upper_sig_text.as_bytes()).is_err());
+    }
+
+    let mut null_parent_val = serde_json::to_value(&valid_env).expect("envelope json value");
+    null_parent_val
+        .as_object_mut()
+        .expect("root json object")
+        .insert("parentId".to_owned(), serde_json::Value::Null);
+    let null_parent_bytes = serde_json::to_vec(&null_parent_val).expect("serialize null parentId");
+    assert!(mneme_sync::RcanBridgeEnvelope::decode_json(&null_parent_bytes).is_err());
+
+    let dup_scope_text = canonical_text.replacen(
+        "\"scopes\":[\"project:alpha\"]",
+        "\"scopes\":[\"project:alpha\",\"project:alpha\"]",
+        1,
+    );
+    assert_ne!(dup_scope_text, canonical_text);
+    assert!(mneme_sync::RcanBridgeEnvelope::decode_json(dup_scope_text.as_bytes()).is_err());
 }
 
 #[test]
