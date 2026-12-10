@@ -1025,6 +1025,54 @@ impl RecognitionSegmentView {
     }
 }
 
+/// A typed first-class `oracle-verdict` record (schema version 7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OracleVerdictView {
+    pub record: mneme_core::RecordEnvelope,
+    pub oracle_kind: String,
+    pub artifact_digest: String,
+    pub outcome: mneme_core::OracleVerdictOutcome,
+    pub hypothesis: mneme_core::RecordId,
+    pub hypothesis_reference: mneme_core::Reference,
+    pub boundary_conditions: Option<String>,
+    pub artifact_sources: Vec<mneme_core::Reference>,
+    pub receipt: Option<mneme_core::ReproducibilityReceipt>,
+    pub status: mneme_core::OracleVerdictStatus,
+}
+
+impl OracleVerdictView {
+    /// Parse a typed `oracle-verdict` envelope.
+    pub fn parse(record: mneme_core::RecordEnvelope) -> crate::failure::Result<Self> {
+        expect_kind(&record, mneme_core::RecordKind::OracleVerdict)?;
+        let parsed = mneme_core::OracleVerdictPayload::from_envelope(&record).map_err(|diag| {
+            crate::failure::EvidenceError::invalid(
+                record.record_id,
+                "oracle-verdict",
+                diag.to_string(),
+            )
+        })?;
+        let hypothesis = parsed.hypothesis.target().ok_or_else(|| {
+            crate::failure::EvidenceError::invalid(
+                record.record_id,
+                "oracle-verdict",
+                "hypothesis reference must name a local or pinned record",
+            )
+        })?;
+        Ok(OracleVerdictView {
+            oracle_kind: parsed.oracle_kind,
+            artifact_digest: parsed.artifact_digest,
+            outcome: parsed.outcome,
+            hypothesis,
+            hypothesis_reference: parsed.hypothesis,
+            boundary_conditions: parsed.boundary_conditions,
+            artifact_sources: parsed.artifact_sources,
+            receipt: parsed.receipt,
+            status: parsed.status,
+            record,
+        })
+    }
+}
+
 fn required_source_pin(
     record: &mneme_core::RecordEnvelope,
     field: &'static str,

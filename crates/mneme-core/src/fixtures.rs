@@ -61,6 +61,11 @@ pub fn evidence_id() -> crate::ids::RecordId {
     record_id(5)
 }
 
+/// The fixture oracle-verdict record identity.
+pub fn oracle_verdict_id() -> crate::ids::RecordId {
+    record_id(6)
+}
+
 /// The entity record.
 pub fn entity() -> crate::wire::RecordEnvelope {
     crate::wire::RecordEnvelope {
@@ -288,6 +293,49 @@ pub fn accepted_assertion() -> crate::wire::RecordEnvelope {
     let mut accepted = assertion_with_lifecycle(crate::fields::Lifecycle::Accepted, 24);
     accepted.predecessor = Some(revision_id(14));
     accepted
+}
+
+/// A schema v7 typed `oracle-verdict` record referencing the fixture entity and source revision.
+pub fn oracle_verdict() -> crate::wire::RecordEnvelope {
+    let artifact_digest = crate::fields::format_artifact_digest(
+        crate::hashing::ContentDigest::of_source_bytes(SOURCE_TEXT.as_bytes()),
+    );
+    let payload = crate::attestation::OracleVerdictPayload {
+        oracle_kind: "cargo-test".to_owned(),
+        artifact_digest: artifact_digest.clone(),
+        outcome: crate::fields::OracleVerdictOutcome::Verified,
+        hypothesis: crate::pointer::Reference::local(
+            entity_id(),
+            crate::fields::RecordKind::Entity,
+        ),
+        boundary_conditions: Some("deterministic fixture environment".to_owned()),
+        artifact_sources: vec![crate::pointer::Reference::pinned(
+            source_revision_id(),
+            revision_id(12),
+            crate::fields::RecordKind::SourceRevision,
+        )],
+        receipt: Some(crate::attestation::ReproducibilityReceipt {
+            subject_digest: artifact_digest,
+            git_rev: "fixture-rev-1".to_owned(),
+            flake_lock_digest:
+                "blake3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+            command_spec_digest:
+                "blake3:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_owned(),
+            seed_class: "deterministic".to_owned(),
+            boundary_conditions: vec!["deterministic fixture environment".to_owned()],
+            outcome: "verified".to_owned(),
+            metrics_digest:
+                "blake3:1111111111111111111111111111111111111111111111111111111111111111".to_owned(),
+        }),
+        status: crate::fields::OracleVerdictStatus::Proposed,
+    };
+    payload.to_envelope(
+        oracle_verdict_id(),
+        revision_id(16),
+        None,
+        scope(),
+        recorded(6),
+    )
 }
 
 /// The complete fixture batch in reference order.

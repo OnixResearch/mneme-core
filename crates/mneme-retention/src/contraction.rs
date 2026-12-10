@@ -216,7 +216,8 @@ fn register_record_edges(
         | mneme_core::RecordKind::DocumentBinding
         | mneme_core::RecordKind::Comment
         | mneme_core::RecordKind::RecognitionRun
-        | mneme_core::RecordKind::RecognitionSegment => {
+        | mneme_core::RecordKind::RecognitionSegment
+        | mneme_core::RecordKind::OracleVerdict => {
             graph.grounded[idx] = true;
             Ok(())
         }
@@ -1076,7 +1077,8 @@ fn collect_node_roots(
         | mneme_core::RecordKind::DocumentBinding
         | mneme_core::RecordKind::Comment
         | mneme_core::RecordKind::RecognitionRun
-        | mneme_core::RecordKind::RecognitionSegment => {}
+        | mneme_core::RecordKind::RecognitionSegment
+        | mneme_core::RecordKind::OracleVerdict => {}
     }
     Ok(())
 }

@@ -778,7 +778,8 @@ fn index_derivations_and_challenges(
             | mneme_core::RecordKind::Comment
             | mneme_core::RecordKind::Checkpoint
             | mneme_core::RecordKind::RecognitionRun
-            | mneme_core::RecordKind::RecognitionSegment => {}
+            | mneme_core::RecordKind::RecognitionSegment
+            | mneme_core::RecordKind::OracleVerdict => {}
         }
     }
     (derivations, challenges, assertions)

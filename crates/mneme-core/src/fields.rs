@@ -7,7 +7,18 @@
 //! rule; an editor that cannot preserve one must refuse the edit instead.
 // Octet structural exception: domain-qualified names and macro-only imports are intentional
 
-/// The record kinds declared by the version 1 application schema.
+/// The schema version that introduced first-class typed `oracle-verdict` records.
+pub const ORACLE_VERDICT_SCHEMA_VERSION: u32 = 7;
+
+/// Maximum UTF-8 byte length of an `oracle-kind` identifier (`[a-z0-9][a-z0-9_.-]{0,63}`).
+pub const MAX_ORACLE_KIND_BYTES: u32 = 64;
+
+/// Maximum UTF-8 byte length of `boundary-conditions` text on an `oracle-verdict` record.
+pub const MAX_BOUNDARY_CONDITIONS_BYTES: u32 = 16_384;
+
+const ARTIFACT_DIGEST_HEX_LEN: usize = 64;
+
+/// The record kinds declared by the versioned application schemas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RecordKind {
     Entity,
@@ -27,11 +38,12 @@ pub enum RecordKind {
     Comment,
     RecognitionRun,
     RecognitionSegment,
+    OracleVerdict,
 }
 
 impl RecordKind {
     /// Every declared kind.
-    pub const ALL: [RecordKind; 17] = [
+    pub const ALL: [RecordKind; 18] = [
         RecordKind::Entity,
         RecordKind::Relation,
         RecordKind::Document,
@@ -49,6 +61,7 @@ impl RecordKind {
         RecordKind::Comment,
         RecordKind::RecognitionRun,
         RecordKind::RecognitionSegment,
+        RecordKind::OracleVerdict,
     ];
 
     /// The schema symbol for this kind.
@@ -71,6 +84,7 @@ impl RecordKind {
             RecordKind::Comment => "comment",
             RecordKind::RecognitionRun => "recognition-run",
             RecordKind::RecognitionSegment => "recognition-segment",
+            RecordKind::OracleVerdict => "oracle-verdict",
         }
     }
 
@@ -221,6 +235,185 @@ impl Origin {
     }
 }
 
+/// The declared outcome of a typed `oracle-verdict` record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OracleVerdictOutcome {
+    Verified,
+    Falsified,
+    Inconclusive,
+}
+
+impl OracleVerdictOutcome {
+    /// Schema symbol.
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            OracleVerdictOutcome::Verified => "verified",
+            OracleVerdictOutcome::Falsified => "falsified",
+            OracleVerdictOutcome::Inconclusive => "inconclusive",
+        }
+    }
+
+    /// Corresponding legacy bridge relation type (`verifies`, `falsifies`, or `inconclusive_for`).
+    pub const fn bridge_relation_type(self) -> &'static str {
+        match self {
+            OracleVerdictOutcome::Verified => "verifies",
+            OracleVerdictOutcome::Falsified => "falsifies",
+            OracleVerdictOutcome::Inconclusive => "inconclusive_for",
+        }
+    }
+
+    /// Parse a declared oracle verdict outcome symbol.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "verified" => Some(OracleVerdictOutcome::Verified),
+            "falsified" => Some(OracleVerdictOutcome::Falsified),
+            "inconclusive" => Some(OracleVerdictOutcome::Inconclusive),
+            _ => None,
+        }
+    }
+
+    /// Encode this outcome as its schema symbol.
+    pub fn to_value(self) -> crate::typed::Value {
+        crate::typed::Value::symbol(self.symbol())
+    }
+
+    /// Decode and require a declared outcome symbol.
+    pub fn from_value(
+        value: &crate::typed::Value,
+        path: &crate::problem::Path,
+    ) -> Result<Self, crate::problem::Diagnostic> {
+        let Some(symbol) = value.as_symbol() else {
+            return Err(crate::problem::Diagnostic::new(
+                crate::problem::Stage::Domain,
+                crate::problem::ErrorCode::TypeMismatch,
+                path.clone(),
+                "oracle verdict outcome must be a symbol",
+            ));
+        };
+        OracleVerdictOutcome::parse(symbol.as_str()).ok_or_else(|| {
+            crate::problem::Diagnostic::new(
+                crate::problem::Stage::Domain,
+                crate::problem::ErrorCode::TypeMismatch,
+                path.clone(),
+                format!(
+                    "oracle verdict outcome must be verified, falsified, or inconclusive; found {symbol}"
+                ),
+            )
+        })
+    }
+}
+
+/// The epistemic lifecycle status of a typed `oracle-verdict` record.
+///
+/// Newly mined or model-produced verdicts carry `Proposed`; storing or reading
+/// one must never promote it to `Accepted`. `Rejected`, `Superseded`, and
+/// `Retracted` verdicts are inactive and excluded from `verdict/6`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OracleVerdictStatus {
+    Proposed,
+    Accepted,
+    Rejected,
+    Superseded,
+    Retracted,
+}
+
+impl OracleVerdictStatus {
+    /// Schema symbol.
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            OracleVerdictStatus::Proposed => "proposed",
+            OracleVerdictStatus::Accepted => "accepted",
+            OracleVerdictStatus::Rejected => "rejected",
+            OracleVerdictStatus::Superseded => "superseded",
+            OracleVerdictStatus::Retracted => "retracted",
+        }
+    }
+
+    /// Parse a declared oracle verdict lifecycle status symbol.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "proposed" => Some(OracleVerdictStatus::Proposed),
+            "accepted" => Some(OracleVerdictStatus::Accepted),
+            "rejected" => Some(OracleVerdictStatus::Rejected),
+            "superseded" => Some(OracleVerdictStatus::Superseded),
+            "retracted" => Some(OracleVerdictStatus::Retracted),
+            _ => None,
+        }
+    }
+
+    /// Whether a verdict with this status is active (not rejected, superseded, or retracted).
+    pub const fn is_active(self) -> bool {
+        matches!(
+            self,
+            OracleVerdictStatus::Proposed | OracleVerdictStatus::Accepted
+        )
+    }
+
+    /// Encode this status as its schema symbol.
+    pub fn to_value(self) -> crate::typed::Value {
+        crate::typed::Value::symbol(self.symbol())
+    }
+
+    /// Decode and require a declared lifecycle status symbol.
+    pub fn from_value(
+        value: &crate::typed::Value,
+        path: &crate::problem::Path,
+    ) -> Result<Self, crate::problem::Diagnostic> {
+        let Some(symbol) = value.as_symbol() else {
+            return Err(crate::problem::Diagnostic::new(
+                crate::problem::Stage::Domain,
+                crate::problem::ErrorCode::TypeMismatch,
+                path.clone(),
+                "oracle verdict status must be a symbol",
+            ));
+        };
+        OracleVerdictStatus::parse(symbol.as_str()).ok_or_else(|| {
+            crate::problem::Diagnostic::new(
+                crate::problem::Stage::Domain,
+                crate::problem::ErrorCode::TypeMismatch,
+                path.clone(),
+                format!(
+                    "oracle verdict status must be proposed, accepted, rejected, superseded, or retracted; found {symbol}"
+                ),
+            )
+        })
+    }
+}
+
+/// Whether `value` is a valid `oracle-kind` identifier (`[a-z0-9][a-z0-9_.-]{0,63}`).
+pub fn is_valid_oracle_kind(value: &str) -> bool {
+    if value.is_empty() || value.len() > MAX_ORACLE_KIND_BYTES as usize {
+        return false;
+    }
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+        return false;
+    }
+    bytes.all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.' | b'-')
+    })
+}
+
+/// Whether `value` is a valid `artifact-digest` (`sha256:<64 lowercase hex>` or
+/// `blake3:<64 lowercase hex>`).
+pub fn is_valid_artifact_digest(value: &str) -> bool {
+    let Some((algorithm, digits)) = value.split_once(':') else {
+        return false;
+    };
+    if !matches!(algorithm, "sha256" | "blake3") {
+        return false;
+    }
+    digits.len() == ARTIFACT_DIGEST_HEX_LEN && mneme_kernel::text::is_lower_hex(digits.as_bytes())
+}
+
+/// Format a [`crate::hashing::ContentDigest`] as canonical `<algorithm>:<64 lowercase hex>`.
+pub fn format_artifact_digest(digest: crate::hashing::ContentDigest) -> String {
+    format!("{}:{}", digest.algorithm().symbol(), digest.to_hex())
+}
+
 /// A schema-declared field type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldType {
@@ -278,6 +471,8 @@ pub enum FieldType {
     CoordinateFrame,
     /// The stroke ids an ink source declares, by page and layer.
     InkInventory,
+    /// Typed Preserves `<reproducibility-receipt { ... }>` record (schema version 7).
+    ReproducibilityReceipt,
 }
 
 /// One declared payload field.
@@ -636,6 +831,35 @@ impl RecordSchema {
         schema
     }
 
+    /// The production version 7 schema introduced by `add-oracle-verdicts`.
+    ///
+    /// It preserves versions 1-6 and adds the first-class typed `oracle-verdict`
+    /// record kind with explicit `oracle-kind`, `artifact-digest`, `outcome`,
+    /// `hypothesis`, optional `boundary-conditions`, `artifact-sources`,
+    /// optional `receipt`, and lifecycle `status`.
+    pub fn oracle_verdicts_v7() -> Self {
+        let mut schema = RecordSchema::derived_v6();
+        schema.version = ORACLE_VERDICT_SCHEMA_VERSION;
+        schema.kinds.push(KindSchema::new(
+            RecordKind::OracleVerdict,
+            vec![
+                required("oracle-kind", FieldType::Symbol),
+                required("artifact-digest", FieldType::Text),
+                required("outcome", FieldType::Symbol),
+                required("hypothesis", reference(None)),
+                optional("boundary-conditions", FieldType::Text),
+                required(
+                    "artifact-sources",
+                    reference_set(Some(RecordKind::SourceRevision)),
+                ),
+                optional("receipt", FieldType::ReproducibilityReceipt),
+                required("status", FieldType::Symbol),
+            ],
+            ExtensionPolicy::Retain,
+        ));
+        schema
+    }
+
     /// A synthetic version 2 schema used only by migration fixtures.
     ///
     /// It adds one required `extraction` field to assertions. It is not a
@@ -826,7 +1050,7 @@ impl SchemaRegistry {
         registry
     }
 
-    /// The production registry through derived-acquisition schema version 6.
+    /// The production registry through oracle-verdict schema version 7.
     pub fn production() -> Self {
         let mut registry = SchemaRegistry::v1();
         registry.register(RecordSchema::evidence_v2());
@@ -834,6 +1058,7 @@ impl SchemaRegistry {
         registry.register(RecordSchema::comments_v4());
         registry.register(RecordSchema::media_v5());
         registry.register(RecordSchema::derived_v6());
+        registry.register(RecordSchema::oracle_verdicts_v7());
         registry
     }
 
@@ -959,6 +1184,17 @@ pub fn validate_field(
             parsed(crate::lineage::CoordinateFrame::from_value, value, path)
         }
         FieldType::InkInventory => parsed(crate::lineage::InkInventory::from_value, value, path),
+        FieldType::ReproducibilityReceipt => validate_reproducibility_receipt_field(value, path),
+    }
+}
+
+fn validate_reproducibility_receipt_field(
+    value: &crate::typed::Value,
+    path: &crate::problem::Path,
+) -> Vec<crate::problem::Diagnostic> {
+    match crate::attestation::ReproducibilityReceipt::from_value(value) {
+        Ok(_) => Vec::new(),
+        Err(message) => vec![domain_error(path, &message)],
     }
 }
 
@@ -1264,6 +1500,7 @@ pub fn validate_domain(
         RecordKind::SourceRevision => validate_source_domain(payload, path),
         RecordKind::RecognitionRun => validate_recognition_run_domain(payload, path),
         RecordKind::RecognitionSegment => validate_recognition_segment_domain(payload, path),
+        RecordKind::OracleVerdict => validate_oracle_verdict_domain(payload, path),
         _ => Vec::new(),
     }
 }
@@ -1633,6 +1870,54 @@ fn validate_recognition_segment_domain(
     diagnostics
 }
 
+fn validate_oracle_verdict_domain(
+    payload: &std::collections::BTreeMap<crate::typed::Symbol, crate::typed::Value>,
+    path: &crate::problem::Path,
+) -> Vec<crate::problem::Diagnostic> {
+    let mut diagnostics = Vec::with_capacity(5);
+    if let Some(value) = payload.get(&crate::typed::Symbol::from("oracle-kind"))
+        && value
+            .as_symbol()
+            .is_none_or(|symbol| !is_valid_oracle_kind(symbol.as_str()))
+    {
+        diagnostics.push(domain_error(
+            &path.field("oracle-kind"),
+            "oracle-kind must be a symbol matching [a-z0-9][a-z0-9_.-]{0,63}",
+        ));
+    }
+    if let Some(value) = payload.get(&crate::typed::Symbol::from("artifact-digest"))
+        && value
+            .as_string()
+            .is_none_or(|text| !is_valid_artifact_digest(text))
+    {
+        diagnostics.push(domain_error(
+            &path.field("artifact-digest"),
+            "artifact-digest must be sha256:<64 lowercase hex> or blake3:<64 lowercase hex>",
+        ));
+    }
+    if let Some(value) = payload.get(&crate::typed::Symbol::from("outcome"))
+        && let Err(diagnostic) = OracleVerdictOutcome::from_value(value, &path.field("outcome"))
+    {
+        diagnostics.push(diagnostic);
+    }
+    if let Some(value) = payload.get(&crate::typed::Symbol::from("status"))
+        && let Err(diagnostic) = OracleVerdictStatus::from_value(value, &path.field("status"))
+    {
+        diagnostics.push(diagnostic);
+    }
+    if let Some(value) = payload.get(&crate::typed::Symbol::from("boundary-conditions"))
+        && value
+            .as_string()
+            .is_none_or(|text| text.len() > MAX_BOUNDARY_CONDITIONS_BYTES as usize)
+    {
+        diagnostics.push(domain_error(
+            &path.field("boundary-conditions"),
+            "boundary-conditions must be text of at most 16384 bytes",
+        ));
+    }
+    diagnostics
+}
+
 fn domain_error(path: &crate::problem::Path, message: &str) -> crate::problem::Diagnostic {
     crate::problem::Diagnostic::new(
         crate::problem::Stage::Domain,
@@ -1657,6 +1942,7 @@ mod tests {
             RecordKind::Comment,
             RecordKind::RecognitionRun,
             RecordKind::RecognitionSegment,
+            RecordKind::OracleVerdict,
         ];
         for kind in RecordKind::ALL
             .into_iter()
@@ -1698,9 +1984,10 @@ mod tests {
     }
 
     #[test]
-    fn production_registry_preserves_prior_versions_and_adds_media_v5_and_derived_v6() {
+    fn production_registry_preserves_prior_versions_and_adds_media_v5_derived_v6_and_oracle_verdicts_v7()
+     {
         let registry = SchemaRegistry::production();
-        assert_eq!(registry.supported_versions(), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(registry.supported_versions(), vec![1, 2, 3, 4, 5, 6, 7]);
         assert!(
             registry
                 .schema(1)
@@ -1787,6 +2074,39 @@ mod tests {
                 .and_then(|schema| schema.kind(RecordKind::DocumentAnchor))
                 .is_some()
         );
+        assert!(
+            registry
+                .schema(6)
+                .and_then(|schema| schema.kind(RecordKind::OracleVerdict))
+                .is_none()
+        );
+        let verdict = registry
+            .schema(7)
+            .and_then(|schema| schema.kind(RecordKind::OracleVerdict))
+            .expect("oracle-verdict v7");
+        assert!(verdict.field("oracle-kind").expect("oracle-kind").required);
+        assert!(
+            verdict
+                .field("artifact-digest")
+                .expect("artifact-digest")
+                .required
+        );
+        assert!(verdict.field("outcome").expect("outcome").required);
+        assert!(verdict.field("hypothesis").expect("hypothesis").required);
+        assert!(
+            !verdict
+                .field("boundary-conditions")
+                .expect("boundary-conditions")
+                .required
+        );
+        assert!(
+            verdict
+                .field("artifact-sources")
+                .expect("artifact-sources")
+                .required
+        );
+        assert!(!verdict.field("receipt").expect("receipt").required);
+        assert!(verdict.field("status").expect("status").required);
     }
 
     #[test]
@@ -1983,7 +2303,7 @@ mod tests {
         );
         // Nothing is later than the newest registered schema.
         assert_eq!(
-            registry.later_field(RecordKind::Document, "includes", 6),
+            registry.later_field(RecordKind::Document, "includes", 7),
             None
         );
     }

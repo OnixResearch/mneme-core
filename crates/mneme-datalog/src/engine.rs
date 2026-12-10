@@ -1053,6 +1053,14 @@ impl LoadVaultContext<'_> {
         self.all_views.iter().any(|view| view.record(id).is_ok())
     }
 
+    fn has_live_record(&self, id: mneme_core::RecordId) -> bool {
+        self.all_views.iter().any(|view| {
+            view.record(id)
+                .ok()
+                .is_some_and(|record| !is_suppressed(view, record))
+        })
+    }
+
     fn has_live_entity(&self, id: mneme_core::RecordId, scope: &mneme_core::ScopeId) -> bool {
         self.all_views.iter().any(|view| {
             view.record(id).ok().is_some_and(|record| {
@@ -1153,6 +1161,9 @@ fn load_record_facts(
                 );
             }
         }
+        mneme_core::RecordKind::OracleVerdict => {
+            load_oracle_verdict_fact(ctx, record, evaluation);
+        }
         mneme_core::RecordKind::Checkpoint
         | mneme_core::RecordKind::Proposal
         | mneme_core::RecordKind::Decision
@@ -1163,6 +1174,79 @@ fn load_record_facts(
         | mneme_core::RecordKind::RecognitionRun
         | mneme_core::RecordKind::RecognitionSegment => {}
     }
+}
+
+fn load_oracle_verdict_fact(
+    ctx: &LoadVaultContext<'_>,
+    record: &mneme_core::RecordEnvelope,
+    evaluation: &mut Evaluation<'_>,
+) {
+    assert_eq!(record.kind, mneme_core::RecordKind::OracleVerdict);
+    if is_suppressed(ctx.view, record) {
+        return;
+    }
+    let epistemic = crate::provenance::record_epistemic_status(record);
+    if !epistemic.is_active() {
+        return;
+    }
+    let Ok(payload) = mneme_core::OracleVerdictPayload::from_envelope(record) else {
+        return;
+    };
+    let Some(hypothesis) = payload.hypothesis.target() else {
+        return;
+    };
+    if !ctx.has_live_record(hypothesis) {
+        return;
+    }
+    let mut sources = std::collections::BTreeSet::new();
+    for source_ref in &payload.artifact_sources {
+        let Some(source_id) = source_ref.target() else {
+            return;
+        };
+        if !ctx.has_live_record(source_id) {
+            return;
+        }
+        if let mneme_core::Reference::Pinned {
+            target, revision, ..
+        } = source_ref
+        {
+            let is_revision_suppressed = ctx
+                .view
+                .suppression_for_revision(*target, *revision)
+                .is_some_and(|s| {
+                    matches!(
+                        s.mode,
+                        mneme_store::SuppressionMode::Withdrawn
+                            | mneme_store::SuppressionMode::Forgotten
+                    )
+                });
+            if is_revision_suppressed {
+                return;
+            }
+            sources.insert((*target, *revision));
+        }
+    }
+    let Some(terms) = crate::verdict::extract_terms(record) else {
+        return;
+    };
+    add_canonical_pair(
+        ctx,
+        evaluation,
+        PredicatePair {
+            base: "verdict",
+            vault: "vault_verdict",
+        },
+        terms,
+        CanonicalRow {
+            record,
+            sources,
+            availability: None,
+            validity: crate::FactValidity::always(),
+            epistemic,
+            vault_alias: ctx.alias,
+            vault_revision: ctx.served_revision,
+        },
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -4158,6 +4242,7 @@ pub(crate) fn record_dependencies(
         mneme_core::RecordKind::Assertion => collect_assertion_deps(record, &mut deps),
         mneme_core::RecordKind::Derivation => collect_derivation_deps(record, &mut deps),
         mneme_core::RecordKind::Entity => collect_playbook_deps(record, &mut deps),
+        mneme_core::RecordKind::OracleVerdict => collect_oracle_verdict_deps(record, &mut deps),
         mneme_core::RecordKind::SourceRevision
         | mneme_core::RecordKind::Episode
         | mneme_core::RecordKind::Checkpoint
@@ -4173,6 +4258,22 @@ pub(crate) fn record_dependencies(
     debug_assert!(deps.len() < usize::MAX);
     debug_assert!(record.schema_version > 0);
     deps
+}
+
+fn collect_oracle_verdict_deps(
+    record: &mneme_core::RecordEnvelope,
+    deps: &mut Vec<mneme_core::RecordId>,
+) {
+    if let Ok(payload) = mneme_core::OracleVerdictPayload::from_envelope(record) {
+        if let Some(hypothesis) = payload.hypothesis.target() {
+            deps.push(hypothesis);
+        }
+        for source in &payload.artifact_sources {
+            if let Some(target) = source.target() {
+                deps.push(target);
+            }
+        }
+    }
 }
 
 fn collect_relation_deps(

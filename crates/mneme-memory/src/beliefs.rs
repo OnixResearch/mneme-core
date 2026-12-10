@@ -395,11 +395,20 @@ impl View {
         &self,
         record: &mneme_core::RecordEnvelope,
     ) -> Option<&mneme_store::RetentionSuppression> {
+        self.suppression_for_revision(record.record_id, record.revision_id)
+    }
+
+    /// The current suppression for a specific `(record, revision)` pair, if any.
+    pub fn suppression_for_revision(
+        &self,
+        target: mneme_core::RecordId,
+        revision: mneme_core::RevisionId,
+    ) -> Option<&mneme_store::RetentionSuppression> {
         self.suppressions.iter().find(|suppression| {
-            suppression.target == record.record_id
+            suppression.target == target
                 && suppression
                     .revision
-                    .is_none_or(|revision| revision == record.revision_id)
+                    .is_none_or(|suppressed_rev| suppressed_rev == revision)
         })
     }
 
@@ -489,6 +498,30 @@ impl View {
             })
             .filter_map(|record| crate::model::RecognitionSegmentView::parse(record.clone()).ok())
             .filter(|segment| segment.text_source == mneme_core::SourcePin::new(source, revision))
+            .collect()
+    }
+
+    /// Parse one typed `oracle-verdict` record.
+    pub fn oracle_verdict(
+        &self,
+        record: mneme_core::RecordId,
+    ) -> crate::failure::Result<crate::model::OracleVerdictView> {
+        crate::model::OracleVerdictView::parse(self.envelope(record)?.clone())
+    }
+
+    /// Current, unsuppressed typed `oracle-verdict` records in `scope`.
+    pub fn oracle_verdicts(
+        &self,
+        scope: &mneme_core::ScopeId,
+    ) -> Vec<crate::model::OracleVerdictView> {
+        self.records
+            .values()
+            .filter(|record| {
+                record.kind == mneme_core::RecordKind::OracleVerdict
+                    && &record.scope == scope
+                    && self.suppression_for(record).is_none()
+            })
+            .filter_map(|record| crate::model::OracleVerdictView::parse(record.clone()).ok())
             .collect()
     }
 

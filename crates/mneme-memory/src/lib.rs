@@ -23,6 +23,7 @@ pub mod failure;
 #[path = "authenticated/import.rs"]
 mod inbound;
 pub mod model;
+pub mod oracle;
 pub mod playbook;
 #[path = "scopepolicy.rs"]
 pub mod scope_policy;
@@ -57,9 +58,10 @@ pub use inbound::{
 pub use mneme_core::Origin;
 pub use model::{
     AssertionView, ClaimType, CommentView, DecisionKind, DecisionView, DerivationView, EpisodeType,
-    EpisodeView, EvidenceView, RecognitionRunView, RecognitionSegmentView, SourceAvailability,
-    SourceView, Stance, SupportRelation,
+    EpisodeView, EvidenceView, OracleVerdictView, RecognitionRunView, RecognitionSegmentView,
+    SourceAvailability, SourceView, Stance, SupportRelation,
 };
+pub use oracle::{OracleVerdictOptions, build_oracle_verdict, build_oracle_verdict_revision};
 pub use playbook::{
     InvalidationReason, MAX_PLAYBOOK_DEPENDENCIES, MAX_PLAYBOOK_OUTCOMES,
     MAX_PLAYBOOK_PRECONDITION_BYTES, MAX_PLAYBOOK_PRECONDITIONS, MAX_PLAYBOOK_STEP_BYTES,

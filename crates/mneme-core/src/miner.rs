@@ -423,6 +423,7 @@ pub const fn is_allowed_kind(kind: crate::fields::RecordKind) -> bool {
             | crate::fields::RecordKind::Proposal
             | crate::fields::RecordKind::DocumentBinding
             | crate::fields::RecordKind::DocumentAnchor
+            | crate::fields::RecordKind::OracleVerdict
     )
 }
 
@@ -507,6 +508,20 @@ fn check_non_promoted_lifecycle(
                 crate::problem::ErrorCode::UnexpectedFieldKind,
                 path.field("payload").field("status"),
                 "mined proposal records must have status `proposed`",
+            ));
+        }
+    }
+    if envelope.kind == crate::fields::RecordKind::OracleVerdict {
+        let status = envelope
+            .payload
+            .get("status")
+            .and_then(crate::typed::Value::as_symbol)
+            .map(crate::typed::Symbol::as_str);
+        if status != Some("proposed") {
+            diagnostics.push(domain_diag(
+                crate::problem::ErrorCode::UnexpectedFieldKind,
+                path.field("payload").field("status"),
+                "mined oracle-verdict records must have status `proposed`",
             ));
         }
     }

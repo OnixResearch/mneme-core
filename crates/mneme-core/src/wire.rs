@@ -343,6 +343,17 @@ impl RecordEnvelope {
             .and_then(|symbol| crate::fields::Lifecycle::parse(symbol.as_str()))
     }
 
+    /// The oracle-verdict lifecycle status, when this is a typed oracle-verdict carrying one.
+    pub fn oracle_verdict_status(&self) -> Option<crate::fields::OracleVerdictStatus> {
+        if self.kind != crate::fields::RecordKind::OracleVerdict {
+            return None;
+        }
+        self.payload
+            .get("status")
+            .and_then(crate::typed::Value::as_symbol)
+            .and_then(|symbol| crate::fields::OracleVerdictStatus::parse(symbol.as_str()))
+    }
+
     /// Digest of the complete envelope, including identity and provenance.
     pub fn full_digest(&self) -> crate::hashing::ContentDigest {
         self.full_digest_with(crate::hashing::HashAlgorithm::default())
@@ -386,7 +397,11 @@ fn envelope_record<'a>(
     if record.label() != &crate::typed::Value::symbol(RECORD_LABEL) {
         return Err(vec![expected_record_error()]);
     }
-    let Some(declared) = record.fields().first().and_then(crate::typed::Value::as_u64) else {
+    let Some(declared) = record
+        .fields()
+        .first()
+        .and_then(crate::typed::Value::as_u64)
+    else {
         let message = "schema version must be a non-negative integer";
         return Err(vec![schema_version_error(message)]);
     };
