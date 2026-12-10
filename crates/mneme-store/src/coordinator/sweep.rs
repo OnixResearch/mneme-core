@@ -777,6 +777,14 @@ impl super::Workspace {
                 &participant,
             );
         }
+        if participant.storage_role == LEXICAL_INDEX_STORAGE_ROLE {
+            return self.purge_and_audit_lexical_index_store(
+                operation_id,
+                location_id,
+                locator,
+                &participant,
+            );
+        }
         if !matches!(
             participant.storage_role.as_str(),
             "document-keyed-files" | "document-session-files"
@@ -1007,6 +1015,236 @@ impl super::Workspace {
             ),
         };
         self.record_location_state(operation_id, location_id, state, detail)
+    }
+
+    fn purge_and_audit_lexical_index_store(
+        &self,
+        operation_id: &str,
+        location_id: &str,
+        locator: &str,
+        participant: &crate::lifecycle::RetentionParticipant,
+    ) -> crate::error::Result<()> {
+        let Some(_participant_hash) = parse_lexical_index_participant_hash(&participant.name)
+        else {
+            return self.record_location_state(
+                operation_id,
+                location_id,
+                crate::lifecycle::RetentionLocationState::Unavailable,
+                Some("unverified-location-kind"),
+            );
+        };
+        let _sweep = match self.exclusive_sweep_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return self.record_location_state(
+                    operation_id,
+                    location_id,
+                    crate::lifecycle::RetentionLocationState::Unavailable,
+                    Some("participant-purge-lock-unavailable"),
+                );
+            }
+        };
+        let participants = self.retention_participants()?;
+        let current_generation = self.eligibility_generation()?;
+        let mut registered_hashes = std::collections::BTreeMap::new();
+        for candidate in &participants {
+            if candidate.storage_role != LEXICAL_INDEX_STORAGE_ROLE
+                || candidate.inventory_locator != locator
+            {
+                continue;
+            }
+            if let Some(scope_hash) = parse_lexical_index_participant_hash(&candidate.name) {
+                let is_current = self
+                    .projection(&candidate.name)?
+                    .is_some_and(|proj| proj.eligibility_generation == current_generation);
+                registered_hashes.insert(scope_hash.to_owned(), is_current);
+            }
+        }
+        let Some(targeted_files) = self.targeted_participant_locators(operation_id)? else {
+            return self.record_location_state(
+                operation_id,
+                location_id,
+                crate::lifecycle::RetentionLocationState::Unavailable,
+                Some("participant-inventory-bound-exceeded"),
+            );
+        };
+        let is_purged = self.purge_stale_lexical_index_artifacts(
+            locator,
+            &registered_hashes,
+            &targeted_files,
+        )?;
+        let audit_result = if is_purged {
+            audit_lexical_index_participant(
+                &self.root,
+                locator,
+                &participants,
+                &registered_hashes,
+                &targeted_files,
+            )
+        } else {
+            Err("participant-inventory-incomplete")
+        };
+        let (state, detail) = match audit_result {
+            Ok(()) => (crate::lifecycle::RetentionLocationState::Absent, None),
+            Err("participant-files-remain") => (
+                crate::lifecycle::RetentionLocationState::Unavailable,
+                Some("participant-files-remain"),
+            ),
+            Err("participant-inventory-bound-exceeded") => (
+                crate::lifecycle::RetentionLocationState::Unavailable,
+                Some("participant-inventory-bound-exceeded"),
+            ),
+            Err(_) => (
+                crate::lifecycle::RetentionLocationState::Unavailable,
+                Some("participant-inventory-incomplete"),
+            ),
+        };
+        self.record_location_state(operation_id, location_id, state, detail)
+    }
+
+    fn purge_stale_lexical_index_artifacts(
+        &self,
+        locator: &str,
+        registered_hashes: &std::collections::BTreeMap<String, bool>,
+        targeted_files: &std::collections::BTreeSet<String>,
+    ) -> crate::error::Result<bool> {
+        let Ok(relative) = crate::payload::validate_relative_path(locator) else {
+            return Ok(false);
+        };
+        let Ok(canonical_root) = self.root.canonicalize() else {
+            return Ok(false);
+        };
+        let Ok(Some(base)) = safe_inventory_directory(&canonical_root, &relative) else {
+            return Ok(true);
+        };
+        let base_str = locator.trim_end_matches('/');
+        let Ok(entries) = std::fs::read_dir(&base) else {
+            return Ok(false);
+        };
+        let mut to_purge_files = Vec::new();
+        let mut to_remove_dirs = Vec::new();
+        let mut visited = 0_usize;
+        for entry in entries {
+            visited = visited.saturating_add(1);
+            if visited > MAX_PARTICIPANT_INVENTORY_ENTRIES {
+                return Ok(false);
+            }
+            let Ok(entry) = entry else {
+                return Ok(false);
+            };
+            let Ok(scope_hash) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !is_lower_hex_hash(&scope_hash) {
+                continue;
+            }
+            let Ok(scope_meta) = std::fs::symlink_metadata(entry.path()) else {
+                return Ok(false);
+            };
+            if scope_meta.file_type().is_symlink() || !scope_meta.is_dir() {
+                continue;
+            }
+            let is_current = registered_hashes.get(&scope_hash).copied().unwrap_or(false);
+            let scope_prefix = format!("{base_str}/{scope_hash}/");
+            let has_targeted = targeted_files
+                .iter()
+                .any(|path| path.starts_with(&scope_prefix));
+            if is_current && !has_targeted {
+                continue;
+            }
+            let Ok(scope_entries) = std::fs::read_dir(entry.path()) else {
+                return Ok(false);
+            };
+            for child in scope_entries {
+                visited = visited.saturating_add(1);
+                if visited > MAX_PARTICIPANT_INVENTORY_ENTRIES {
+                    return Ok(false);
+                }
+                let Ok(child) = child else {
+                    return Ok(false);
+                };
+                let Ok(child_name) = child.file_name().into_string() else {
+                    continue;
+                };
+                let Ok(child_meta) = std::fs::symlink_metadata(child.path()) else {
+                    return Ok(false);
+                };
+                if child_meta.file_type().is_symlink() {
+                    continue;
+                }
+                if child_name == "lexical" && child_meta.is_dir() {
+                    let Ok(seg_entries) = std::fs::read_dir(child.path()) else {
+                        return Ok(false);
+                    };
+                    for seg in seg_entries {
+                        visited = visited.saturating_add(1);
+                        if visited > MAX_PARTICIPANT_INVENTORY_ENTRIES {
+                            return Ok(false);
+                        }
+                        let Ok(seg) = seg else {
+                            return Ok(false);
+                        };
+                        let Ok(seg_name) = seg.file_name().into_string() else {
+                            continue;
+                        };
+                        let Ok(seg_meta) = std::fs::symlink_metadata(seg.path()) else {
+                            return Ok(false);
+                        };
+                        if !seg_meta.file_type().is_symlink()
+                            && seg_meta.is_file()
+                            && is_lexical_segment_artifact(&seg_name)
+                        {
+                            to_purge_files
+                                .push(format!("{base_str}/{scope_hash}/lexical/{seg_name}"));
+                        }
+                    }
+                    to_remove_dirs.push(child.path());
+                } else if child_meta.is_file() && is_lexical_index_root_artifact(&child_name) {
+                    to_purge_files.push(format!("{base_str}/{scope_hash}/{child_name}"));
+                }
+            }
+            to_remove_dirs.push(entry.path());
+        }
+        let mut is_complete = true;
+        for rel_path in to_purge_files {
+            crate::injectors::check(
+                self.faults.as_ref(),
+                crate::injectors::FaultPoint::BeforeRetentionPurge,
+            )?;
+            let mut guard = match crate::payload::quarantine_workspace_file(&self.root, &rel_path) {
+                Ok(guard) => guard,
+                Err(crate::error::Failure::InjectedFault(point)) => {
+                    return Err(crate::error::Failure::InjectedFault(point));
+                }
+                Err(_) => {
+                    is_complete = false;
+                    continue;
+                }
+            };
+            let decision = match participant_file_decision(&guard, None) {
+                Ok(decision) => decision,
+                Err(crate::error::Failure::InjectedFault(point)) => {
+                    return Err(crate::error::Failure::InjectedFault(point));
+                }
+                Err(_) => {
+                    drop(guard);
+                    is_complete = false;
+                    continue;
+                }
+            };
+            match self.purge_decided_working(&mut guard, decision) {
+                Ok((_, state, _)) if state.is_terminal() => {}
+                Ok(_) => is_complete = false,
+                Err(crate::error::Failure::InjectedFault(point)) => {
+                    return Err(crate::error::Failure::InjectedFault(point));
+                }
+                Err(_) => is_complete = false,
+            }
+        }
+        for dir_path in to_remove_dirs {
+            let _ = std::fs::remove_dir(&dir_path);
+        }
+        Ok(is_complete)
     }
 
     fn targeted_participant_locators(
@@ -1888,8 +2126,10 @@ fn participant_file_decision(
 
 const MAX_PARTICIPANT_INVENTORY_ENTRIES: usize = 100_000;
 const MAX_PARTICIPANT_INVENTORY_FILE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_VECTOR_SHARD_INVENTORY_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_VECTOR_SHARD_INVENTORY_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_LEXICAL_INDEX_INVENTORY_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const VECTOR_SHARD_STORAGE_ROLE: &str = "vector-shard-projection";
+const LEXICAL_INDEX_STORAGE_ROLE: &str = "lexical-recall-index-projection";
 const VECTOR_SHARD_HASH_HEX_LEN: usize = 64;
 
 struct ParticipantAuditRequest<'a> {
@@ -2371,6 +2611,132 @@ fn audit_vector_shard_participant(
 fn parse_vector_shard_participant_hash(name: &str) -> Option<&str> {
     let hash = name.strip_prefix("vector-shard:")?;
     is_lower_hex_hash(hash).then_some(hash)
+}
+
+fn parse_lexical_index_participant_hash(name: &str) -> Option<&str> {
+    let hash = name.strip_prefix("lexical-recall:")?;
+    is_lower_hex_hash(hash).then_some(hash)
+}
+
+fn is_lexical_index_root_artifact(name: &str) -> bool {
+    matches!(name, "meta.bin" | "tombstone.bin")
+        || (name.starts_with('.') && name.contains(".tmp."))
+}
+
+fn is_lexical_segment_artifact(name: &str) -> bool {
+    if let Some(stem) = name.strip_prefix("seg-").and_then(|s| s.strip_suffix(".bin")) {
+        return !stem.is_empty() && stem.bytes().all(|byte| byte.is_ascii_digit());
+    }
+    name.starts_with('.') && name.contains(".tmp.")
+}
+
+fn audit_lexical_index_participant(
+    workspace_root: &std::path::Path,
+    locator: &str,
+    participants: &[crate::lifecycle::RetentionParticipant],
+    registered_hashes: &std::collections::BTreeMap<String, bool>,
+    targeted_files: &std::collections::BTreeSet<String>,
+) -> std::result::Result<(), &'static str> {
+    let relative = crate::payload::validate_relative_path(locator)
+        .map_err(|_| "participant-inventory-incomplete")?;
+    let canonical_root = workspace_root
+        .canonicalize()
+        .map_err(|_| "participant-inventory-incomplete")?;
+    let parent_relative = relative
+        .parent()
+        .ok_or("participant-inventory-incomplete")?;
+    let Some(parent) = safe_inventory_directory(&canonical_root, parent_relative)? else {
+        return Ok(());
+    };
+    let mut visited = 0_usize;
+    audit_registered_participant_siblings(&parent, parent_relative, participants, &mut visited)?;
+    let Some(base) = safe_inventory_directory(&canonical_root, &relative)? else {
+        return Ok(());
+    };
+    let base_str = locator.trim_end_matches('/');
+    let mut has_stale_or_targeted_remains = false;
+    for entry in std::fs::read_dir(&base).map_err(|_| "participant-inventory-incomplete")? {
+        charge_participant_entry(&mut visited)?;
+        let entry = entry.map_err(|_| "participant-inventory-incomplete")?;
+        let scope_hash = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "participant-inventory-incomplete")?;
+        if !is_lower_hex_hash(&scope_hash) {
+            return Err("participant-inventory-incomplete");
+        }
+        let Some(&is_current_generation) = registered_hashes.get(&scope_hash) else {
+            return Err("participant-inventory-incomplete");
+        };
+        let scope_meta = std::fs::symlink_metadata(entry.path())
+            .map_err(|_| "participant-inventory-incomplete")?;
+        if scope_meta.file_type().is_symlink() || !scope_meta.is_dir() {
+            return Err("participant-inventory-incomplete");
+        }
+        if !is_current_generation {
+            has_stale_or_targeted_remains = true;
+        }
+        for child in
+            std::fs::read_dir(entry.path()).map_err(|_| "participant-inventory-incomplete")?
+        {
+            charge_participant_entry(&mut visited)?;
+            let child = child.map_err(|_| "participant-inventory-incomplete")?;
+            let child_name = child
+                .file_name()
+                .into_string()
+                .map_err(|_| "participant-inventory-incomplete")?;
+            let child_meta = std::fs::symlink_metadata(child.path())
+                .map_err(|_| "participant-inventory-incomplete")?;
+            if child_meta.file_type().is_symlink() {
+                return Err("participant-inventory-incomplete");
+            }
+            if child_name == "lexical" && child_meta.is_dir() {
+                for seg in std::fs::read_dir(child.path())
+                    .map_err(|_| "participant-inventory-incomplete")?
+                {
+                    charge_participant_entry(&mut visited)?;
+                    let seg = seg.map_err(|_| "participant-inventory-incomplete")?;
+                    let seg_name = seg
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| "participant-inventory-incomplete")?;
+                    if !is_lexical_segment_artifact(&seg_name) || seg_name.starts_with('.') {
+                        return Err("participant-inventory-incomplete");
+                    }
+                    let seg_meta = std::fs::symlink_metadata(seg.path())
+                        .map_err(|_| "participant-inventory-incomplete")?;
+                    if seg_meta.file_type().is_symlink()
+                        || !seg_meta.is_file()
+                        || seg_meta.len() > MAX_LEXICAL_INDEX_INVENTORY_FILE_BYTES
+                    {
+                        return Err("participant-inventory-incomplete");
+                    }
+                    std::fs::File::open(seg.path())
+                        .map_err(|_| "participant-inventory-incomplete")?;
+                    let rel_path = format!("{base_str}/{scope_hash}/lexical/{seg_name}");
+                    if !is_current_generation || targeted_files.contains(&rel_path) {
+                        has_stale_or_targeted_remains = true;
+                    }
+                }
+            } else if matches!(child_name.as_str(), "meta.bin" | "tombstone.bin")
+                && child_meta.is_file()
+                && child_meta.len() <= MAX_LEXICAL_INDEX_INVENTORY_FILE_BYTES
+            {
+                std::fs::File::open(child.path())
+                    .map_err(|_| "participant-inventory-incomplete")?;
+                let rel_path = format!("{base_str}/{scope_hash}/{child_name}");
+                if !is_current_generation || targeted_files.contains(&rel_path) {
+                    has_stale_or_targeted_remains = true;
+                }
+            } else {
+                return Err("participant-inventory-incomplete");
+            }
+        }
+    }
+    if has_stale_or_targeted_remains {
+        return Err("participant-files-remain");
+    }
+    Ok(())
 }
 
 fn parse_vector_shard_filename(name: &str) -> Option<&str> {

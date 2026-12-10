@@ -2069,6 +2069,29 @@ fn add_participant_file_locations(
                     participant.inventory_locator.clone(),
                 ));
             }
+            "lexical-recall-index-projection" => {
+                let base = participant.inventory_locator.trim_end_matches('/');
+                if let Some(scope_hash) = parse_lexical_index_participant_hash(&participant.name) {
+                    for (artifact_locator, rel_suffix) in
+                        collect_lexical_index_artifacts(workspace.root(), base, scope_hash)
+                    {
+                        if mneme_kernel::text::is_canonical_relative_path(
+                            artifact_locator.as_bytes(),
+                        ) {
+                            push_location(
+                                plan,
+                                format!("participant-file:{}:{rel_suffix}", participant.name),
+                                "participant-file",
+                                artifact_locator,
+                            );
+                        }
+                    }
+                }
+                participant_audits.push((
+                    format!("participant:{}", participant.name),
+                    participant.inventory_locator.clone(),
+                ));
+            }
             _ => participant_audits.push((
                 format!("participant:{}", participant.name),
                 participant.inventory_locator.clone(),
@@ -2087,6 +2110,78 @@ fn parse_vector_shard_participant_hash(name: &str) -> Option<&str> {
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
     is_lower_hex.then_some(hash)
+}
+
+fn parse_lexical_index_participant_hash(name: &str) -> Option<&str> {
+    let hash = name.strip_prefix("lexical-recall:")?;
+    let is_lower_hex = hash.len() == VECTOR_SHARD_HASH_HEX_LEN
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    is_lower_hex.then_some(hash)
+}
+
+fn collect_lexical_index_artifacts(
+    workspace_root: &std::path::Path,
+    base: &str,
+    scope_hash: &str,
+) -> Vec<(String, String)> {
+    let scope_dir = workspace_root.join(base).join(scope_hash);
+    let Ok(metadata) = std::fs::symlink_metadata(&scope_dir) else {
+        return Vec::new();
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(&scope_dir) else {
+        return Vec::new();
+    };
+    let mut artifacts = Vec::new();
+    let mut visited = 0_usize;
+    for entry in entries {
+        visited = visited.saturating_add(1);
+        if visited > MAX_SESSION_INVENTORY_ENTRIES {
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(entry_meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if entry_meta.file_type().is_symlink() {
+            continue;
+        }
+        if file_name == "lexical" && entry_meta.is_dir() {
+            let Ok(seg_entries) = std::fs::read_dir(entry.path()) else {
+                continue;
+            };
+            for seg in seg_entries {
+                visited = visited.saturating_add(1);
+                if visited > MAX_SESSION_INVENTORY_ENTRIES {
+                    break;
+                }
+                let Ok(seg) = seg else {
+                    continue;
+                };
+                let seg_name = seg.file_name().to_string_lossy().into_owned();
+                let Ok(seg_meta) = std::fs::symlink_metadata(seg.path()) else {
+                    continue;
+                };
+                if !seg_meta.file_type().is_symlink() && seg_meta.is_file() {
+                    artifacts.push((
+                        format!("{base}/{scope_hash}/lexical/{seg_name}"),
+                        format!("lexical/{seg_name}"),
+                    ));
+                }
+            }
+        } else if entry_meta.is_file() {
+            artifacts.push((format!("{base}/{scope_hash}/{file_name}"), file_name));
+        }
+    }
+    artifacts.sort();
+    artifacts
 }
 
 fn collect_vector_shard_temp_artifacts(

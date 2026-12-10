@@ -974,7 +974,7 @@ impl<'w> Service<'w> {
                     crate::lexical_disk::SegmentedBm25fIndex::build(&fence, &inputs)
                 };
                 if options.persist_lexical_index {
-                    let _ = updated.save_to_disk(root);
+                    let _ = updated.save_to_workspace(self.workspace, &fence.scope);
                 }
                 updated
             }
@@ -987,7 +987,7 @@ impl<'w> Service<'w> {
                 let fresh = crate::lexical_disk::SegmentedBm25fIndex::build(&fence, &inputs);
                 if options.persist_lexical_index {
                     // Best-effort persistence: read-only workspaces operate cleanly in-memory.
-                    let _ = fresh.save_to_disk(root);
+                    let _ = fresh.save_to_workspace(self.workspace, &fence.scope);
                 }
                 fresh
             }

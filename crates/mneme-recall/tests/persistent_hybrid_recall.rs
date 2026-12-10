@@ -280,6 +280,14 @@ fn erasure_isolation_forget_and_key_puncture_leave_zero_leaked_stats_or_vectors(
         })
         .expect("forget");
     assert!(outcome.generation > gen0);
+    assert!(
+        outcome.physical_cleanup_complete,
+        "forget MUST physically purge <workspace>/indexes/recall/ and report physical_cleanup_complete = true: {outcome:?}"
+    );
+    assert!(
+        !scope_index_dir(workspace.root(), &sc).exists(),
+        "forget MUST physically unlink stale lexical scope index dir during sweep"
+    );
 
     // Post-forget cold recall MUST purge stale disk lexical index and return zero secret hits.
     let head_after = workspace.current_revision().expect("head after forget");

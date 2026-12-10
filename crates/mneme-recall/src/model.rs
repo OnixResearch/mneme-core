@@ -652,7 +652,7 @@ impl HybridFusionConfig {
 /// Kept separate from [`Request`] so existing callers constructing `Request`
 /// literals remain 100% source-compatible while advanced callers can pass
 /// explicit bitemporal constraints, language hints, and lexical versions.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecallOptions {
     /// Lexical scoring version (`Bm25fV3` by default; `Bm25V2` selectable).
     pub lexical_version: LexicalVersion,
@@ -680,8 +680,26 @@ pub struct RecallOptions {
     /// Optional calibrated hybrid BM25F + dense vector fusion parameters.
     pub hybrid_fusion: Option<HybridFusionConfig>,
     /// Persist the scope-partitioned segmented BM25F index under
-    /// `<workspace>/indexes/recall/<scope-blake3>/` across cold invocations.
+    /// `<workspace>/indexes/recall/<scope-blake3>/` across cold invocations
+    /// (enabled by default; automatically registered with retention sweep).
     pub persist_lexical_index: bool,
+}
+
+impl Default for RecallOptions {
+    fn default() -> Self {
+        Self {
+            lexical_version: LexicalVersion::default(),
+            language_hint: None,
+            temporal_constraint: None,
+            relative_temporal_policy: crate::temporal::RelativeTemporalPolicy::default(),
+            query_budget_bytes: None,
+            chunk_overlap_bytes: None,
+            shard_search: None,
+            reranker: None,
+            hybrid_fusion: None,
+            persist_lexical_index: true,
+        }
+    }
 }
 
 impl RecallOptions {
