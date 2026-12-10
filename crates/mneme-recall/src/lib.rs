@@ -39,11 +39,12 @@ pub use catalytic::{
 pub use engine::{FUSION_POLICY_VERSION, Service, pre_rrf_normalized_score};
 pub use failure::{QueryError, Result};
 pub use lexical_disk::{
-    ImmutableSegment, LEXICAL_DISK_SCHEMA_VERSION, LEXICAL_DISK_STORAGE_ROLE, LexicalDiskError,
-    LexicalDocInput, LexicalFence, LexicalLoadOutcome, LexicalMeta, LexicalSearchHit,
-    MAX_SEGMENTS_BEFORE_COMPACTION, RECALL_INDEX_ROOT_DIR, SegmentManifest, SegmentedBm25fIndex,
-    WAND_BLOCK_SIZE, WandQueryStats, purge_stale_generation_indexes, scope_dir_hash,
-    scope_index_dir, tombstone_and_unlink_scope_index,
+    ImmutableSegment, LEXICAL_DISK_INDEX_VERSION, LEXICAL_DISK_SCHEMA_VERSION,
+    LEXICAL_DISK_STORAGE_ROLE, LexicalDiskError, LexicalDocInput, LexicalFence, LexicalLoadOutcome,
+    LexicalMeta, LexicalSearchHit, MAX_SEGMENTS_BEFORE_COMPACTION, RECALL_INDEX_ROOT_DIR,
+    SegmentManifest, SegmentedBm25fIndex, WAND_BLOCK_SIZE, WandQueryStats, lexical_projection_name,
+    purge_stale_generation_indexes, scope_dir_hash, scope_index_dir,
+    tombstone_and_unlink_scope_index,
 };
 pub use lookup::{
     LEXICAL_INDEX_VERSION, LEXICAL_INDEX_VERSION_V2, VECTOR_INDEX_VERSION, lexical_terms,

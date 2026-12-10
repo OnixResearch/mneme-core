@@ -26,6 +26,9 @@ pub const RECALL_INDEX_ROOT_DIR: &str = "indexes/recall";
 /// Retention participant storage role for persistent lexical recall indexes.
 pub const LEXICAL_DISK_STORAGE_ROLE: &str = "lexical-recall-index-projection";
 
+/// Registered projection index version string for persistent lexical recall indexes.
+pub const LEXICAL_DISK_INDEX_VERSION: &str = "mneme-lexical-bm25f-v1";
+
 /// Maximum immutable segments before bounded automatic compaction merges them.
 pub const MAX_SEGMENTS_BEFORE_COMPACTION: usize = 16;
 
@@ -66,6 +69,8 @@ pub enum LexicalDiskError {
     SizeLimitExceeded { max_bytes: u64 },
     #[error("lexical index I/O error: {0}")]
     Io(String),
+    #[error("lexical index store error: {0}")]
+    Store(#[from] mneme_store::Failure),
 }
 
 /// Custody and identity fence verified fail-closed before any persistent
@@ -978,6 +983,47 @@ impl SegmentedBm25fIndex {
         Ok(())
     }
 
+    /// Persist this index under `<workspace>/indexes/recall/<scope-blake3>/` and
+    /// register its retention participant and projection fence with `workspace`.
+    ///
+    /// On read-only workspaces, participant registration fails before any files
+    /// are written. If projection registration fails after writing files, the
+    /// scope directory is immediately tombstoned and unlinked fail-closed.
+    pub fn save_to_workspace(
+        &self,
+        workspace: &mut mneme_store::Workspace,
+        scope: &mneme_core::ScopeId,
+    ) -> Result<mneme_store::ProjectionState, LexicalDiskError> {
+        let projection_name = lexical_projection_name(scope);
+        workspace.register_retention_participant(mneme_store::RetentionParticipant {
+            name: projection_name.clone(),
+            storage_role: LEXICAL_DISK_STORAGE_ROLE.to_owned(),
+            supports_invalidation: true,
+            supports_purge: true,
+            checks_generation: true,
+            inventory_locator: RECALL_INDEX_ROOT_DIR.to_owned(),
+        })?;
+
+        self.save_to_disk(workspace.root())?;
+
+        let registration = mneme_store::ProjectionRegistration {
+            name: projection_name,
+            revision: self.meta.revision,
+            eligibility_generation: self.meta.eligibility_generation,
+            schema_version: self.meta.schema_version,
+            rule_version: self.meta.analyzer_version.clone(),
+            index_version: LEXICAL_DISK_INDEX_VERSION.to_owned(),
+            scope: scope.to_string(),
+        };
+        match workspace.register_projection(registration) {
+            Ok(state) => Ok(state),
+            Err(error) => {
+                let _ = tombstone_and_unlink_scope_index(workspace.root(), scope);
+                Err(LexicalDiskError::Store(error))
+            }
+        }
+    }
+
     /// Load and strictly verify one scope's persistent lexical index under `fence`.
     ///
     /// On ANY mismatch in `eligibility_generation`, `key_tree_stamp`, `scope`,
@@ -1060,6 +1106,11 @@ pub fn scope_index_dir(
 /// Canonical 64-character lowercase hex BLAKE3 hash of `scope`.
 pub fn scope_dir_hash(scope: &mneme_core::ScopeId) -> String {
     scope_dir_hash_str(&scope.to_string())
+}
+
+/// Registered retention participant & projection name for one scope's lexical index.
+pub fn lexical_projection_name(scope: &mneme_core::ScopeId) -> String {
+    format!("lexical-recall:{}", scope_dir_hash(scope))
 }
 
 fn scope_dir_hash_str(scope: &str) -> String {
