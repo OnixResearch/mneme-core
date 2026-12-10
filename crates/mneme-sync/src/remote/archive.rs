@@ -45,6 +45,7 @@ pub struct ArchivePushRequest<'a> {
 pub struct ArchivePushReport {
     pub manifest_key: String,
     pub manifest: super::SignedRemoteManifest,
+    pub already_present: bool,
     pub blobs_uploaded: u64,
     pub blobs_deduplicated: u64,
     pub total_encoded_bytes: u64,
@@ -220,15 +221,52 @@ pub async fn push_workspace_archive(
     };
     manifest.sign(request.signing_key)?;
     let manifest_key = manifest.object_key()?;
-    remote.put_manifest(&manifest).await?;
 
-    Ok(ArchivePushReport {
-        manifest_key,
-        manifest,
-        blobs_uploaded,
-        blobs_deduplicated,
-        total_encoded_bytes,
-    })
+    if blobs_uploaded == 0 {
+        match remote.get_manifest(request.vault_id, &manifest_key).await {
+            Ok(existing) => {
+                manifest.verify_idempotent_match(&existing)?;
+                return Ok(ArchivePushReport {
+                    manifest_key,
+                    manifest: existing,
+                    already_present: true,
+                    blobs_uploaded,
+                    blobs_deduplicated,
+                    total_encoded_bytes,
+                });
+            }
+            Err(crate::error::Failure::Protocol(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+
+    match remote.put_manifest(&manifest).await {
+        Ok(()) => Ok(ArchivePushReport {
+            manifest_key,
+            manifest,
+            already_present: false,
+            blobs_uploaded,
+            blobs_deduplicated,
+            total_encoded_bytes,
+        }),
+        Err(crate::error::Failure::Protocol(put_error)) => {
+            match remote.get_manifest(request.vault_id, &manifest_key).await {
+                Ok(existing) => {
+                    manifest.verify_idempotent_match(&existing)?;
+                    Ok(ArchivePushReport {
+                        manifest_key,
+                        manifest: existing,
+                        already_present: true,
+                        blobs_uploaded,
+                        blobs_deduplicated,
+                        total_encoded_bytes,
+                    })
+                }
+                Err(_) => Err(crate::error::Failure::Protocol(put_error)),
+            }
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Restore a verified workspace from `remote` into `request.destination`,
