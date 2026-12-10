@@ -652,6 +652,19 @@ pub(crate) fn evaluate_playbook_against_map(
     }
 }
 
+/// Targeted record lookups required while validating a playbook commit.
+pub(crate) trait PlaybookCommitLookup {
+    fn committed(
+        &self,
+        record_id: mneme_core::RecordId,
+    ) -> crate::failure::Result<Option<std::rc::Rc<mneme_core::RecordEnvelope>>>;
+
+    fn combined(
+        &self,
+        record_id: mneme_core::RecordId,
+    ) -> crate::failure::Result<Option<std::rc::Rc<mneme_core::RecordEnvelope>>>;
+}
+
 /// Validate a playbook record during [`crate::Engine::commit`].
 ///
 /// Enforces bounded fields, monotonically increasing versions across predecessors,
@@ -659,8 +672,7 @@ pub(crate) fn evaluate_playbook_against_map(
 /// trigger entity, and superseding target, and rejects suppressed/forgotten refs.
 pub(crate) fn validate_playbook_commit(
     envelope: &mneme_core::RecordEnvelope,
-    combined: &std::collections::BTreeMap<mneme_core::RecordId, mneme_core::RecordEnvelope>,
-    snapshot: &mneme_store::Snapshot,
+    lookup: &dyn PlaybookCommitLookup,
     suppressions: &[mneme_store::RetentionSuppression],
     access: &crate::authorization::Access,
 ) -> crate::failure::Result<()> {
@@ -670,7 +682,7 @@ pub(crate) fn validate_playbook_commit(
             "caller is not authorized for the playbook scope",
         ));
     }
-    let prior_playbook = validate_predecessor_version(&playbook, snapshot)?;
+    let prior_playbook = validate_predecessor_version(&playbook, lookup)?;
     let is_retraction_of_existing =
         playbook.lifecycle == PlaybookLifecycle::Retracted && prior_playbook.is_some();
     for entity_id in &playbook.trigger_pattern.entities {
@@ -682,7 +694,7 @@ pub(crate) fn validate_playbook_commit(
             validate_same_scope_reference(
                 *entity_id,
                 &envelope.scope,
-                combined,
+                lookup,
                 suppressions,
                 access,
             )?;
@@ -705,7 +717,7 @@ pub(crate) fn validate_playbook_commit(
             validate_same_scope_reference(
                 dep.record_id,
                 &envelope.scope,
-                combined,
+                lookup,
                 suppressions,
                 access,
             )?;
@@ -725,7 +737,7 @@ pub(crate) fn validate_playbook_commit(
             validate_same_scope_reference(
                 *outcome_id,
                 &envelope.scope,
-                combined,
+                lookup,
                 suppressions,
                 access,
             )?;
@@ -740,7 +752,7 @@ pub(crate) fn validate_playbook_commit(
         validate_same_scope_reference(
             superseded_by,
             &envelope.scope,
-            combined,
+            lookup,
             suppressions,
             access,
         )?;
@@ -750,19 +762,18 @@ pub(crate) fn validate_playbook_commit(
 
 fn validate_predecessor_version(
     playbook: &ProceduralPlaybook,
-    snapshot: &mneme_store::Snapshot,
+    lookup: &dyn PlaybookCommitLookup,
 ) -> crate::failure::Result<Option<ProceduralPlaybook>> {
     if let Some(predecessor_rev) = playbook.record.predecessor {
-        let prior = snapshot
-            .records
-            .iter()
-            .find(|rec| rec.record_id == playbook.playbook_id && rec.revision_id == predecessor_rev)
+        let prior = lookup
+            .committed(playbook.playbook_id)?
+            .filter(|rec| rec.revision_id == predecessor_rev)
             .ok_or_else(|| {
                 crate::failure::EvidenceError::policy(
                     "playbook predecessor revision is missing from the base snapshot",
                 )
             })?;
-        let prior_playbook = ProceduralPlaybook::parse(prior.clone())?;
+        let prior_playbook = ProceduralPlaybook::parse(prior.as_ref().clone())?;
         if playbook.version <= prior_playbook.version {
             return Err(crate::failure::EvidenceError::policy(format!(
                 "playbook version {} must exceed predecessor version {}",
@@ -777,11 +788,11 @@ fn validate_predecessor_version(
 fn validate_same_scope_reference(
     target_id: mneme_core::RecordId,
     playbook_scope: &mneme_core::ScopeId,
-    combined: &std::collections::BTreeMap<mneme_core::RecordId, mneme_core::RecordEnvelope>,
+    lookup: &dyn PlaybookCommitLookup,
     suppressions: &[mneme_store::RetentionSuppression],
     access: &crate::authorization::Access,
 ) -> crate::failure::Result<()> {
-    let Some(target) = combined.get(&target_id) else {
+    let Some(target) = lookup.combined(target_id)? else {
         return Err(crate::failure::EvidenceError::policy(
             UNAVAILABLE_PLAYBOOK_REFERENCE,
         ));
