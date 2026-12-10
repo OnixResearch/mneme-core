@@ -123,6 +123,51 @@ impl KeyTreeStamp {
         };
         self.directory == after.directory && after.files.iter().all(is_held)
     }
+
+    /// Canonical 32-byte BLAKE3 digest of this key-tree stamp for fail-closed
+    /// persistent index fencing.
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        let mut hasher =
+            mneme_core::hashing::StreamingHasher::new(mneme_core::HashAlgorithm::Blake3);
+        hasher.update(b"mneme.recall.key-tree-stamp.v1\0");
+        match self.directory {
+            Some((dev, ino)) => {
+                hasher.update(&[1_u8]);
+                hasher.update(&dev.to_le_bytes());
+                hasher.update(&ino.to_le_bytes());
+            }
+            None => hasher.update(&[0_u8]),
+        }
+        hasher.update(&(self.files.len() as u64).to_le_bytes());
+        for (path, keys) in &self.files {
+            let encoded = path.as_os_str().as_encoded_bytes();
+            hasher.update(&(encoded.len() as u64).to_le_bytes());
+            hasher.update(encoded);
+            match keys.tree {
+                Some(stamp) => {
+                    hasher.update(&[1_u8]);
+                    hasher.update(&stamp.byte_length.to_le_bytes());
+                    hasher.update(&stamp.device.to_le_bytes());
+                    hasher.update(&stamp.inode.to_le_bytes());
+                    hasher.update(&stamp.changed_seconds.to_le_bytes());
+                    hasher.update(&stamp.changed_nanos.to_le_bytes());
+                }
+                None => hasher.update(&[0_u8]),
+            }
+            match keys.log {
+                LogContent::Empty => hasher.update(&[0_u8]),
+                LogContent::Frames {
+                    byte_length,
+                    digest,
+                } => {
+                    hasher.update(&[1_u8]);
+                    hasher.update(&byte_length.to_le_bytes());
+                    hasher.update(&digest);
+                }
+            }
+        }
+        hasher.finish()
+    }
 }
 
 /// The retained source blobs `snapshot`'s records require, exactly as a fresh

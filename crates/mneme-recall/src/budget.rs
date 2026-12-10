@@ -9,8 +9,11 @@
 /// Default query byte budget for lexical/vector/planner execution.
 pub const DEFAULT_QUERY_BUDGET_BYTES: u64 = 4096;
 
-/// Hard outer sanity ceiling on accepted query bytes to prevent DoS.
-pub const HARD_MAX_QUERY_BYTES: u64 = 256 * 1024;
+/// Hard outer sanity ceiling on accepted query bytes to prevent DoS (`64 KiB`).
+pub const HARD_MAX_QUERY_BYTES: u64 = 64 * 1024;
+
+/// Maximum IDF-ranked salient query terms retained in [`QueryBudgetMetadata`].
+pub const MAX_SALIENT_TERMS: usize = 128;
 
 /// Strategy identifier for pass-through queries within budget.
 pub const QUERY_BUDGET_PASS_THROUGH: &str = "pass-through";
@@ -55,9 +58,21 @@ pub struct QueryBudgetMetadata {
     pub terms_retained: u64,
     /// Distinct lexical terms present in the original query that were dropped.
     pub terms_dropped: u64,
+    /// Deterministic IDF-ranked salient terms selected (capped at [`MAX_SALIENT_TERMS`]).
+    pub salient_terms: Vec<String>,
 }
 
 impl QueryBudgetMetadata {
+    /// Whether the original query exceeded the active byte budget and was reduced.
+    pub const fn truncated_query(&self) -> bool {
+        self.truncated
+    }
+
+    /// Deterministic IDF-ranked salient terms retained for this query.
+    pub fn selected_terms(&self) -> &[String] {
+        &self.salient_terms
+    }
+
     /// Compact deterministic diagnostic value suitable for `context.index_versions`.
     pub fn diagnostic_value(&self) -> String {
         format!(
@@ -122,6 +137,7 @@ pub(crate) fn select_query_budget_with_stats(
             crate::lookup::lexical_terms_with_language(query, language_hint)
                 .into_iter()
                 .collect();
+        let salient_terms = rank_salient_terms(&terms, stats);
         let seg_count = u64::from(!query.is_empty());
         return SelectedQuery {
             text: query.to_owned(),
@@ -136,6 +152,7 @@ pub(crate) fn select_query_budget_with_stats(
                 segments_selected: seg_count,
                 terms_retained: to_u64(terms.len()),
                 terms_dropped: 0,
+                salient_terms,
             },
         };
     }
@@ -149,6 +166,7 @@ pub(crate) fn select_query_budget_with_stats(
         crate::lookup::lexical_terms_with_language(&selected_text, language_hint)
             .into_iter()
             .collect();
+    let salient_terms = rank_salient_terms(&retained, stats);
     let terms_retained = retained.len();
     let terms_dropped = all_terms.difference(&retained).count();
 
@@ -164,9 +182,31 @@ pub(crate) fn select_query_budget_with_stats(
             segments_selected: to_u64(selected_count),
             terms_retained: to_u64(terms_retained),
             terms_dropped: to_u64(terms_dropped),
+            salient_terms,
         },
         text: selected_text,
     }
+}
+
+/// Deterministically rank distinct terms by scope corpus IDF (or corpus-free
+/// rarity heuristics when corpus stats are absent), breaking ties
+/// lexicographically and capping at [`MAX_SALIENT_TERMS`].
+fn rank_salient_terms(
+    terms: &std::collections::BTreeSet<String>,
+    stats: Option<&crate::model::LexicalStatistics>,
+) -> Vec<String> {
+    let mut ranked: Vec<(String, f64)> = terms
+        .iter()
+        .map(|term| (term.clone(), term_signal_weight(term, stats)))
+        .collect();
+    ranked.sort_by(|left, right| {
+        right
+            .1
+            .total_cmp(&left.1)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    ranked.truncate(MAX_SALIENT_TERMS);
+    ranked.into_iter().map(|(term, _)| term).collect()
 }
 
 fn to_u64(value: usize) -> u64 {

@@ -27,6 +27,7 @@ pub struct ParsedExtraction {
 pub struct ModelExtractor {
     config: mneme_recall::inference::InvocationConfig,
     limits: mneme_recall::inference::InvocationLimits,
+    capabilities: mneme_recall::inference::WorkerCapabilities,
     descriptor: crate::ExtractorDescriptor,
     contract: crate::contract::ExtractionContract,
 }
@@ -90,7 +91,33 @@ impl ModelExtractor {
         config: mneme_recall::inference::InvocationConfig,
         limits: mneme_recall::inference::InvocationLimits,
     ) -> Result<Self, String> {
+        Self::with_capabilities(
+            config,
+            limits,
+            mneme_recall::inference::WorkerCapabilities::full_constrained(),
+        )
+    }
+
+    /// Construct an extractor with explicit worker capability negotiation.
+    ///
+    /// Fails closed with a `WorkerUnavailable` error message if the target
+    /// worker does not support both `json_schema` and `gbnf` constrained decoding
+    /// required by this profile.
+    pub fn with_capabilities(
+        config: mneme_recall::inference::InvocationConfig,
+        limits: mneme_recall::inference::InvocationLimits,
+        capabilities: mneme_recall::inference::WorkerCapabilities,
+    ) -> Result<Self, String> {
         let contract = crate::contract::ExtractionContract::v1();
+        let constraint = mneme_recall::inference::GrammarConstraint {
+            schema_name: JSON_SCHEMA_NAME.to_owned(),
+            json_schema: Some(contract.json_schema.clone()),
+            gbnf_grammar: Some(contract.gbnf_grammar.clone()),
+            grammar_digest: contract.blake3_grammar_digest(),
+        };
+        constraint
+            .require_capabilities(capabilities)
+            .map_err(|err| err.to_string())?;
         mneme_recall::inference::validate_invocation(&config, limits)?;
         if config.descriptor.prompt_template_digest != Self::prompt_template_digest()
             || config.descriptor.output_schema_digest != Self::output_schema_digest()
@@ -118,9 +145,24 @@ impl ModelExtractor {
         Ok(ModelExtractor {
             config,
             limits,
+            capabilities,
             descriptor,
             contract,
         })
+    }
+
+    /// Worker capabilities negotiated for this extractor instance.
+    pub const fn capabilities(&self) -> mneme_recall::inference::WorkerCapabilities {
+        self.capabilities
+    }
+
+    /// Canonical Wave 16 `CalibrationLedger` producer attribution:
+    /// `extractor:<model_digest>:<grammar_digest>`.
+    pub fn producer_id(&self) -> String {
+        crate::schema_v1::extractor_producer_id(
+            &self.config.descriptor.artifact_digest,
+            &self.contract.grammar_digest,
+        )
     }
 
     /// Canonical versioned CFG/GBNF + JSON Schema extraction contract.
@@ -412,6 +454,8 @@ impl ModelExtractor {
         input: &crate::proposals::GeneratorInput,
         entities: &[crate::proposals::EntityHandle],
     ) -> Result<ParsedExtraction, String> {
+        mneme_recall::inference::validate_unique_json(bytes)
+            .map_err(|err| format!("inference response failed strict UniqueJson gate: {err}"))?;
         let response: serde_json::Value = serde_json::from_slice(bytes)
             .map_err(|_| "inference response was not JSON".to_owned())?;
         let content = response
@@ -425,6 +469,8 @@ impl ModelExtractor {
         if content.trim_start().starts_with("```") {
             return Err("model output contained forbidden Markdown code fences".to_owned());
         }
+        mneme_recall::inference::validate_unique_json(content.as_bytes())
+            .map_err(|err| format!("model output failed strict UniqueJson gate: {err}"))?;
         let decoded: crate::contract::ModelExtractionPayload = serde_json::from_str(content)
             .map_err(|_| "model message does not match the strict extraction schema".to_owned())?;
         pin_payload_to_source(&decoded, input, entities, &self.contract)

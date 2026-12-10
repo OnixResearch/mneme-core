@@ -154,6 +154,11 @@ impl ExtractionContract {
         bounds.validate()?;
         Ok(build_v1_contract(bounds))
     }
+
+    /// Canonical `blake3:<64 hex>` digest of `gbnf_grammar`.
+    pub fn blake3_grammar_digest(&self) -> String {
+        crate::schema_v1::blake3_digest(self.gbnf_grammar.as_bytes())
+    }
 }
 
 fn build_v1_contract(bounds: ContractBounds) -> ExtractionContract {

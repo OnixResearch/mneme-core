@@ -1137,6 +1137,477 @@ fn sha256(bytes: &[u8]) -> String {
     format_digest(&finished)
 }
 
+/// Maximum JSON nesting depth permitted by [`validate_unique_json`].
+pub const MAX_UNIQUE_JSON_DEPTH: usize = 128;
+
+/// Constrained-decoding capabilities declared by a pinned inference worker
+/// profile manifest (e.g., `recognizer/extractor.json`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkerCapabilities {
+    /// Whether the worker enforces `response_format: { type: "json_schema", strict: true }`.
+    pub supports_json_schema: bool,
+    /// Whether the worker enforces llama.cpp-compatible `grammar` (GBNF) constraints.
+    pub supports_gbnf: bool,
+}
+
+impl WorkerCapabilities {
+    /// A worker that supports neither JSON Schema nor GBNF constrained decoding.
+    pub const fn unconstrained() -> Self {
+        WorkerCapabilities {
+            supports_json_schema: false,
+            supports_gbnf: false,
+        }
+    }
+
+    /// A worker that enforces strict OpenAI-compatible JSON Schema responses.
+    pub const fn json_schema_only() -> Self {
+        WorkerCapabilities {
+            supports_json_schema: true,
+            supports_gbnf: false,
+        }
+    }
+
+    /// A worker that enforces llama.cpp-compatible GBNF grammars.
+    pub const fn gbnf_only() -> Self {
+        WorkerCapabilities {
+            supports_json_schema: false,
+            supports_gbnf: true,
+        }
+    }
+
+    /// A worker that enforces both JSON Schema and GBNF grammar constraints.
+    pub const fn full_constrained() -> Self {
+        WorkerCapabilities {
+            supports_json_schema: true,
+            supports_gbnf: true,
+        }
+    }
+
+    /// Parse capability flags from a pinned worker profile manifest JSON.
+    ///
+    /// Missing boolean fields default fail-closed to `false`.
+    pub fn from_manifest_json(bytes: &[u8]) -> Result<Self, String> {
+        validate_unique_json(bytes).map_err(|err| err.to_string())?;
+        let value: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|err| format!("invalid manifest JSON: {err}"))?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "worker capability manifest must be a JSON object".to_owned())?;
+        let supports_json_schema = match obj.get("supports_json_schema") {
+            Some(serde_json::Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return Err("manifest field supports_json_schema must be a boolean".to_owned());
+            }
+            None => false,
+        };
+        let supports_gbnf = match obj.get("supports_gbnf") {
+            Some(serde_json::Value::Bool(flag)) => *flag,
+            Some(_) => return Err("manifest field supports_gbnf must be a boolean".to_owned()),
+            None => false,
+        };
+        Ok(WorkerCapabilities {
+            supports_json_schema,
+            supports_gbnf,
+        })
+    }
+}
+
+/// Grammar / strict JSON Schema decoding constraint bound by digest to one
+/// supervised worker request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrammarConstraint {
+    pub schema_name: String,
+    /// Optional strict JSON Schema passed via `response_format` (`strict: true`).
+    pub json_schema: Option<serde_json::Value>,
+    /// Optional llama.cpp-compatible GBNF grammar passed via `grammar`.
+    pub gbnf_grammar: Option<String>,
+    /// Canonical digest (`blake3:<64 hex>` or `sha256:<64 hex>`) of the constraint.
+    pub grammar_digest: String,
+}
+
+/// Errors produced before or during constrained worker dispatch.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ConstrainedInvocationError {
+    /// Target worker lacks required grammar / JSON Schema decoding capability.
+    /// Callers MUST fail closed rather than falling back to unconstrained sampling.
+    #[error("constrained decoding worker unavailable: {reason}")]
+    WorkerUnavailable { reason: String },
+    /// Constraint declaration was empty or malformed.
+    #[error("invalid grammar constraint: {0}")]
+    InvalidConstraint(String),
+    /// Request body could not be serialized or modified as a JSON object.
+    #[error("invalid constrained request payload: {0}")]
+    InvalidRequest(String),
+}
+
+impl GrammarConstraint {
+    /// Fail closed with [`ConstrainedInvocationError::WorkerUnavailable`] unless
+    /// `capabilities` supports every constraint requested by `self`.
+    pub fn require_capabilities(
+        &self,
+        capabilities: WorkerCapabilities,
+    ) -> Result<(), ConstrainedInvocationError> {
+        if self.json_schema.is_none() && self.gbnf_grammar.is_none() {
+            return Err(ConstrainedInvocationError::InvalidConstraint(
+                "constrained profile must specify json_schema and/or gbnf_grammar".to_owned(),
+            ));
+        }
+        if self.schema_name.trim().is_empty() || self.grammar_digest.trim().is_empty() {
+            return Err(ConstrainedInvocationError::InvalidConstraint(
+                "grammar constraint requires non-empty schema_name and grammar_digest".to_owned(),
+            ));
+        }
+        if self.json_schema.is_some() && !capabilities.supports_json_schema {
+            return Err(ConstrainedInvocationError::WorkerUnavailable {
+                reason: "configured worker does not declare supports_json_schema=true".to_owned(),
+            });
+        }
+        if self.gbnf_grammar.is_some() && !capabilities.supports_gbnf {
+            return Err(ConstrainedInvocationError::WorkerUnavailable {
+                reason: "configured worker does not declare supports_gbnf=true".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Inject `response_format` (`json_schema`, `strict: true`) and/or `grammar`
+    /// constraints into an OpenAI-compatible JSON request object.
+    pub fn apply_to_request(
+        &self,
+        request: &mut serde_json::Value,
+    ) -> Result<(), ConstrainedInvocationError> {
+        let obj = request.as_object_mut().ok_or_else(|| {
+            ConstrainedInvocationError::InvalidRequest("request must be a JSON object".to_owned())
+        })?;
+        if let Some(schema) = &self.json_schema {
+            obj.insert(
+                "response_format".to_owned(),
+                serde_json::json!({
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": self.schema_name.as_str(),
+                        "strict": true,
+                        "schema": schema
+                    }
+                }),
+            );
+        }
+        if let Some(grammar) = &self.gbnf_grammar {
+            obj.insert("grammar".to_owned(), serde_json::json!(grammar.as_str()));
+        }
+        Ok(())
+    }
+}
+
+/// Dispatch one grammar-constrained JSON worker request, failing closed with
+/// [`ConstrainedInvocationError::WorkerUnavailable`] when `capabilities` does
+/// not support the requested `constraint` (never spawning the worker and never
+/// falling back to unconstrained sampling).
+pub fn invoke_constrained_json(
+    config: &InvocationConfig,
+    capabilities: WorkerCapabilities,
+    constraint: &GrammarConstraint,
+    mut request_body: serde_json::Value,
+    limits: InvocationLimits,
+    control: &InvocationControl,
+) -> Result<InvocationOutcome, ConstrainedInvocationError> {
+    constraint.require_capabilities(capabilities)?;
+    constraint.apply_to_request(&mut request_body)?;
+    let bytes = serde_json::to_vec(&request_body)
+        .map_err(|err| ConstrainedInvocationError::InvalidRequest(err.to_string()))?;
+    Ok(invoke_json(config, bytes, limits, control))
+}
+
+/// Errors returned by [`validate_unique_json`] (`UniqueJson` strict gate).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum UniqueJsonError {
+    #[error("JSON input is not valid UTF-8")]
+    InvalidUtf8,
+    #[error("JSON object contains duplicate key '{key}'")]
+    DuplicateKey { key: String },
+    #[error("JSON number is non-finite or out of supported range: '{literal}'")]
+    NonFiniteOrOutOfRangeNumber { literal: String },
+    #[error("JSON nesting depth exceeds maximum of {max_depth}")]
+    DepthExceeded { max_depth: usize },
+    #[error("malformed JSON syntax: {0}")]
+    Syntax(String),
+}
+
+/// Strict RFC 8259 JSON validator (`UniqueJson`) rejecting duplicate object
+/// keys at any nesting depth (including keys unified after `\uXXXX` or escape
+/// decoding), non-finite/out-of-range numbers, and malformed syntax.
+pub fn validate_unique_json(bytes: &[u8]) -> Result<(), UniqueJsonError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| UniqueJsonError::InvalidUtf8)?;
+    let mut parser = StrictJsonScanner::new(text.as_bytes());
+    parser.skip_ws();
+    parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(UniqueJsonError::Syntax(
+            "unexpected trailing tokens after JSON value".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+struct StrictJsonScanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> StrictJsonScanner<'a> {
+    const fn new(bytes: &'a [u8]) -> Self {
+        StrictJsonScanner { bytes, pos: 0 }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                self.pos = self.pos.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<(), UniqueJsonError> {
+        if depth > MAX_UNIQUE_JSON_DEPTH {
+            return Err(UniqueJsonError::DepthExceeded {
+                max_depth: MAX_UNIQUE_JSON_DEPTH,
+            });
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(depth + 1),
+            Some(b'[') => self.parse_array(depth + 1),
+            Some(b'"') => {
+                let _ = self.parse_string()?;
+                Ok(())
+            }
+            Some(b't') => self.expect_literal(b"true"),
+            Some(b'f') => self.expect_literal(b"false"),
+            Some(b'n') => self.expect_literal(b"null"),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            Some(_) => Err(UniqueJsonError::Syntax(
+                "unexpected token starting JSON value".to_owned(),
+            )),
+            None => Err(UniqueJsonError::Syntax(
+                "unexpected end of JSON input".to_owned(),
+            )),
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<(), UniqueJsonError> {
+        self.pos = self.pos.saturating_add(1); // consume '{'
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos = self.pos.saturating_add(1);
+            return Ok(());
+        }
+        let mut keys = std::collections::BTreeSet::new();
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(UniqueJsonError::Syntax(
+                    "expected string key in JSON object".to_owned(),
+                ));
+            }
+            let key = self.parse_string()?;
+            if !keys.insert(key.clone()) {
+                return Err(UniqueJsonError::DuplicateKey { key });
+            }
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(UniqueJsonError::Syntax(
+                    "expected ':' after JSON object key".to_owned(),
+                ));
+            }
+            self.pos = self.pos.saturating_add(1);
+            self.parse_value(depth)?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos = self.pos.saturating_add(1);
+                }
+                Some(b'}') => {
+                    self.pos = self.pos.saturating_add(1);
+                    return Ok(());
+                }
+                _ => {
+                    return Err(UniqueJsonError::Syntax(
+                        "expected ',' or '}' in JSON object".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<(), UniqueJsonError> {
+        self.pos = self.pos.saturating_add(1); // consume '['
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos = self.pos.saturating_add(1);
+            return Ok(());
+        }
+        loop {
+            self.parse_value(depth)?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos = self.pos.saturating_add(1);
+                }
+                Some(b']') => {
+                    self.pos = self.pos.saturating_add(1);
+                    return Ok(());
+                }
+                _ => {
+                    return Err(UniqueJsonError::Syntax(
+                        "expected ',' or ']' in JSON array".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, UniqueJsonError> {
+        let start = self.pos;
+        self.pos = self.pos.saturating_add(1); // consume opening '"'
+        while let Some(&byte) = self.bytes.get(self.pos) {
+            match byte {
+                b'"' => {
+                    let end = self.pos.saturating_add(1);
+                    self.pos = end;
+                    let raw = self
+                        .bytes
+                        .get(start..end)
+                        .ok_or_else(|| UniqueJsonError::Syntax("truncated string".to_owned()))?;
+                    return serde_json::from_slice::<String>(raw)
+                        .map_err(|err| UniqueJsonError::Syntax(err.to_string()));
+                }
+                b'\\' => {
+                    self.pos = self.pos.saturating_add(1);
+                    let Some(&escaped) = self.bytes.get(self.pos) else {
+                        return Err(UniqueJsonError::Syntax(
+                            "unterminated escape in JSON string".to_owned(),
+                        ));
+                    };
+                    if escaped == b'u' {
+                        let hex_end = self.pos.saturating_add(5);
+                        if hex_end > self.bytes.len() {
+                            return Err(UniqueJsonError::Syntax(
+                                "truncated unicode escape".to_owned(),
+                            ));
+                        }
+                        self.pos = hex_end;
+                    } else {
+                        self.pos = self.pos.saturating_add(1);
+                    }
+                }
+                0x00..=0x1F => {
+                    return Err(UniqueJsonError::Syntax(
+                        "unescaped control character in JSON string".to_owned(),
+                    ));
+                }
+                _ => {
+                    self.pos = self.pos.saturating_add(1);
+                }
+            }
+        }
+        Err(UniqueJsonError::Syntax(
+            "unterminated JSON string".to_owned(),
+        ))
+    }
+
+    fn parse_number(&mut self) -> Result<(), UniqueJsonError> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos = self.pos.saturating_add(1);
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos = self.pos.saturating_add(1);
+            }
+            Some(b'1'..=b'9') => {
+                self.pos = self.pos.saturating_add(1);
+                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    self.pos = self.pos.saturating_add(1);
+                }
+            }
+            _ => {
+                return Err(UniqueJsonError::Syntax(
+                    "invalid number literal in JSON".to_owned(),
+                ));
+            }
+        }
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos = self.pos.saturating_add(1);
+            if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                return Err(UniqueJsonError::Syntax(
+                    "missing fractional digits in JSON number".to_owned(),
+                ));
+            }
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos = self.pos.saturating_add(1);
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos = self.pos.saturating_add(1);
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos = self.pos.saturating_add(1);
+            }
+            if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                return Err(UniqueJsonError::Syntax(
+                    "missing exponent digits in JSON number".to_owned(),
+                ));
+            }
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos = self.pos.saturating_add(1);
+            }
+        }
+        let slice = self
+            .bytes
+            .get(start..self.pos)
+            .ok_or_else(|| UniqueJsonError::Syntax("number slice out of range".to_owned()))?;
+        let literal = std::str::from_utf8(slice).map_err(|_| UniqueJsonError::InvalidUtf8)?;
+        if is_float {
+            let parsed = literal.parse::<f64>().map_err(|_| {
+                UniqueJsonError::NonFiniteOrOutOfRangeNumber {
+                    literal: literal.to_owned(),
+                }
+            })?;
+            if !parsed.is_finite() {
+                return Err(UniqueJsonError::NonFiniteOrOutOfRangeNumber {
+                    literal: literal.to_owned(),
+                });
+            }
+        } else if literal.parse::<i64>().is_err() && literal.parse::<u64>().is_err() {
+            return Err(UniqueJsonError::NonFiniteOrOutOfRangeNumber {
+                literal: literal.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn expect_literal(&mut self, expected: &[u8]) -> Result<(), UniqueJsonError> {
+        let end = self.pos.saturating_add(expected.len());
+        if self.bytes.get(self.pos..end) == Some(expected) {
+            self.pos = end;
+            Ok(())
+        } else {
+            Err(UniqueJsonError::Syntax(
+                "invalid JSON literal token".to_owned(),
+            ))
+        }
+    }
+}
+
 /// Compute the canonical digest used for reservation before dispatch.
 pub fn input_digest(bytes: &[u8]) -> String {
     sha256(bytes)

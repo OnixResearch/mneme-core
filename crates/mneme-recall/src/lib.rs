@@ -15,6 +15,7 @@ pub mod engine;
 pub mod expansion;
 pub mod failure;
 pub mod inference;
+pub mod lexical_disk;
 pub mod lookup;
 pub mod model;
 pub mod ppr;
@@ -25,7 +26,7 @@ pub mod temporal;
 pub mod treenav;
 
 pub use budget::{
-    DEFAULT_QUERY_BUDGET_BYTES, HARD_MAX_QUERY_BYTES, QUERY_BUDGET_PASS_THROUGH,
+    DEFAULT_QUERY_BUDGET_BYTES, HARD_MAX_QUERY_BYTES, MAX_SALIENT_TERMS, QUERY_BUDGET_PASS_THROUGH,
     QUERY_BUDGET_STRATEGY, QueryBudgetMetadata, SelectedQuery, select_query_budget,
 };
 pub use catalytic::{
@@ -37,15 +38,23 @@ pub use catalytic::{
 };
 pub use engine::{FUSION_POLICY_VERSION, Service, pre_rrf_normalized_score};
 pub use failure::{QueryError, Result};
+pub use lexical_disk::{
+    ImmutableSegment, LEXICAL_DISK_SCHEMA_VERSION, LEXICAL_DISK_STORAGE_ROLE, LexicalDiskError,
+    LexicalDocInput, LexicalFence, LexicalLoadOutcome, LexicalMeta, LexicalSearchHit,
+    MAX_SEGMENTS_BEFORE_COMPACTION, RECALL_INDEX_ROOT_DIR, SegmentManifest, SegmentedBm25fIndex,
+    WAND_BLOCK_SIZE, WandQueryStats, purge_stale_generation_indexes, scope_dir_hash,
+    scope_index_dir, tombstone_and_unlink_scope_index,
+};
 pub use lookup::{
     LEXICAL_INDEX_VERSION, LEXICAL_INDEX_VERSION_V2, VECTOR_INDEX_VERSION, lexical_terms,
     lexical_terms_with_language,
 };
 pub use model::{
     BudgetUse, CalibrationConfig, Candidate, ClaimStatus, ContentKind, Context, DataBoundary,
-    Evidence, Execution, IndexCoverage, InvocationObservation, LexicalField, LexicalVersion,
-    MediaCitation, Mode, ModeReport, ModeStatus, Omission, PlannedResponse, RecallDiagnostics,
-    RecallOptions, Request, Response, SemanticObservation, StructuredRequest, TemporalMode,
+    Evidence, Execution, FUSION_WEIGHT_SCALE_PPM, HybridFusionConfig, IndexCoverage,
+    InvocationObservation, LexicalField, LexicalVersion, MediaCitation, Mode, ModeReport,
+    ModeStatus, Omission, PlannedResponse, RecallDiagnostics, RecallOptions, Request, Response,
+    SemanticObservation, StructuredRequest, TemporalMode,
 };
 pub use rerank::{
     BELOW_RERANKER_MIN_SCORE, RERANKER_CONTRACT_VERSION, RERANKER_UNSCORED_TAIL_OMISSION,
@@ -57,7 +66,8 @@ pub use semantic::{
     SemanticModelIdentity, SemanticRequest, SimilarityMetric,
 };
 pub use shards::{
-    ChunkingConfig, Float32Retention, HierarchicalChunk, MAX_SHARD_CHUNKS, MAX_SHARD_DIMENSIONS,
+    ChunkingConfig, DEFAULT_IVF_NPROBE, Float32Retention, HierarchicalChunk, IVF_MIN_CHUNKS,
+    IvfCluster, IvfRoutingIndex, MAX_IVF_CLUSTERS, MAX_SHARD_CHUNKS, MAX_SHARD_DIMENSIONS,
     MAX_SHARD_FILE_BYTES, QuantizationMode, QuantizedChunk, QuantizedVector, ScopeVectorShard,
     ShardDiagnostics, ShardError, ShardFence, ShardHeader, ShardLoadOutcome, ShardSearchConfig,
     ShardSearchHit, ShardStatus, VECTOR_SHARD_INDEX_VERSION, VECTOR_SHARD_INVENTORY_LOCATOR,

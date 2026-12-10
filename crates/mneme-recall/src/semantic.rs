@@ -9,12 +9,12 @@
 pub const SEMANTIC_INDEX_VERSION: &str = "mneme-semantic-exact-cosine-v1";
 
 const MAX_SEMANTIC_CHUNKS: usize = crate::shards::MAX_SHARD_CHUNKS as usize;
-const DEFAULT_NOMIC_MAX_CHUNKS: usize = 16_384;
+const DEFAULT_NOMIC_MAX_CHUNKS: usize = MAX_SEMANTIC_CHUNKS;
 const DEFAULT_NOMIC_BATCH_ITEMS: usize = 16;
 const MAX_SEMANTIC_BATCH_ITEMS: usize = 256;
 const MAX_SEMANTIC_QUERY_BYTES: usize = 4096;
 const MAX_SEMANTIC_DIMENSIONS: usize = crate::shards::MAX_SHARD_DIMENSIONS as usize;
-const MAX_SEMANTIC_RAW_FLOAT_VALUES: usize = MAX_SEMANTIC_CHUNKS * MAX_SEMANTIC_DIMENSIONS;
+const MAX_SEMANTIC_RAW_FLOAT_VALUES: usize = MAX_SEMANTIC_CHUNKS.saturating_mul(MAX_SEMANTIC_DIMENSIONS);
 const INPUT_TEMPLATE: &str = "mneme-openai-embeddings-input-v1:model,input[],encoding_format=float";
 const OUTPUT_SCHEMA: &str = "mneme-openai-embeddings-output-v1:model,data[index,embedding][]";
 const _: () = assert!(usize::BITS <= u64::BITS);
@@ -470,6 +470,8 @@ pub(crate) struct RankContext<'a> {
     pub(crate) chunk_overlap_bytes: u32,
     pub(crate) shard_search: crate::shards::ShardSearchConfig,
     pub(crate) generation: u64,
+    pub(crate) custody_stamp: [u8; 32],
+    pub(crate) language_hint: Option<&'a str>,
     pub(crate) budget: &'a mut crate::engine::WorkBudget,
 }
 
@@ -496,20 +498,39 @@ pub(crate) fn rank(context: RankContext<'_>) -> Result<ModeRun, crate::engine::A
         chunk_overlap_bytes,
         shard_search,
         generation,
+        custody_stamp,
+        language_hint,
         budget,
     } = context;
     let configuration_digest = semantic.configuration_digest();
     let index_version = format!("{SEMANTIC_INDEX_VERSION}:{configuration_digest}");
+    // Plan a bounded salient query window within the embedding profile's
+    // `max_query_bytes` so long prompts (> 1024 / > 4096 bytes) succeed
+    // deterministically in hybrid semantic recall.
+    let bounded_query_owned: Option<String> = if query_text.len() > semantic.settings.max_query_bytes
+        && semantic.settings.max_query_bytes > 0
+    {
+        let planned = crate::budget::select_query_budget_with_stats(
+            query_text,
+            semantic.settings.max_query_bytes as u64,
+            Some(&index.lexical),
+            language_hint,
+        );
+        Some(planned.text)
+    } else {
+        None
+    };
+    let effective_query_text = bounded_query_owned.as_deref().unwrap_or(query_text);
     if let Some(failure) = preflight(
         index,
-        query_text,
+        effective_query_text,
         semantic,
         chunk_overlap_bytes,
         &index_version,
     ) {
         return Ok(failure);
     }
-    let context_digest = context_digest(request, generation, chunk_overlap_bytes);
+    let context_digest = context_digest(request, generation, chunk_overlap_bytes, custody_stamp);
     let identity = IndexIdentity {
         context: &context_digest,
         configuration: &configuration_digest,
@@ -555,7 +576,7 @@ pub(crate) fn rank(context: RankContext<'_>) -> Result<ModeRun, crate::engine::A
         semantic_index,
         CachedRankContext {
             request,
-            query_text,
+            query_text: effective_query_text,
             allowed_ids: allowed_ids.as_ref(),
             semantic,
             shard_search,
@@ -1378,6 +1399,7 @@ where
             }
             crate::shards::QuantizationMode::Int8
             | crate::shards::QuantizationMode::BinaryPrefilterInt8
+            | crate::shards::QuantizationMode::IvfInt8
             | crate::shards::QuantizationMode::Float32 => shard.header.chunk_count.max(1),
         };
         let hits = match shard.search_chunks(&query_f32, top_k, shard_search, allowed_ids) {
@@ -2064,7 +2086,12 @@ fn serialize_body(model_id: &str, inputs: Vec<String>) -> Result<Vec<u8>, ()> {
     serde_json::to_vec(&request).map_err(|_| ())
 }
 
-fn context_digest(request: &crate::model::Request, generation: u64, overlap_bytes: u32) -> String {
+fn context_digest(
+    request: &crate::model::Request,
+    generation: u64,
+    overlap_bytes: u32,
+    custody_stamp: [u8; 32],
+) -> String {
     let access = match &request.access {
         mneme_memory::Access::Operator => mneme_core::Value::symbol("operator"),
         mneme_memory::Access::Scopes(scopes) => {
@@ -2072,7 +2099,7 @@ fn context_digest(request: &crate::model::Request, generation: u64, overlap_byte
         }
     };
     let identity = mneme_core::Value::record_named(
-        "mneme-recall-semantic-context-v2",
+        "mneme-recall-semantic-context-v3",
         vec![
             mneme_core::Value::string(request.actor.clone()),
             request.revision.to_value(),
@@ -2084,6 +2111,7 @@ fn context_digest(request: &crate::model::Request, generation: u64, overlap_byte
             mneme_core::Value::Boolean(request.include_disputed),
             mneme_core::Value::Boolean(request.include_hypothetical),
             mneme_core::Value::integer(u64::from(overlap_bytes)),
+            mneme_core::Value::string(format_blake3_hex(&custody_stamp)),
         ],
     );
     format!(

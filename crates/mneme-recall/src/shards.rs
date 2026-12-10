@@ -24,17 +24,32 @@ pub const VECTOR_SHARD_STORAGE_ROLE: &str = "vector-shard-projection";
 /// Workspace-relative directory registered as the retention inventory locator.
 pub const VECTOR_SHARD_INVENTORY_LOCATOR: &str = "projection/vector-shards";
 
-/// Maximum chunks permitted in one scope shard (lifts the legacy 512 ceiling).
-pub const MAX_SHARD_CHUNKS: u32 = 65_536;
+/// Maximum chunks permitted in one scope shard (lifts the legacy 16,384 / 65,536 ceiling to >= 250k).
+pub const MAX_SHARD_CHUNKS: u32 = 262_144;
 
 /// Maximum vector dimensionality permitted in one scope shard.
 pub const MAX_SHARD_DIMENSIONS: u32 = 4_096;
 
-/// Maximum shard file size in bytes accepted for read or write (128 MiB).
-pub const MAX_SHARD_FILE_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum shard file size in bytes accepted for read or write (512 MiB).
+pub const MAX_SHARD_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Default top-M f32 exact rescore depth after quantized scanning.
 pub const DEFAULT_RESCORE_TOP_M: u32 = 64;
+
+/// Default number of IVF clusters probed during ANN `IvfInt8` routing.
+pub const DEFAULT_IVF_NPROBE: u32 = 8;
+
+/// Minimum chunk count in a shard before an IVF-Flat routing index is built automatically.
+pub const IVF_MIN_CHUNKS: usize = 32;
+
+/// Maximum IVF centroids per scope shard.
+pub const MAX_IVF_CLUSTERS: u32 = 256;
+
+/// Bounded deterministic Lloyd refinement iterations when building IVF centroids.
+const IVF_LLOYD_ITERATIONS: usize = 4;
+
+const IVF_FLAG_ABSENT: u8 = 0;
+const IVF_FLAG_PRESENT: u8 = 1;
 
 /// Default UTF-8 byte window for hierarchical overlapping chunking.
 pub const DEFAULT_CHUNK_BYTES: u32 = 1_024;
@@ -74,6 +89,9 @@ pub enum QuantizationMode {
     /// 1-bit binary sign-bitset popcount Hamming prefilter followed by exact
     /// int8 cosine scoring and optional f32 top-M rescore.
     BinaryPrefilterInt8,
+    /// Deterministic IVF-Flat cluster routing followed by symmetric int8 cosine
+    /// scoring over the probed inverted lists and exact f32 top-M rescore.
+    IvfInt8,
     /// Exact float32 cosine scan over all chunks (falls back to dequantized
     /// int8 vectors when the shard was persisted without f32 payloads).
     Float32,
@@ -85,6 +103,7 @@ impl QuantizationMode {
         match self {
             QuantizationMode::Int8 => "int8",
             QuantizationMode::BinaryPrefilterInt8 => "binary-prefilter-int8",
+            QuantizationMode::IvfInt8 => "ivf-int8",
             QuantizationMode::Float32 => "float32",
         }
     }
@@ -109,6 +128,9 @@ pub struct ShardSearchConfig {
     /// Number of candidates retained by the binary Hamming prefilter in
     /// [`QuantizationMode::BinaryPrefilterInt8`] (`0` selects an automatic shortlist).
     pub binary_prefilter_candidates: u32,
+    /// Number of nearest IVF centroids probed in [`QuantizationMode::IvfInt8`]
+    /// (`0` defaults to [`DEFAULT_IVF_NPROBE`]).
+    pub ivf_nprobe: u32,
 }
 
 impl Default for ShardSearchConfig {
@@ -117,6 +139,7 @@ impl Default for ShardSearchConfig {
             mode: QuantizationMode::Int8,
             rescore_top_m: DEFAULT_RESCORE_TOP_M,
             binary_prefilter_candidates: 0,
+            ivf_nprobe: DEFAULT_IVF_NPROBE,
         }
     }
 }
@@ -127,6 +150,7 @@ impl ShardSearchConfig {
             mode,
             rescore_top_m: DEFAULT_RESCORE_TOP_M,
             binary_prefilter_candidates: 0,
+            ivf_nprobe: DEFAULT_IVF_NPROBE,
         }
     }
 
@@ -137,6 +161,11 @@ impl ShardSearchConfig {
 
     pub const fn with_binary_prefilter_candidates(mut self, candidates: u32) -> Self {
         self.binary_prefilter_candidates = candidates;
+        self
+    }
+
+    pub const fn with_ivf_nprobe(mut self, nprobe: u32) -> Self {
+        self.ivf_nprobe = nprobe;
         self
     }
 }
@@ -257,11 +286,29 @@ pub struct QuantizedChunk {
     pub f32_vector: Option<Vec<f32>>,
 }
 
+/// One IVF-Flat cluster: unit-normalized centroid and sorted member chunk ordinals.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IvfCluster {
+    pub centroid: Vec<f32>,
+    pub chunk_indices: Vec<u32>,
+}
+
+/// Deterministic per-scope IVF-Flat ANN routing graph persisted alongside
+/// quantized chunk vectors under the same BLAKE3 checksum and erasure fence.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IvfRoutingIndex {
+    pub nlist: u32,
+    pub clusters: Vec<IvfCluster>,
+}
+
 /// One self-contained, scope-partitioned quantized vector shard.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScopeVectorShard {
     pub header: ShardHeader,
     pub chunks: Vec<QuantizedChunk>,
+    /// Optional deterministic IVF-Flat routing index built for shards with
+    /// `>= IVF_MIN_CHUNKS` vectors (never shared across scopes).
+    pub ivf: Option<IvfRoutingIndex>,
 }
 
 /// One deterministic chunk hit produced by scanning a [`ScopeVectorShard`].
@@ -870,6 +917,13 @@ impl ScopeVectorShard {
             });
         }
 
+        let ivf = if chunks.len() >= IVF_MIN_CHUNKS {
+            let nlist = default_ivf_nlist(chunks.len());
+            build_ivf_routing(&chunks, expected_dim, nlist)
+        } else {
+            None
+        };
+
         let mut shard = ScopeVectorShard {
             header: ShardHeader {
                 scope: fence.scope.to_string(),
@@ -884,6 +938,7 @@ impl ScopeVectorShard {
                 blake3_checksum: [0_u8; CHECKSUM_LEN],
             },
             chunks,
+            ivf,
         };
         let payload = encode_payload(&shard)?;
         shard.header.blake3_checksum = mneme_core::HashAlgorithm::Blake3.hash_bytes(&payload);
@@ -917,6 +972,7 @@ impl ScopeVectorShard {
             QuantizationMode::BinaryPrefilterInt8 => {
                 self.scan_binary_prefilter(&query, top_k, config, allowed_record_ids)
             }
+            QuantizationMode::IvfInt8 => self.scan_ivf_int8(&query, config, allowed_record_ids),
             QuantizationMode::Float32 => self.scan_f32(&query, allowed_record_ids),
         };
         let mut hits: Vec<ShardSearchHit> = scored
@@ -959,6 +1015,7 @@ impl ScopeVectorShard {
             }
             QuantizationMode::Int8
             | QuantizationMode::BinaryPrefilterInt8
+            | QuantizationMode::IvfInt8
             | QuantizationMode::Float32 => self.header.chunk_count.max(1),
         };
         let hits = self.search_chunks(query_raw, top_k, config, allowed_record_ids)?;
@@ -1048,6 +1105,61 @@ impl ScopeVectorShard {
         scored
     }
 
+    fn scan_ivf_int8(
+        &self,
+        query: &QuantizedVector,
+        config: ShardSearchConfig,
+        allowed_record_ids: Option<&std::collections::BTreeSet<&str>>,
+    ) -> Vec<(usize, f64)> {
+        let Some(ivf) = self.ivf.as_ref() else {
+            return self.scan_int8(query, config, allowed_record_ids);
+        };
+        if ivf.clusters.is_empty() {
+            return self.scan_int8(query, config, allowed_record_ids);
+        }
+        let mut cluster_scores: Vec<(usize, f64)> = ivf
+            .clusters
+            .iter()
+            .enumerate()
+            .map(|(idx, cluster)| (idx, exact_f32_cosine(&query.unit_f32, &cluster.centroid)))
+            .collect();
+        cluster_scores.sort_by(|left, right| {
+            right.1.total_cmp(&left.1).then_with(|| left.0.cmp(&right.0))
+        });
+        let nprobe_u32 = if config.ivf_nprobe == 0 {
+            DEFAULT_IVF_NPROBE
+        } else {
+            config.ivf_nprobe
+        };
+        let nprobe = clamp_u32_to_usize(nprobe_u32, cluster_scores.len());
+        let mut scored = Vec::new();
+        for &(cluster_idx, _) in cluster_scores.iter().take(nprobe) {
+            if let Some(cluster) = ivf.clusters.get(cluster_idx) {
+                for &chunk_idx_u32 in &cluster.chunk_indices {
+                    let chunk_idx = chunk_idx_u32 as usize;
+                    let Some(chunk) = self.chunks.get(chunk_idx) else {
+                        continue;
+                    };
+                    if !is_record_allowed(&chunk.record_id, allowed_record_ids) {
+                        continue;
+                    }
+                    let score = quantized_int8_cosine(
+                        &query.int8_vector,
+                        query.scale,
+                        query.l2_norm,
+                        &chunk.int8_vector,
+                        chunk.scale,
+                        chunk.l2_norm,
+                    );
+                    scored.push((chunk_idx, score));
+                }
+            }
+        }
+        self.sort_index_scores(&mut scored);
+        self.apply_f32_top_m_rescore(&mut scored, query, config.rescore_top_m);
+        scored
+    }
+
     fn scan_f32(
         &self,
         query: &QuantizedVector,
@@ -1097,6 +1209,114 @@ impl ScopeVectorShard {
             })
         });
     }
+}
+
+fn default_ivf_nlist(chunk_count: usize) -> usize {
+    let root = (chunk_count as f64).sqrt().round() as usize;
+    root.clamp(4, MAX_IVF_CLUSTERS as usize).min(chunk_count)
+}
+
+fn chunk_unit_vec_f32(chunk: &QuantizedChunk) -> Vec<f32> {
+    if let Some(vec_f32) = chunk.f32_vector.as_ref() {
+        return vec_f32.clone();
+    }
+    let norm = chunk.l2_norm.max(f32::EPSILON);
+    chunk
+        .int8_vector
+        .iter()
+        .map(|&q| (f32::from(q) * chunk.scale) / norm)
+        .collect()
+}
+
+/// Deterministic farthest-first seeding + bounded Lloyd refinement for
+/// per-scope IVF-Flat cluster routing (zero RNG, 100% reproducible).
+fn build_ivf_routing(
+    chunks: &[QuantizedChunk],
+    dimensions: usize,
+    nlist: usize,
+) -> Option<IvfRoutingIndex> {
+    if chunks.len() < IVF_MIN_CHUNKS || nlist == 0 || dimensions == 0 {
+        return None;
+    }
+    let k = nlist.min(chunks.len()).min(MAX_IVF_CLUSTERS as usize);
+    let vectors: Vec<Vec<f32>> = chunks.iter().map(chunk_unit_vec_f32).collect();
+
+    // Deterministic farthest-first seeding starting from ordinal 0.
+    let mut centroids: Vec<Vec<f32>> = Vec::with_capacity(k);
+    centroids.push(vectors[0].clone());
+    let mut best_sim = vec![-2.0_f64; vectors.len()];
+    for _ in 1..k {
+        let Some(last_centroid) = centroids.last() else {
+            break;
+        };
+        let mut farthest_idx = 0_usize;
+        let mut lowest_sim = f64::INFINITY;
+        for (idx, vec) in vectors.iter().enumerate() {
+            let sim = exact_f32_cosine(vec, last_centroid);
+            if sim > best_sim[idx] {
+                best_sim[idx] = sim;
+            }
+            if best_sim[idx] < lowest_sim {
+                lowest_sim = best_sim[idx];
+                farthest_idx = idx;
+            }
+        }
+        centroids.push(vectors[farthest_idx].clone());
+    }
+
+    // Bounded Lloyd iterations with deterministic tie-breaking by lowest cluster index.
+    let mut assignments = vec![0_usize; vectors.len()];
+    for _ in 0..IVF_LLOYD_ITERATIONS {
+        let mut sums = vec![vec![0.0_f64; dimensions]; centroids.len()];
+        let mut counts = vec![0_usize; centroids.len()];
+        for (idx, vec) in vectors.iter().enumerate() {
+            let mut best_c = 0_usize;
+            let mut best_c_sim = f64::NEG_INFINITY;
+            for (c_idx, centroid) in centroids.iter().enumerate() {
+                let sim = exact_f32_cosine(vec, centroid);
+                if sim > best_c_sim {
+                    best_c_sim = sim;
+                    best_c = c_idx;
+                }
+            }
+            assignments[idx] = best_c;
+            counts[best_c] = counts[best_c].saturating_add(1);
+            for (d, &val) in vec.iter().enumerate() {
+                sums[best_c][d] += f64::from(val);
+            }
+        }
+        for (c_idx, sum) in sums.iter().enumerate() {
+            if counts[c_idx] == 0 {
+                continue;
+            }
+            let norm_sq: f64 = sum.iter().map(|v| v * v).sum();
+            let norm = norm_sq.sqrt();
+            if norm.is_finite() && norm > 0.0 {
+                centroids[c_idx] = sum.iter().map(|v| (*v / norm) as f32).collect();
+            }
+        }
+    }
+
+    let mut cluster_members: Vec<Vec<u32>> = vec![Vec::new(); centroids.len()];
+    for (idx, &cluster_id) in assignments.iter().enumerate() {
+        if let Ok(idx_u32) = u32::try_from(idx) {
+            cluster_members[cluster_id].push(idx_u32);
+        }
+    }
+    let clusters: Vec<IvfCluster> = centroids
+        .into_iter()
+        .zip(cluster_members)
+        .filter(|(_, members)| !members.is_empty())
+        .map(|(centroid, chunk_indices)| IvfCluster {
+            centroid,
+            chunk_indices,
+        })
+        .collect();
+    let final_nlist = u32::try_from(clusters.len()).ok()?;
+    Some(IvfRoutingIndex {
+        nlist: final_nlist,
+        clusters,
+    })
 }
 
 fn is_record_allowed(
@@ -1492,6 +1712,31 @@ fn encode_payload(shard: &ScopeVectorShard) -> Result<Vec<u8>, ShardError> {
             }
         }
     }
+    match &shard.ivf {
+        None => {
+            out.push(IVF_FLAG_ABSENT);
+        }
+        Some(ivf) => {
+            out.push(IVF_FLAG_PRESENT);
+            let cluster_count = to_u32(ivf.clusters.len())?;
+            out.extend_from_slice(&cluster_count.to_le_bytes());
+            for cluster in &ivf.clusters {
+                if cluster.centroid.len() != dim {
+                    return Err(ShardError::Corrupt(
+                        "IVF centroid length does not match shard dimensions".to_owned(),
+                    ));
+                }
+                for &val in &cluster.centroid {
+                    out.extend_from_slice(&val.to_bits().to_le_bytes());
+                }
+                let member_count = to_u32(cluster.chunk_indices.len())?;
+                out.extend_from_slice(&member_count.to_le_bytes());
+                for &chunk_idx in &cluster.chunk_indices {
+                    out.extend_from_slice(&chunk_idx.to_le_bytes());
+                }
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -1636,6 +1881,64 @@ fn decode_and_verify_shard(
         });
     }
 
+    let ivf = if reader.is_eof() {
+        None
+    } else {
+        match reader.read_u8()? {
+            IVF_FLAG_ABSENT => None,
+            IVF_FLAG_PRESENT => {
+                let cluster_count = reader.read_u32()?;
+                if cluster_count > MAX_IVF_CLUSTERS {
+                    return Err(ShardError::Corrupt(format!(
+                        "IVF cluster count {cluster_count} exceeds max {MAX_IVF_CLUSTERS}"
+                    )));
+                }
+                let mut clusters = Vec::with_capacity(to_usize(cluster_count)?);
+                for _ in 0..cluster_count {
+                    let mut centroid = Vec::with_capacity(dim_usize);
+                    for _ in 0..dim_usize {
+                        let val = f32::from_bits(reader.read_u32()?);
+                        if !val.is_finite() {
+                            return Err(ShardError::InvalidVector(
+                                "persisted IVF centroid contains NaN or Inf".to_owned(),
+                            ));
+                        }
+                        centroid.push(val);
+                    }
+                    let member_count = reader.read_u32()?;
+                    if member_count > chunk_count {
+                        return Err(ShardError::Corrupt(
+                            "IVF cluster member count exceeds shard chunk_count".to_owned(),
+                        ));
+                    }
+                    let mut chunk_indices = Vec::with_capacity(to_usize(member_count)?);
+                    for _ in 0..member_count {
+                        let idx = reader.read_u32()?;
+                        if idx >= chunk_count {
+                            return Err(ShardError::Corrupt(
+                                "IVF cluster references out-of-bounds chunk index".to_owned(),
+                            ));
+                        }
+                        chunk_indices.push(idx);
+                    }
+                    clusters.push(IvfCluster {
+                        centroid,
+                        chunk_indices,
+                    });
+                }
+                Some(IvfRoutingIndex {
+                    nlist: cluster_count,
+                    clusters,
+                })
+            }
+            other => {
+                return Err(ShardError::Corrupt(format!(
+                    "unknown IVF routing flag {other}"
+                )));
+            }
+        }
+    };
+
     if !reader.is_eof() {
         return Err(ShardError::Corrupt(
             "unexpected trailing bytes at end of shard".to_owned(),
@@ -1656,6 +1959,7 @@ fn decode_and_verify_shard(
             blake3_checksum: stored_checksum,
         },
         chunks,
+        ivf,
     })
 }
 

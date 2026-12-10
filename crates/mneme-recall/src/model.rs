@@ -598,6 +598,54 @@ impl LexicalVersion {
     }
 }
 
+/// Fixed-point denominator for calibrated hybrid fusion weights (`1_000_000` = 1.0).
+pub const FUSION_WEIGHT_SCALE_PPM: u32 = 1_000_000;
+
+/// Calibrated deterministic hybrid fusion parameters combining persistent BM25F
+/// lexical hits with persistent dense semantic hits (and separating learned
+/// dense retrieval cleanly from legacy character-trigram noise).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HybridFusionConfig {
+    /// Weight for BM25F lexical RRF contribution in parts-per-million (`1_000_000` = 1.0).
+    pub lexical_rrf_weight_ppm: u32,
+    /// Weight for learned dense semantic RRF contribution in parts-per-million (`1_000_000` = 1.0).
+    pub semantic_rrf_weight_ppm: u32,
+    /// Optional score-normalized convex blend weight for BM25F lexical (`0` = pure RRF).
+    pub lexical_convex_weight_ppm: u32,
+    /// Optional score-normalized convex blend weight for learned dense semantic (`0` = pure RRF).
+    pub semantic_convex_weight_ppm: u32,
+    /// Suppress legacy character-trigram (`Mode::Vector`) weight to `0` whenever
+    /// learned dense [`Mode::Semantic`] contributes ranked hits.
+    pub suppress_trigram_with_semantic: bool,
+}
+
+impl Default for HybridFusionConfig {
+    fn default() -> Self {
+        HybridFusionConfig {
+            lexical_rrf_weight_ppm: FUSION_WEIGHT_SCALE_PPM,
+            semantic_rrf_weight_ppm: FUSION_WEIGHT_SCALE_PPM,
+            lexical_convex_weight_ppm: 0,
+            semantic_convex_weight_ppm: 0,
+            suppress_trigram_with_semantic: true,
+        }
+    }
+}
+
+impl HybridFusionConfig {
+    /// Calibrated hybrid profile combining weighted RRF (`1.0` BM25F + `1.15` dense)
+    /// with a fixed-point convex BM25F + dense cosine blend (`0.40` lexical + `0.60` dense),
+    /// suppressing legacy trigram noise.
+    pub const fn calibrated_bm25f_dense() -> Self {
+        HybridFusionConfig {
+            lexical_rrf_weight_ppm: 1_000_000,
+            semantic_rrf_weight_ppm: 1_150_000,
+            lexical_convex_weight_ppm: 400_000,
+            semantic_convex_weight_ppm: 600_000,
+            suppress_trigram_with_semantic: true,
+        }
+    }
+}
+
 /// Optional planner, analyzer, and query-budget overrides for
 /// [`crate::Service::recall_with_options`].
 ///
@@ -629,6 +677,11 @@ pub struct RecallOptions {
     /// Optional bounded local cross-encoder / late-interaction reranker applied
     /// strictly after scope authorization, erasure fencing, and temporal pushdown.
     pub reranker: Option<crate::rerank::RerankerBinding>,
+    /// Optional calibrated hybrid BM25F + dense vector fusion parameters.
+    pub hybrid_fusion: Option<HybridFusionConfig>,
+    /// Persist the scope-partitioned segmented BM25F index under
+    /// `<workspace>/indexes/recall/<scope-blake3>/` across cold invocations.
+    pub persist_lexical_index: bool,
 }
 
 impl RecallOptions {
@@ -681,6 +734,16 @@ impl RecallOptions {
         self.reranker = Some(crate::rerank::RerankerBinding::new(reranker, config));
         self
     }
+
+    pub const fn with_hybrid_fusion(mut self, config: HybridFusionConfig) -> Self {
+        self.hybrid_fusion = Some(config);
+        self
+    }
+
+    pub const fn with_persistent_lexical_index(mut self, enabled: bool) -> Self {
+        self.persist_lexical_index = enabled;
+        self
+    }
 }
 
 /// Inspectable planner, analyzer, and query-budget diagnostics for one recall.
@@ -693,6 +756,7 @@ pub struct RecallDiagnostics {
     pub temporal_filtered_docs: Option<u64>,
     pub shard: Option<crate::shards::ShardDiagnostics>,
     pub rerank: Option<crate::rerank::RerankDiagnostics>,
+    pub lexical_wand: Option<crate::lexical_disk::WandQueryStats>,
 }
 
 /// Recall response paired with structured planner and query-budget diagnostics.
@@ -712,6 +776,8 @@ pub(crate) struct CachedIndex {
     pub(crate) lexical: LexicalStatistics,
     /// Scope-isolated, erasure-fenced bitemporal interval index over `documents`.
     pub(crate) temporal_index: crate::temporal::BitemporalIndex,
+    /// Persistent scope-partitioned segmented BM25F disk index with Block-Max WAND.
+    pub(crate) disk_lexical: Option<crate::lexical_disk::SegmentedBm25fIndex>,
     /// One model/configuration's vectors, held only for this in-memory index.
     pub(crate) semantic: Option<crate::semantic::Index>,
     /// Document position by candidate identity, so a ranking result never
@@ -740,6 +806,7 @@ impl CachedIndex {
             documents,
             lexical,
             temporal_index,
+            disk_lexical: None,
             semantic: None,
             positions,
         }
@@ -827,7 +894,7 @@ impl LexicalField {
         Self::Metadata,
     ];
 
-    pub(crate) const fn index(self) -> usize {
+    pub const fn index(self) -> usize {
         self as usize
     }
 

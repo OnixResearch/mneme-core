@@ -12,6 +12,7 @@ pub mod adapter;
 pub mod commands;
 pub mod contract;
 pub mod flow;
+pub mod schema_v1;
 pub mod spanpin;
 #[path = "extractor.rs"]
 mod supervised;
@@ -21,6 +22,14 @@ pub mod model_extractor {
         ContractBounds, EXTRACTION_CONTRACT_VERSION, ExtractedItemKind, ExtractionContract,
         ModelExtractionPayload, PreferencePolarity, WireAssertion, WireEntity, WirePreference,
         WireProcedure, WireRelation, WireTimeBounds, WireValidTime,
+    };
+    pub use crate::schema_v1::{
+        AdmittedExtractedClaim, ConsolidationExtractionReport, EXTRACTOR_SCHEMA_V1_JSON_NAME,
+        EXTRACTOR_SCHEMA_V1_VERSION, ExtractionFailureKind, ExtractionRejection, ExtractorSchemaV1,
+        ExtractorSchemaV1Payload, ProposedClaimDraftContext, SchemaV1Claim, SchemaV1Entity,
+        SchemaV1MetricBound, SchemaV1SourceSpan, SourceVerificationContext, blake3_digest,
+        build_proposed_drafts_for_admitted_claim, extractor_producer_id,
+        verify_and_admit_schema_v1,
     };
     pub use crate::spanpin::{
         BudgetDimension, ExtractionDiagnostic, PinnedSpan, QuoteContext, SpanPinBudget,

@@ -569,6 +569,10 @@ impl<'w> Service<'w> {
         if self.cached_generation != Some(generation) {
             self.indexes.clear();
             self.views.clear();
+            let _ = crate::lexical_disk::purge_stale_generation_indexes(
+                self.workspace.root(),
+                generation,
+            );
             self.cached_generation = Some(generation);
         }
         let current_revision = self.workspace.current_revision()?;
@@ -601,6 +605,7 @@ impl<'w> Service<'w> {
                         temporal_filtered_docs: None,
                         shard: None,
                         rerank: None,
+                        lexical_wand: None,
                     },
                 })
             }
@@ -661,6 +666,7 @@ impl<'w> Service<'w> {
             lexical_version: options.lexical_version,
             language_hint: options.language_hint.as_deref(),
         };
+        let custody_stamp = served.custody.custody_digest(&served.keys);
         self.run_modes(ModeRunContext {
             modes: &modes,
             is_structured_requested,
@@ -671,11 +677,17 @@ impl<'w> Service<'w> {
             query_plan: &query_plan,
             served_revision,
             generation,
+            custody_stamp,
             budget,
             progress: &mut progress,
         })?;
         self.require_generation(generation)?;
-        let mut fused = fuse(progress.candidates.clone(), &progress.ranking);
+        let fusion_config = options.hybrid_fusion.unwrap_or_default();
+        let mut fused = fuse_with_config(
+            progress.candidates.clone(),
+            &progress.ranking,
+            fusion_config,
+        );
         filter_fused_by_allowed_docs(&mut fused, index.as_ref(), allowed_docs.as_deref());
         apply_temporal_proximity(&mut fused, index.as_ref(), &temporal_plan);
         enrich_claims(&mut fused, &pinned.view, budget, &mut progress.reasons)?;
@@ -727,6 +739,7 @@ impl<'w> Service<'w> {
         }
         withhold_partial_results(request, &mut progress, &mut packed);
         let shard_diagnostics = progress.shard_diagnostics.clone();
+        let lexical_wand = progress.lexical_wand;
         let response = finish_response(
             CompletionContext {
                 request,
@@ -742,7 +755,7 @@ impl<'w> Service<'w> {
             progress,
             packed,
         );
-        self.confirm_publication(&served, generation, budget)?;
+        self.confirm_publication(&served, &request.scope, generation, budget)?;
         // Only an index whose custody was just confirmed is kept.
         if let Some(index) = index.take() {
             self.indexes.insert(key, &pinned, index);
@@ -755,6 +768,7 @@ impl<'w> Service<'w> {
             temporal_filtered_docs,
             shard: shard_diagnostics,
             rerank: rerank_diagnostics,
+            lexical_wand,
         };
         Ok(crate::model::PlannedResponse {
             response,
@@ -773,11 +787,18 @@ impl<'w> Service<'w> {
             query_plan,
             served_revision,
             generation,
+            custody_stamp,
             budget,
             progress,
         } = context;
         if modes.use_lexical {
-            progress.add_lexical(index.as_ref(), query_plan, modes.fallback_lexical, budget)?;
+            progress.add_lexical(
+                index.as_ref(),
+                request.max_items,
+                query_plan,
+                modes.fallback_lexical,
+                budget,
+            )?;
         }
         if modes.use_vector {
             progress.add_vector(index.as_ref(), query_plan, budget)?;
@@ -791,10 +812,17 @@ impl<'w> Service<'w> {
                 query_plan,
                 served_revision,
                 generation,
+                custody_stamp,
                 budget: &mut *budget,
             })?;
             if needs_lexical_fallback && request.allow_fallback && !modes.use_lexical {
-                progress.add_lexical(index.as_ref(), query_plan, true, budget)?;
+                progress.add_lexical(
+                    index.as_ref(),
+                    request.max_items,
+                    query_plan,
+                    true,
+                    budget,
+                )?;
             }
         }
         if modes.use_graph_ppr {
@@ -826,6 +854,7 @@ impl<'w> Service<'w> {
     fn confirm_publication(
         &mut self,
         served: &crate::engine::reuse::Served,
+        scope: &mneme_core::ScopeId,
         generation: u64,
         budget: &mut WorkBudget,
     ) -> AttemptResult<()> {
@@ -836,6 +865,7 @@ impl<'w> Service<'w> {
         if outcome.is_err() {
             self.indexes.clear();
             self.views.clear();
+            let _ = crate::lexical_disk::tombstone_and_unlink_scope_index(&root, scope);
         }
         outcome
     }
@@ -881,9 +911,9 @@ impl<'w> Service<'w> {
         let index = if modes.needs_index() {
             Some(self.take_index(
                 &key,
-                &served.pinned,
+                &served,
                 request,
-                options.language_hint.as_deref(),
+                options,
                 budget,
             )?)
         } else {
@@ -899,25 +929,71 @@ impl<'w> Service<'w> {
     }
 
     /// Take the index cached for this request and built from this very view,
-    /// or build one.
+    /// or build one and mount/persist its custody-fenced segmented BM25F disk index.
     fn take_index(
         &mut self,
         key: &IndexKey,
-        pinned: &std::sync::Arc<PinnedView>,
+        served: &crate::engine::reuse::Served,
         request: &crate::model::Request,
-        language_hint: Option<&str>,
+        options: &crate::model::RecallOptions,
         budget: &mut WorkBudget,
     ) -> AttemptResult<crate::model::CachedIndex> {
+        let pinned = &served.pinned;
         if let Some(index) = self.indexes.take(key, pinned) {
             return Ok(index);
         }
-        crate::lookup::build_index(
+        let mut built = crate::lookup::build_index(
             &pinned.view,
             request,
             &pinned.sources,
-            language_hint,
+            options.language_hint.as_deref(),
             budget,
-        )
+        )?;
+        let fence = lexical_fence_for(key, served);
+        let root = self.workspace.root();
+        let disk_index = match crate::lexical_disk::SegmentedBm25fIndex::load_from_disk(root, &fence)
+        {
+            Ok(crate::lexical_disk::LexicalLoadOutcome::Hit(loaded))
+                if loaded.total_docs() as usize == built.documents.len() =>
+            {
+                loaded
+            }
+            Ok(crate::lexical_disk::LexicalLoadOutcome::StaleRevision { mut index, .. }) => {
+                let inputs: Vec<crate::lexical_disk::LexicalDocInput> = built
+                    .documents
+                    .iter()
+                    .map(crate::lexical_disk::LexicalDocInput::from_indexed)
+                    .collect();
+                let current_ids: std::collections::BTreeSet<String> =
+                    inputs.iter().map(|d| d.doc_id.clone()).collect();
+                let updated = if inputs.len() <= 64 {
+                    crate::lexical_disk::SegmentedBm25fIndex::build(&fence, &inputs)
+                } else if index.apply_delta(&fence, &current_ids, &inputs).is_ok() {
+                    index
+                } else {
+                    crate::lexical_disk::SegmentedBm25fIndex::build(&fence, &inputs)
+                };
+                if options.persist_lexical_index {
+                    let _ = updated.save_to_disk(root);
+                }
+                updated
+            }
+            _ => {
+                let inputs: Vec<crate::lexical_disk::LexicalDocInput> = built
+                    .documents
+                    .iter()
+                    .map(crate::lexical_disk::LexicalDocInput::from_indexed)
+                    .collect();
+                let fresh = crate::lexical_disk::SegmentedBm25fIndex::build(&fence, &inputs);
+                if options.persist_lexical_index {
+                    // Best-effort persistence: read-only workspaces operate cleanly in-memory.
+                    let _ = fresh.save_to_disk(root);
+                }
+                fresh
+            }
+        };
+        built.disk_lexical = Some(disk_index);
+        Ok(built)
     }
 
     /// The pinned view for this request: a cached view when its pinned state is
@@ -1535,6 +1611,7 @@ struct ModeRunContext<'a> {
     query_plan: &'a QueryPlanContext<'a>,
     served_revision: mneme_core::WorkspaceRevisionId,
     generation: u64,
+    custody_stamp: [u8; 32],
     budget: &'a mut WorkBudget,
     progress: &'a mut Progress,
 }
@@ -1627,6 +1704,7 @@ struct Progress {
     execution: crate::model::Execution,
     reasons: Vec<String>,
     shard_diagnostics: Option<crate::shards::ShardDiagnostics>,
+    lexical_wand: Option<crate::lexical_disk::WandQueryStats>,
 }
 
 struct SemanticModeContext<'a> {
@@ -1637,6 +1715,7 @@ struct SemanticModeContext<'a> {
     query_plan: &'a QueryPlanContext<'a>,
     served_revision: mneme_core::WorkspaceRevisionId,
     generation: u64,
+    custody_stamp: [u8; 32],
     budget: &'a mut WorkBudget,
 }
 
@@ -1664,6 +1743,7 @@ impl Default for Progress {
             execution: crate::model::Execution::Complete,
             reasons: Vec::new(),
             shard_diagnostics: None,
+            lexical_wand: None,
         }
     }
 }
@@ -1677,6 +1757,7 @@ impl Progress {
     fn add_lexical(
         &mut self,
         index: Option<&crate::model::CachedIndex>,
+        max_items: usize,
         query_plan: &QueryPlanContext<'_>,
         is_fallback: bool,
         budget: &mut WorkBudget,
@@ -1684,7 +1765,11 @@ impl Progress {
         let index = index.ok_or_else(|| {
             crate::failure::QueryError::InvalidRequest("lexical index was not built".to_owned())
         })?;
-        let entries = lexical_rank_planned(index, query_plan, budget)?;
+        let (entries, wand_stats) =
+            lexical_rank_planned_with_stats(index, max_items, query_plan, budget)?;
+        if let Some(stats) = wand_stats {
+            self.lexical_wand = Some(stats);
+        }
         for (id, score) in &entries {
             budget.charge(1)?;
             let Some(document) = index.document(id) else {
@@ -1784,6 +1869,7 @@ impl Progress {
             query_plan,
             served_revision,
             generation,
+            custody_stamp,
             budget,
         } = context;
         let Some(semantic) = request.semantic.as_ref() else {
@@ -1813,6 +1899,8 @@ impl Progress {
             chunk_overlap_bytes: options.chunk_overlap_bytes.unwrap_or(0),
             shard_search: options.shard_search.unwrap_or_default(),
             generation,
+            custody_stamp,
+            language_hint: query_plan.language_hint,
             budget: &mut *budget,
         })?;
         self.record_semantic_run(index, served_revision, budget, run)
@@ -2667,21 +2755,96 @@ fn stopped_mode(mode: crate::model::Mode, stop: Stop) -> crate::model::ModeRepor
     }
 }
 
+fn lexical_fence_for(
+    key: &IndexKey,
+    served: &crate::engine::reuse::Served,
+) -> crate::lexical_disk::LexicalFence {
+    let temporal_mode = match key.temporal {
+        crate::model::TemporalMode::Current => 0,
+        crate::model::TemporalMode::Historical => 1,
+        crate::model::TemporalMode::Inspection => 2,
+    };
+    crate::lexical_disk::LexicalFence {
+        scope: key.scope.clone(),
+        revision: key.revision,
+        eligibility_generation: key.generation,
+        key_tree_stamp: served.custody.custody_digest(&served.keys),
+        analyzer_version: crate::lookup::LEXICAL_INDEX_VERSION.to_owned(),
+        language_hint: key.language_hint.clone(),
+        temporal_mode,
+        at_nanos: i128::from(key.at.nanos()),
+        include_disputed: key.include_disputed,
+        include_hypothetical: key.include_hypothetical,
+        access_digest: crate::lexical_disk::authorization_digest(&key.authorized),
+    }
+}
+
 pub(crate) fn lexical_rank_planned(
     index: &crate::model::CachedIndex,
     query_plan: &QueryPlanContext<'_>,
     budget: &mut WorkBudget,
 ) -> AttemptResult<Vec<(String, f64)>> {
-    let query_terms: std::collections::BTreeSet<String> =
-        crate::lookup::lexical_terms_with_language(
-            query_plan.effective_query,
-            query_plan.language_hint,
-        )
-        .into_iter()
-        .collect();
+    lexical_rank_planned_with_stats(index, index.documents.len().max(64), query_plan, budget)
+        .map(|(entries, _)| entries)
+}
+
+type LexicalRankOutput = (
+    Vec<(String, f64)>,
+    Option<crate::lexical_disk::WandQueryStats>,
+);
+
+fn lexical_rank_planned_with_stats(
+    index: &crate::model::CachedIndex,
+    max_items: usize,
+    query_plan: &QueryPlanContext<'_>,
+    budget: &mut WorkBudget,
+) -> AttemptResult<LexicalRankOutput> {
+    let query_terms_vec = crate::lookup::lexical_terms_with_language(
+        query_plan.effective_query,
+        query_plan.language_hint,
+    );
+    let query_terms: std::collections::BTreeSet<String> = query_terms_vec.into_iter().collect();
     if query_terms.is_empty() {
-        return temporal_only_rank(index, query_plan, budget);
+        return temporal_only_rank(index, query_plan, budget).map(|entries| (entries, None));
     }
+    let query_lower = query_plan.effective_query.to_lowercase();
+
+    // Fast path: Block-Max WAND over the mounted custody-fenced segmented BM25F disk index.
+    if query_plan.lexical_version == crate::model::LexicalVersion::Bm25fV3
+        && let Some(disk_idx) = index.disk_lexical.as_ref()
+    {
+        let allowed_ids: Option<std::collections::BTreeSet<&str>> =
+            query_plan.allowed_docs.map(|allowed| {
+                allowed
+                    .iter()
+                    .filter_map(|doc_idx| index.documents.get(*doc_idx).map(|doc| doc.id.as_str()))
+                    .collect()
+            });
+        // Keep exact full-match cardinality on small corpora (<= 256 docs) and
+        // engage Block-Max WAND top-K pruning on larger corpora.
+        let top_k = if index.documents.len() <= 256 {
+            index.documents.len()
+        } else {
+            max_items.saturating_mul(16).max(256)
+        };
+        let term_list: Vec<String> = query_terms.into_iter().collect();
+        let (hits, stats) = disk_idx.search_bm25f_wand(&term_list, top_k, allowed_ids.as_ref());
+        budget.charge(stats.docs_scored.max(1))?;
+        let mut entries: Vec<(String, f64)> = hits
+            .into_iter()
+            .map(|hit| {
+                let is_phrase = !query_lower.is_empty()
+                    && index
+                        .document(&hit.doc_id)
+                        .is_some_and(|doc| doc.normalized.contains(&query_lower));
+                let score = hit.score + if is_phrase { 1.0 } else { 0.0 };
+                (hit.doc_id, score)
+            })
+            .collect();
+        sort_rank(&mut entries);
+        return Ok((entries, Some(stats)));
+    }
+
     let weights: Vec<(&str, f64)> = query_terms
         .iter()
         .map(|term| (term.as_str(), index.lexical.idf(term)))
@@ -2692,7 +2855,6 @@ pub(crate) fn lexical_rank_planned(
         .iter()
         .map(|(_, idf)| idf * (LEXICAL_K1 + 1.0))
         .sum();
-    let query_lower = query_plan.effective_query.to_lowercase();
     let capacity = query_plan
         .allowed_docs
         .map_or(index.documents.len(), <[usize]>::len);
@@ -2728,7 +2890,7 @@ pub(crate) fn lexical_rank_planned(
         }
     }
     sort_rank(&mut entries);
-    Ok(entries)
+    Ok((entries, None))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2987,21 +3149,47 @@ fn add_candidate(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn fuse(
     candidates: std::collections::BTreeMap<String, crate::model::Candidate>,
     rankings: &[(crate::model::Mode, Vec<(String, f64)>)],
+) -> Vec<crate::model::Candidate> {
+    fuse_with_config(
+        candidates,
+        rankings,
+        crate::model::HybridFusionConfig::default(),
+    )
+}
+
+fn fuse_with_config(
+    candidates: std::collections::BTreeMap<String, crate::model::Candidate>,
+    rankings: &[(crate::model::Mode, Vec<(String, f64)>)],
+    config: crate::model::HybridFusionConfig,
 ) -> Vec<crate::model::Candidate> {
     let mut fused = candidates;
     let has_lexical_ranking = rankings
         .iter()
         .any(|(mode, ranking)| *mode == crate::model::Mode::Lexical && !ranking.is_empty());
+    let has_semantic_ranking = rankings
+        .iter()
+        .any(|(mode, ranking)| *mode == crate::model::Mode::Semantic && !ranking.is_empty());
+    let scale = f64::from(crate::model::FUSION_WEIGHT_SCALE_PPM);
     for (mode, ranking) in rankings {
-        let weight = if *mode == crate::model::Mode::Vector && has_lexical_ranking {
-            VECTOR_RRF_WEIGHT_WITH_LEXICAL
-        } else if *mode == crate::model::Mode::Semantic {
-            SEMANTIC_RRF_WEIGHT
-        } else {
-            1.0
+        let weight = match mode {
+            crate::model::Mode::Vector => {
+                if has_semantic_ranking && config.suppress_trigram_with_semantic {
+                    0.0
+                } else if has_lexical_ranking {
+                    VECTOR_RRF_WEIGHT_WITH_LEXICAL
+                } else {
+                    1.0
+                }
+            }
+            crate::model::Mode::Semantic => {
+                (f64::from(config.semantic_rrf_weight_ppm) / scale) * SEMANTIC_RRF_WEIGHT
+            }
+            crate::model::Mode::Lexical => f64::from(config.lexical_rrf_weight_ppm) / scale,
+            crate::model::Mode::Structured | crate::model::Mode::GraphPpr => 1.0,
         };
         for (rank, (id, _raw)) in ranking.iter().enumerate() {
             if let Some(candidate) = fused.get_mut(id) {
@@ -3010,6 +3198,22 @@ fn fuse(
                 candidate
                     .score_components
                     .insert(format!("rrf-{}", mode.name()), contribution);
+            }
+        }
+    }
+    if config.lexical_convex_weight_ppm > 0 || config.semantic_convex_weight_ppm > 0 {
+        let w_lex = f64::from(config.lexical_convex_weight_ppm) / scale;
+        let w_sem = f64::from(config.semantic_convex_weight_ppm) / scale;
+        let rrf_unit = 1.0 / (RRF_K + 1.0);
+        for candidate in fused.values_mut() {
+            let lex_norm = pre_rrf_normalized_score(candidate, Some(crate::model::Mode::Lexical));
+            let sem_norm = pre_rrf_normalized_score(candidate, Some(crate::model::Mode::Semantic));
+            let blend = (w_lex * lex_norm + w_sem * sem_norm) * rrf_unit;
+            if blend > 0.0 {
+                candidate.score += blend;
+                candidate
+                    .score_components
+                    .insert("convex-hybrid".to_owned(), blend);
             }
         }
     }

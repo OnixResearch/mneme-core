@@ -71,6 +71,34 @@ impl CustodyMark {
     pub(crate) fn scopes(&self) -> std::collections::BTreeSet<mneme_core::ScopeId> {
         self.punctures.keys().cloned().collect()
     }
+
+    /// Canonical 32-byte BLAKE3 digest combining `keys`, active suppressions,
+    /// and every scope's key puncture barriers for fail-closed persistent index fencing.
+    pub(crate) fn custody_digest(&self, keys: &integrity::KeyTreeStamp) -> [u8; 32] {
+        let mut hasher =
+            mneme_core::hashing::StreamingHasher::new(mneme_core::HashAlgorithm::Blake3);
+        hasher.update(b"mneme.recall.custody-mark.v1\0");
+        hasher.update(&keys.digest());
+        hasher.update(&(self.suppressions.len() as u64).to_le_bytes());
+        for suppression in &self.suppressions {
+            let repr = format!("{suppression:?}");
+            hasher.update(&(repr.len() as u64).to_le_bytes());
+            hasher.update(repr.as_bytes());
+        }
+        hasher.update(&(self.punctures.len() as u64).to_le_bytes());
+        for (scope, barriers) in &self.punctures {
+            let scope_str = scope.to_string();
+            hasher.update(&(scope_str.len() as u64).to_le_bytes());
+            hasher.update(scope_str.as_bytes());
+            hasher.update(&(barriers.len() as u64).to_le_bytes());
+            for barrier in barriers {
+                let repr = format!("{barrier:?}");
+                hasher.update(&(repr.len() as u64).to_le_bytes());
+                hasher.update(repr.as_bytes());
+            }
+        }
+        hasher.finish()
+    }
 }
 
 /// One pinned view served to a recall attempt, the custody state it was served

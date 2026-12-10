@@ -1658,8 +1658,33 @@ fn proposal_drafts(
         .ok_or_else(|| "the proposal cites no exact bytes".to_owned())?;
     let claim = proposed_claim(view, proposal)?;
     let identities = DraftIdentities::for_proposal(request, &proposal.proposal_id);
+
+    // Wave 16 Conservation of Epistemic Warrant check: verify non-empty
+    // read-set grounding and zero self-citation loops before admitting drafts.
+    let read_set: Vec<mneme_core::RecordId> = proposal
+        .premises
+        .iter()
+        .map(|entry| entry.record_id)
+        .collect();
+    let warrant_candidate = mneme_memory::DerivedClaimCandidate {
+        candidate_id: Some(identities.assertion.record_id),
+        claimed_posture: mneme_memory::EpistemicPosture::UnverifiedProposal,
+        claimed_belief_num: 1,
+        claimed_belief_denom: 2,
+        read_set: read_set.clone(),
+    };
+    let no_drift = std::collections::BTreeSet::new();
+    if let mneme_memory::WarrantDecision::Refused { violations } =
+        mneme_memory::audit_epistemic_warrant(view, &read_set, &warrant_candidate, &no_drift)
+    {
+        return Err(format!(
+            "proposal failed Wave 16 warrant conservation audit ({} violation(s))",
+            violations.len()
+        ));
+    }
+
     let evidence = evidence_draft(request, &identities, premise, span);
-    let assertion = assertion_draft(request, &identities, claim);
+    let assertion = assertion_draft(request, &identities, &proposal.premises, claim);
     Ok(ProposalDrafts {
         evidence,
         assertion,
@@ -1730,10 +1755,22 @@ fn evidence_draft(
     )
 }
 
+/// Extract the pinned `artifact=<digest>` from `ExtractorDescriptor::revision`,
+/// falling back to `extractor.identity` when no artifact segment is encoded.
+fn extractor_model_digest(extractor: &crate::ExtractorDescriptor) -> &str {
+    extractor
+        .revision
+        .split(';')
+        .find_map(|segment| segment.strip_prefix("artifact="))
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(extractor.identity.as_str())
+}
+
 /// The proposed-assertion draft for one proposal's claim.
 fn assertion_draft(
     request: &WorkspaceJob,
     identities: &DraftIdentities,
+    premises: &[crate::ProposalPremise],
     claim: ProposedClaim,
 ) -> mneme_store::RecordDraft {
     let ProposedClaim {
@@ -1751,6 +1788,14 @@ fn assertion_draft(
             extractor.prompt_digest.as_str(),
         )
     });
+    let producer_owned: Option<String> = match (request.extractor.as_ref(), model_provenance.as_ref()) {
+        (Some(extractor), Some(provenance)) => Some(crate::schema_v1::extractor_producer_id(
+            extractor_model_digest(extractor),
+            &provenance.grammar_digest,
+        )),
+        _ => None,
+    };
+    let asserted_by = producer_owned.as_deref().unwrap_or(request.actor.as_str());
     let mut draft = mneme_memory::build_proposed_assertion(
         identities.assertion.record_id,
         identities.assertion.revision_id,
@@ -1765,7 +1810,7 @@ fn assertion_draft(
             } else {
                 mneme_core::Origin::Inference
             },
-            asserted_by: &request.actor,
+            asserted_by,
             valid_time,
             evidence: &[mneme_core::Reference::local(
                 identities.evidence.record_id,
@@ -1775,6 +1820,30 @@ fn assertion_draft(
             superseded_by: None,
         },
     );
+    // Tag exact causal `read-set` lineage with pinned premise SourceRevision references.
+    let read_set_refs: Vec<mneme_core::Value> = premises
+        .iter()
+        .map(|premise| {
+            mneme_core::Reference::pinned(
+                premise.record_id,
+                premise.revision_id,
+                mneme_core::RecordKind::SourceRevision,
+            )
+            .to_value()
+        })
+        .collect();
+    if !read_set_refs.is_empty() {
+        draft.payload.insert(
+            mneme_core::Symbol::from(mneme_memory::READ_SET_FIELD),
+            mneme_core::Value::sequence(read_set_refs),
+        );
+    }
+    if producer_owned.is_some() {
+        draft.payload.insert(
+            mneme_core::Symbol::from("x-requested-by"),
+            mneme_core::Value::string(request.actor.clone()),
+        );
+    }
     if let Some(uncertainty) = uncertainty {
         draft.payload.insert(
             mneme_core::Symbol::from("uncertainty"),
