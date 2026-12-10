@@ -539,6 +539,9 @@ fn recorded_entry(
 struct SharedFacts {
     /// The genesis revision of the workspace this cache may serve.
     genesis: Option<mneme_core::WorkspaceRevisionId>,
+    /// Last `(root_identity, PRAGMA schema_version)` whose DDL migrations and
+    /// additive indexes were verified on a writable open.
+    verified_schema: Option<((u64, u64), i64)>,
     facts: RecordCache,
 }
 
@@ -608,6 +611,18 @@ impl SharedRecordCache {
                 Ok(())
             }
         }
+    }
+
+    /// Whether a writable open on `identity` already verified every DDL
+    /// migration and index for SQLite `schema_version`.
+    fn has_verified_schema(&self, identity: (u64, u64), schema_version: i64) -> bool {
+        self.lock().verified_schema == Some((identity, schema_version))
+    }
+
+    /// Record that a writable open on `identity` completed every DDL check for
+    /// SQLite `schema_version`.
+    fn mark_verified_schema(&self, identity: (u64, u64), schema_version: i64) {
+        self.lock().verified_schema = Some((identity, schema_version));
     }
 }
 
@@ -1069,6 +1084,19 @@ CREATE INDEX IF NOT EXISTS record_membership_closed
     ON record_membership(last_sequence, first_sequence) WHERE last_sequence IS NOT NULL;
 "#;
 
+/// Additive lookup indexes that keep single-record commit validation and HLC
+/// watermark reads O(log N) / O(1) at 100k+ records.
+///
+/// Created idempotently on every writable open (new and existing ledgers) so
+/// `ensure_revisions_unused` never full-scans `records` and `read_max_hlc`
+/// never full-scans `revisions`.
+const SCALE_INDEX_DDL: &str = r#"
+CREATE INDEX IF NOT EXISTS records_revision_id
+    ON records(revision_id);
+CREATE INDEX IF NOT EXISTS revisions_hlc
+    ON revisions(COALESCE(hlc_physical_ns, committed_at_ns), COALESCE(hlc_logical, 0));
+"#;
+
 const RETENTION_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS retention_operations (
     operation_id TEXT PRIMARY KEY,
@@ -1443,6 +1471,8 @@ pub struct Workspace {
     shared: Option<SharedRecordCache>,
     /// Whether this handle was opened in strictly read-only mode.
     is_read_only: bool,
+    /// Whether the opened ledger's `revisions` table has HLC columns.
+    has_hlc_columns: bool,
     /// Last observed Hybrid Logical Clock timestamp for this handle.
     hlc_last: std::cell::Cell<mneme_kernel::hlc::HybridTimestamp>,
     /// Maximum permitted HLC physical clock skew in nanoseconds.
@@ -1674,6 +1704,8 @@ impl Workspace {
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         transaction.execute_batch(DDL)?;
         transaction.execute_batch(MEMBERSHIP_DDL)?;
+        transaction.execute_batch(MEMBERSHIP_INDEX_DDL)?;
+        transaction.execute_batch(SCALE_INDEX_DDL)?;
         transaction.execute_batch(RETENTION_DDL)?;
         transaction.execute_batch(index::METADATA_PROJECTION_DDL)?;
         transaction.execute_batch(index::DOCUMENT_REF_PROJECTION_DDL)?;
@@ -1778,31 +1810,7 @@ impl Workspace {
                 "ledger has no readable current revision".to_owned(),
             ));
         }
-        connection.execute_batch(RETENTION_DDL)?;
-        ensure_retention_format(&connection)?;
-        // The ledger's membership representation is upgraded in place before
-        // any read or write can observe it. A ledger that does not reconstruct
-        // is refused untouched, so the open fails closed instead of serving
-        // unverified membership.
-        history::migrate_membership_format(&mut connection)?;
-        connection.execute_batch(MEMBERSHIP_INDEX_DDL)?;
-        index::migrate_metadata_projection(&root, &mut connection)?;
-        index::migrate_document_ref_projection(&root, &mut connection)?;
-        merkle::ensure_history_tree(&mut connection)?;
-        connection.execute_batch(searchtree::MANIFEST_MAP_DDL)?;
-        connection.execute_batch(planning::BASE_PUBLICATIONS_DDL)?;
-        connection.execute_batch(publishing::RECOVERY_DDL)?;
-        connection.execute_batch(branch::BRANCH_DDL)?;
-        branch::migrate_branch_schema(&mut connection)?;
-        custody::ensure_encrypted_scopes(&connection, &root)?;
-        // A restore that was interrupted before its ledger was applied leaves
-        // the restore marker behind; every read checks it live in the ledger, so
-        // no handle relies on what it saw when it was opened.
         let identity = reads::root_identity(&root)?;
-        // Binding comes last, once the ledger is known to be readable: a cache
-        // bound to another workspace refuses this one before a handle exists.
-        debug_assert!(version == LAYOUT_VERSION);
-        debug_assert!(root.is_absolute());
         let shared = match shared {
             Some(cache) => {
                 cache.bind(read_genesis(&connection)?)?;
@@ -1810,7 +1818,50 @@ impl Workspace {
             }
             None => None,
         };
-        let hlc_last = read_max_hlc(&connection)?;
+        let schema_version: i64 =
+            connection.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
+        let is_schema_verified = shared
+            .as_ref()
+            .is_some_and(|cache| cache.has_verified_schema(identity, schema_version));
+        if is_schema_verified {
+            merkle::ensure_history_tree_fast(&mut connection)?;
+            if std::fs::symlink_metadata(root.join(crate::keytree::KEYTREE_DIRECTORY))
+                .is_ok_and(|metadata| metadata.is_dir())
+            {
+                custody::ensure_encrypted_scopes(&connection, &root)?;
+            }
+        } else {
+            ensure_additive_columns(&connection)?;
+            connection.execute_batch(RETENTION_DDL)?;
+            ensure_retention_format(&connection)?;
+            // The ledger's membership representation is upgraded in place before
+            // any read or write can observe it. A ledger that does not reconstruct
+            // is refused untouched, so the open fails closed instead of serving
+            // unverified membership.
+            history::migrate_membership_format(&mut connection)?;
+            connection.execute_batch(MEMBERSHIP_INDEX_DDL)?;
+            connection.execute_batch(SCALE_INDEX_DDL)?;
+            index::migrate_metadata_projection(&root, &mut connection)?;
+            index::migrate_document_ref_projection(&root, &mut connection)?;
+            merkle::ensure_history_tree(&mut connection)?;
+            connection.execute_batch(searchtree::MANIFEST_MAP_DDL)?;
+            connection.execute_batch(planning::BASE_PUBLICATIONS_DDL)?;
+            connection.execute_batch(publishing::RECOVERY_DDL)?;
+            connection.execute_batch(branch::BRANCH_DDL)?;
+            branch::migrate_branch_schema(&mut connection)?;
+            custody::ensure_encrypted_scopes(&connection, &root)?;
+            if let Some(cache) = &shared {
+                let verified_version: i64 =
+                    connection.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
+                cache.mark_verified_schema(identity, verified_version);
+            }
+        }
+        // A restore that was interrupted before its ledger was applied leaves
+        // the restore marker behind; every read checks it live in the ledger, so
+        // no handle relies on what it saw when it was opened.
+        debug_assert!(version == LAYOUT_VERSION);
+        debug_assert!(root.is_absolute());
+        let hlc_last = read_max_hlc_with(&connection, true)?;
         Ok(Workspace {
             root,
             connection: std::cell::RefCell::new(connection),
@@ -1824,6 +1875,7 @@ impl Workspace {
             records: std::cell::RefCell::new(RecordCache::default()),
             shared,
             is_read_only: false,
+            has_hlc_columns: true,
             hlc_last: std::cell::Cell::new(hlc_last),
             hlc_max_skew_ns: mneme_kernel::hlc::DEFAULT_MAX_SKEW_NS,
             trace: std::cell::Cell::new(reads::ReadTrace::default()),
@@ -1957,7 +2009,8 @@ impl Workspace {
             }
             None => None,
         };
-        let hlc_last = read_max_hlc(&connection)?;
+        let has_hlc_columns = has_revision_hlc_columns(&connection)?;
+        let hlc_last = read_max_hlc_with(&connection, has_hlc_columns)?;
         Ok(Workspace {
             root,
             connection: std::cell::RefCell::new(connection),
@@ -1971,6 +2024,7 @@ impl Workspace {
             records: std::cell::RefCell::new(RecordCache::default()),
             shared,
             is_read_only: true,
+            has_hlc_columns,
             hlc_last: std::cell::Cell::new(hlc_last),
             hlc_max_skew_ns: mneme_kernel::hlc::DEFAULT_MAX_SKEW_NS,
             trace: std::cell::Cell::new(reads::ReadTrace::default()),
@@ -1997,7 +2051,7 @@ impl Workspace {
     /// Current Hybrid Logical Clock watermark observed by this workspace handle
     /// or persisted in the ledger, whichever is newer.
     pub fn current_hlc(&self) -> crate::error::Result<mneme_kernel::hlc::HybridTimestamp> {
-        let stored = read_max_hlc(&*self.ledger()?)?;
+        let stored = read_max_hlc_with(&*self.ledger()?, self.has_hlc_columns)?;
         let local = self.hlc_last.get();
         let newest = if mneme_kernel::hlc::is_before(local, stored) {
             self.hlc_last.set(stored);
@@ -3539,13 +3593,14 @@ impl Workspace {
         let before = before_sequence
             .map(|sequence| db_i64(sequence, "sequence"))
             .transpose()?;
-        let has_hlc = has_revision_hlc_columns(connection)?;
-        let query = if has_hlc {
+        let query = if self.has_hlc_columns {
             "SELECT records.revision_id, records.kind, records.envelope_digest,
                     records.payload_digest, records.full_digest, records.recorded_order,
                     revisions.revision_id, revisions.actor, revisions.committed_at_ns,
-                    revisions.hlc_physical_ns, revisions.hlc_logical
-             FROM records LEFT JOIN revisions ON revisions.sequence = records.recorded_order
+                    revisions.hlc_physical_ns, revisions.hlc_logical, blobs.algorithm
+             FROM records
+             LEFT JOIN revisions ON revisions.sequence = records.recorded_order
+             LEFT JOIN blobs ON blobs.digest = records.full_digest
              WHERE records.record_id = ?1
                AND (?2 IS NULL OR records.recorded_order < ?2)
              ORDER BY records.recorded_order DESC, records.recorded_at_ns DESC,
@@ -3554,14 +3609,16 @@ impl Workspace {
             "SELECT records.revision_id, records.kind, records.envelope_digest,
                     records.payload_digest, records.full_digest, records.recorded_order,
                     revisions.revision_id, revisions.actor, revisions.committed_at_ns,
-                    NULL, NULL
-             FROM records LEFT JOIN revisions ON revisions.sequence = records.recorded_order
+                    NULL, NULL, blobs.algorithm
+             FROM records
+             LEFT JOIN revisions ON revisions.sequence = records.recorded_order
+             LEFT JOIN blobs ON blobs.digest = records.full_digest
              WHERE records.record_id = ?1
                AND (?2 IS NULL OR records.recorded_order < ?2)
              ORDER BY records.recorded_order DESC, records.recorded_at_ns DESC,
                       records.revision_id DESC"
         };
-        let mut statement = connection.prepare(query)?;
+        let mut statement = connection.prepare_cached(query)?;
         let mut rows =
             statement.query(rusqlite::params![record_id.as_bytes().as_slice(), before])?;
         let mut stored = Vec::with_capacity(MAX_RECORD_REVISION_PAGE + 1);
@@ -3591,7 +3648,28 @@ impl Workspace {
         generation: u64,
         context: mneme_core::WorkspaceRevisionId,
     ) -> crate::error::Result<RecordRevisionCommitPage> {
-        let lengths = BlobIndex::new();
+        let mut lengths = BlobIndex::new();
+        for row in &stored {
+            if let Ok(key) = digest_32(&row.full_digest) {
+                let algorithm = parse_blob_algorithm(row.blob_algorithm.as_deref())?;
+                if let Ok(digest) = mneme_core::ContentDigest::from_parts(
+                    algorithm,
+                    mneme_core::EncodingProfile::CanonicalBinaryV1,
+                    mneme_core::ValueBoundary::FullRecord,
+                    key,
+                ) {
+                    lengths.insert(
+                        key,
+                        (
+                            digest,
+                            0,
+                            mneme_core::EncodingProfile::CanonicalBinaryV1,
+                            mneme_core::ValueBoundary::FullRecord,
+                        ),
+                    );
+                }
+            }
+        }
         let mut entries = Vec::with_capacity(stored.len());
         for row in stored {
             let kind = mneme_core::RecordKind::parse(&row.kind).ok_or_else(|| {
@@ -3642,13 +3720,13 @@ impl Workspace {
         sequence: u64,
     ) -> crate::error::Result<Option<mneme_core::WorkspaceRevisionId>> {
         let _fence = self.begin_read()?;
-        let stored = self
-            .ledger()?
-            .query_row(
-                "SELECT revision_id FROM revisions WHERE sequence = ?1",
-                rusqlite::params![db_i64(sequence, "sequence")?],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
+        let db = self.ledger()?;
+        let mut statement =
+            db.prepare_cached("SELECT revision_id FROM revisions WHERE sequence = ?1")?;
+        let stored = statement
+            .query_row(rusqlite::params![db_i64(sequence, "sequence")?], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
             .optional()?;
         let Some(bytes) = stored else {
             return Ok(None);
@@ -3838,6 +3916,7 @@ struct StoredRecordCommit {
     envelope_digest: Vec<u8>,
     payload_digest: Vec<u8>,
     full_digest: Vec<u8>,
+    blob_algorithm: Option<String>,
     commit: RevisionCommit,
 }
 
@@ -3860,6 +3939,7 @@ fn read_record_commit_row(
     };
     let hlc_physical_ns = row.get::<_, Option<i64>>(9)?;
     let hlc_logical = row.get::<_, Option<i64>>(10)?;
+    let blob_algorithm = row.get::<_, Option<String>>(11)?;
     let hlc = match (hlc_physical_ns, hlc_logical) {
         (Some(physical_ns), Some(logical)) => Some(mneme_kernel::hlc::HybridTimestamp {
             physical_ns,
@@ -3880,6 +3960,7 @@ fn read_record_commit_row(
         envelope_digest: row.get(2)?,
         payload_digest: row.get(3)?,
         full_digest: row.get(4)?,
+        blob_algorithm,
         commit,
     })
 }
@@ -4124,12 +4205,60 @@ fn open_connection(root: &std::path::Path) -> crate::error::Result<rusqlite::Con
     connection.pragma_update(None, "foreign_keys", "ON")?;
     connection.pragma_update(None, "cache_size", SQLITE_CACHE_SIZE_KIB)?;
     connection.busy_timeout(std::time::Duration::from_secs(5))?;
-    add_command_fingerprint_column(&connection)?;
-    add_revision_manifest_algorithm_column(&connection)?;
-    add_revision_hlc_columns(&connection)?;
-    manifestv2::add_revision_map_columns(&connection)?;
-    add_publication_intent_algorithm_columns(&connection)?;
     Ok(connection)
+}
+
+/// Add all additive, nullable schema columns in one pass over each table's
+/// `PRAGMA table_info`, avoiding repeated schema probes on every handle open.
+fn ensure_additive_columns(connection: &rusqlite::Connection) -> crate::error::Result<()> {
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version != LAYOUT_VERSION {
+        return Ok(());
+    }
+    ensure_table_columns(connection, "commands", &[("fingerprint", "BLOB")])?;
+    ensure_table_columns(
+        connection,
+        "revisions",
+        &[
+            ("manifest_algorithm", "TEXT"),
+            ("hlc_physical_ns", "INTEGER"),
+            ("hlc_logical", "INTEGER"),
+            ("manifest_profile", "TEXT"),
+            ("record_map_root", "BLOB"),
+            ("blob_map_root", "BLOB"),
+        ],
+    )?;
+    ensure_table_columns(
+        connection,
+        "publication_intents",
+        &[
+            ("expected_algorithm", "TEXT"),
+            ("observed_algorithm", "TEXT"),
+        ],
+    )?;
+    Ok(())
+}
+
+fn ensure_table_columns(
+    connection: &rusqlite::Connection,
+    table: &'static str,
+    required: &[(&str, &str)],
+) -> crate::error::Result<()> {
+    if !table_exists(connection, table)? {
+        return Ok(());
+    }
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut statement = connection.prepare(&pragma)?;
+    let existing: std::collections::BTreeSet<String> = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<_, _>>()?;
+    drop(statement);
+    for (column, ty) in required {
+        if !existing.contains(*column) {
+            connection.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"), [])?;
+        }
+    }
+    Ok(())
 }
 
 fn probe_read_only_lock(root: &std::path::Path) -> crate::error::Result<()> {
@@ -4174,91 +4303,18 @@ pub(crate) fn immutable_sqlite_uri(path: &std::path::Path) -> crate::error::Resu
     Ok(encoded)
 }
 
-/// Add the adapter fingerprint column to a ledger written before it existed.
-///
-/// The column is additive and nullable, so the ledger layout version does not
-/// change: rows committed without a fingerprint replay by command digest.
-fn add_command_fingerprint_column(connection: &rusqlite::Connection) -> crate::error::Result<()> {
-    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version != LAYOUT_VERSION {
-        // A fresh or unsupported ledger is refused (or initialized) elsewhere;
-        // never alter a layout this build does not understand.
-        return Ok(());
-    }
-    let present: Option<i64> = connection
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'commands'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if present.is_none() {
-        return Ok(());
-    }
-    let mut statement = connection.prepare("PRAGMA table_info(commands)")?;
-    let mut is_found = false;
+fn has_revision_hlc_columns(connection: &rusqlite::Connection) -> crate::error::Result<bool> {
+    let mut statement = connection.prepare("PRAGMA table_info(revisions)")?;
+    let mut has_physical = false;
+    let mut has_logical = false;
     for column in statement.query_map([], |row| row.get::<_, String>(1))? {
-        if column? == "fingerprint" {
-            is_found = true;
+        match column?.as_str() {
+            "hlc_physical_ns" => has_physical = true,
+            "hlc_logical" => has_logical = true,
+            _ => {}
         }
     }
-    drop(statement);
-    if !is_found {
-        connection.execute("ALTER TABLE commands ADD COLUMN fingerprint BLOB", [])?;
-    }
-    Ok(())
-}
-
-/// Add the manifest algorithm column to a ledger written before BLAKE3 support.
-///
-/// The column is additive and nullable, so the ledger layout version does not
-/// change: rows committed without a recorded algorithm default to SHA-256.
-fn add_revision_manifest_algorithm_column(
-    connection: &rusqlite::Connection,
-) -> crate::error::Result<()> {
-    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version != LAYOUT_VERSION {
-        return Ok(());
-    }
-    if !table_exists(connection, "revisions")? {
-        return Ok(());
-    }
-    if !has_column(connection, "revisions", "manifest_algorithm")? {
-        connection.execute(
-            "ALTER TABLE revisions ADD COLUMN manifest_algorithm TEXT",
-            [],
-        )?;
-    }
-    Ok(())
-}
-
-/// Add Hybrid Logical Clock columns to a ledger written before HLC persistence.
-///
-/// Both columns are additive and nullable, so `LAYOUT_VERSION` stays unchanged:
-/// legacy rows fall back to `(committed_at_ns, 0)`.
-fn add_revision_hlc_columns(connection: &rusqlite::Connection) -> crate::error::Result<()> {
-    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version != LAYOUT_VERSION {
-        return Ok(());
-    }
-    if !table_exists(connection, "revisions")? {
-        return Ok(());
-    }
-    if !has_column(connection, "revisions", "hlc_physical_ns")? {
-        connection.execute(
-            "ALTER TABLE revisions ADD COLUMN hlc_physical_ns INTEGER",
-            [],
-        )?;
-    }
-    if !has_column(connection, "revisions", "hlc_logical")? {
-        connection.execute("ALTER TABLE revisions ADD COLUMN hlc_logical INTEGER", [])?;
-    }
-    Ok(())
-}
-
-fn has_revision_hlc_columns(connection: &rusqlite::Connection) -> crate::error::Result<bool> {
-    Ok(has_column(connection, "revisions", "hlc_physical_ns")?
-        && has_column(connection, "revisions", "hlc_logical")?)
+    Ok(has_physical && has_logical)
 }
 
 fn decode_row_hlc(
@@ -4278,28 +4334,38 @@ fn decode_row_hlc(
     }
 }
 
-fn read_max_hlc(
+fn read_max_hlc_with(
     connection: &rusqlite::Connection,
+    has_hlc: bool,
 ) -> crate::error::Result<mneme_kernel::hlc::HybridTimestamp> {
-    let has_hlc = has_revision_hlc_columns(connection)?;
-    let query = if has_hlc {
-        "SELECT committed_at_ns, hlc_physical_ns, hlc_logical FROM revisions"
+    let row: Option<(i64, Option<i64>, Option<i64>)> = if has_hlc {
+        let mut statement = connection.prepare_cached(
+            "SELECT committed_at_ns, hlc_physical_ns, hlc_logical
+             FROM revisions
+             ORDER BY COALESCE(hlc_physical_ns, committed_at_ns) DESC,
+                      COALESCE(hlc_logical, 0) DESC
+             LIMIT 1",
+        )?;
+        statement
+            .query_row([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .optional()?
     } else {
-        "SELECT committed_at_ns, NULL, NULL FROM revisions"
+        let mut statement = connection.prepare_cached(
+            "SELECT committed_at_ns FROM revisions ORDER BY committed_at_ns DESC LIMIT 1",
+        )?;
+        statement
+            .query_row([], |row| Ok((row.get(0)?, None, None)))
+            .optional()?
     };
-    let mut statement = connection.prepare(query)?;
-    let mut rows = statement.query([])?;
-    let mut max_hlc: Option<mneme_kernel::hlc::HybridTimestamp> = None;
-    while let Some(row) = rows.next()? {
-        let candidate = decode_row_hlc(row.get(0)?, row.get(1)?, row.get(2)?)?;
-        if max_hlc.is_none_or(|current| mneme_kernel::hlc::is_before(current, candidate)) {
-            max_hlc = Some(candidate);
+    match row {
+        Some((committed_at_ns, hlc_physical_ns, hlc_logical)) => {
+            decode_row_hlc(committed_at_ns, hlc_physical_ns, hlc_logical)
         }
+        None => Ok(mneme_kernel::hlc::HybridTimestamp {
+            physical_ns: 0,
+            logical: 0,
+        }),
     }
-    Ok(max_hlc.unwrap_or(mneme_kernel::hlc::HybridTimestamp {
-        physical_ns: 0,
-        logical: 0,
-    }))
 }
 
 fn hlc_error_to_failure(error: mneme_kernel::hlc::HlcError) -> crate::error::Failure {
@@ -4314,35 +4380,6 @@ fn hlc_error_to_failure(error: mneme_kernel::hlc::HlcError) -> crate::error::Fai
             crate::error::Failure::InvalidCommand("HLC max_skew_ns must be non-negative".to_owned())
         }
     }
-}
-
-/// Add algorithm columns to `publication_intents` written before BLAKE3 support.
-///
-/// Additive and nullable so legacy rows default to `sha256` without changing
-/// `LAYOUT_VERSION`.
-fn add_publication_intent_algorithm_columns(
-    connection: &rusqlite::Connection,
-) -> crate::error::Result<()> {
-    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version != LAYOUT_VERSION {
-        return Ok(());
-    }
-    if !table_exists(connection, "publication_intents")? {
-        return Ok(());
-    }
-    if !has_column(connection, "publication_intents", "expected_algorithm")? {
-        connection.execute(
-            "ALTER TABLE publication_intents ADD COLUMN expected_algorithm TEXT",
-            [],
-        )?;
-    }
-    if !has_column(connection, "publication_intents", "observed_algorithm")? {
-        connection.execute(
-            "ALTER TABLE publication_intents ADD COLUMN observed_algorithm TEXT",
-            [],
-        )?;
-    }
-    Ok(())
 }
 
 fn has_column(
@@ -4361,23 +4398,27 @@ fn has_column(
     Ok(is_found)
 }
 
-fn blob_algorithm(
-    connection: &rusqlite::Connection,
-    digest: &[u8],
+pub(super) fn parse_blob_algorithm(
+    algorithm: Option<&str>,
 ) -> crate::error::Result<mneme_core::HashAlgorithm> {
-    let algorithm: Option<String> = connection
-        .query_row(
-            "SELECT algorithm FROM blobs WHERE digest = ?1",
-            rusqlite::params![digest],
-            |row| row.get(0),
-        )
-        .optional()?;
     match algorithm {
-        Some(text) => mneme_core::HashAlgorithm::parse(&text).ok_or_else(|| {
+        Some(text) => mneme_core::HashAlgorithm::parse(text).ok_or_else(|| {
             crate::error::Failure::UnsupportedLayout(format!("unknown blob algorithm {text}"))
         }),
         None => Ok(mneme_core::HashAlgorithm::Sha256),
     }
+}
+
+fn blob_algorithm(
+    connection: &rusqlite::Connection,
+    digest: &[u8],
+) -> crate::error::Result<mneme_core::HashAlgorithm> {
+    let mut statement =
+        connection.prepare_cached("SELECT algorithm FROM blobs WHERE digest = ?1")?;
+    let algorithm: Option<String> = statement
+        .query_row(rusqlite::params![digest], |row| row.get(0))
+        .optional()?;
+    parse_blob_algorithm(algorithm.as_deref())
 }
 
 /// Mark a ledger written before the retention ledger as retention format 1.
@@ -4532,12 +4573,9 @@ fn meta_blob_optional(
     connection: &rusqlite::Connection,
     key: &str,
 ) -> crate::error::Result<Option<Vec<u8>>> {
-    connection
-        .query_row(
-            "SELECT value FROM meta WHERE key = ?1",
-            rusqlite::params![key],
-            |row| row.get::<_, Vec<u8>>(0),
-        )
+    let mut statement = connection.prepare_cached("SELECT value FROM meta WHERE key = ?1")?;
+    statement
+        .query_row(rusqlite::params![key], |row| row.get::<_, Vec<u8>>(0))
         .optional()
         .map_err(crate::error::Failure::from)
 }
@@ -4665,30 +4703,87 @@ fn digest_with(
     })
 }
 
+#[allow(clippy::type_complexity)] // single-row SQLite projection of the revisions table
+fn query_revision_row_columns(
+    connection: &rusqlite::Connection,
+    revision: mneme_core::WorkspaceRevisionId,
+) -> crate::error::Result<
+    Option<(
+        i64,
+        Vec<u8>,
+        Option<Vec<u8>>,
+        Vec<u8>,
+        Option<String>,
+        i64,
+        Option<String>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+    )>,
+> {
+    let params = rusqlite::params![revision.as_bytes().as_slice()];
+    match connection.prepare_cached(
+        "SELECT sequence, revision_id, parent_revision_id, manifest_digest,
+                manifest_algorithm, eligibility_generation, manifest_profile,
+                record_map_root, blob_map_root
+         FROM revisions WHERE revision_id = ?1",
+    ) {
+        Ok(mut statement) => statement
+            .query_row(params, |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
+            })
+            .optional()
+            .map_err(Into::into),
+        Err(_) => {
+            let mut statement = connection.prepare_cached(
+                "SELECT sequence, revision_id, parent_revision_id, manifest_digest,
+                        manifest_algorithm, eligibility_generation
+                 FROM revisions WHERE revision_id = ?1",
+            )?;
+            statement
+                .query_row(params, |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        None,
+                        None,
+                        None,
+                    ))
+                })
+                .optional()
+                .map_err(Into::into)
+        }
+    }
+}
+
 fn revision_row_by_id(
     connection: &rusqlite::Connection,
     revision: mneme_core::WorkspaceRevisionId,
 ) -> crate::error::Result<Option<RevisionRow>> {
-    let row = connection
-        .query_row(
-            "SELECT sequence, revision_id, parent_revision_id, manifest_digest,
-                    manifest_algorithm, eligibility_generation
-             FROM revisions WHERE revision_id = ?1",
-            rusqlite::params![revision.as_bytes().as_slice()],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, Option<Vec<u8>>>(2)?,
-                    row.get::<_, Vec<u8>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, i64>(5)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((sequence, revision_bytes, parent, manifest_digest, manifest_algorithm, generation)) =
-        row
+    let Some((
+        sequence,
+        revision_bytes,
+        parent,
+        manifest_digest,
+        manifest_algorithm,
+        generation,
+        manifest_profile,
+        record_map_root,
+        blob_map_root,
+    )) = query_revision_row_columns(connection, revision)?
     else {
         return Ok(None);
     };
@@ -4703,7 +4798,12 @@ fn revision_row_by_id(
         "payload",
         revision,
     )?;
-    let (profile, roots) = manifestv2::row_maps(connection, revision)?;
+    let (profile, roots) = manifestv2::decode_row_maps(
+        revision,
+        manifest_profile.as_deref(),
+        record_map_root.as_deref(),
+        blob_map_root.as_deref(),
+    )?;
     Ok(Some(RevisionRow {
         revision,
         sequence: db_u64(sequence, "sequence")?,
@@ -4918,12 +5018,10 @@ pub(super) fn table_exists(
     connection: &rusqlite::Connection,
     name: &'static str,
 ) -> crate::error::Result<bool> {
-    let found: Option<i64> = connection
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-            rusqlite::params![name],
-            |row| row.get(0),
-        )
+    let mut statement = connection
+        .prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?;
+    let found: Option<i64> = statement
+        .query_row(rusqlite::params![name], |row| row.get(0))
         .optional()?;
     Ok(found.is_some())
 }
@@ -4967,11 +5065,14 @@ impl Workspace {
         let db = self.ledger()?;
         let transaction = db.unchecked_transaction()?;
         let sequence = meta_u64(&transaction, META_CURRENT_SEQUENCE)?;
-        let (digest_bytes, algorithm): (Vec<u8>, Option<String>) = transaction.query_row(
+        let mut statement = transaction.prepare_cached(
             "SELECT manifest_digest, manifest_algorithm FROM revisions WHERE sequence = ?1",
-            rusqlite::params![db_i64(sequence, "sequence")?],
-            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let (digest_bytes, algorithm): (Vec<u8>, Option<String>) = statement
+            .query_row(rusqlite::params![db_i64(sequence, "sequence")?], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        drop(statement);
         transaction.commit()?;
         let digest = digest_32(&digest_bytes)?;
         let algorithm_name = algorithm

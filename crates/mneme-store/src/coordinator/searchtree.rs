@@ -70,8 +70,24 @@ const MAX_PAYLOAD_BYTES: u32 = 16 * 1024 * 1024;
 /// Domain separation for node digests.
 const NODE_DOMAIN: &[u8] = b"mneme.manifest-map.node.v2\0";
 
-/// Leading bytes of every stored node body.
+/// Leading bytes of every canonical node body.
 const NODE_MAGIC: &[u8; 4] = b"MMN2";
+
+/// Leading bytes of a zstd-compressed node body stored at rest in SQLite.
+///
+/// The canonical digest is always computed over the uncompressed [`NODE_MAGIC`]
+/// body; this framing only shrinks `merkle_map_nodes` pages on disk.
+const NODE_ZSTD_MAGIC: &[u8; 4] = b"MMZ2";
+
+/// Byte length of the compressed-body header: magic plus big-endian `u32`
+/// uncompressed byte length.
+const NODE_ZSTD_HEADER_LEN: usize = 8;
+
+/// Fast zstd compression level for stored Merkle map node bodies.
+const NODE_ZSTD_LEVEL: i32 = 1;
+
+/// Minimum canonical node size eligible for at-rest zstd compression.
+const MIN_COMPRESSED_NODE_BYTES: usize = 64;
 
 /// Length of a node digest and of a map key.
 const DIGEST_LEN: usize = 32;
@@ -448,6 +464,8 @@ pub(super) struct MapTree<'c> {
     stored: std::collections::BTreeMap<NodeDigest, (NodeDigest, std::sync::Arc<CachedMapNode>)>,
     /// Nodes built in memory and not yet written, with their bodies.
     pending: std::collections::BTreeMap<NodeDigest, (Vec<u8>, std::sync::Arc<CachedMapNode>)>,
+    /// Reusable zstd decompressor for `MMZ2`-framed nodes, created lazily.
+    decompressor: Option<zstd::bulk::Decompressor<'static>>,
     /// Nodes read from the ledger.
     loaded: u64,
 }
@@ -468,6 +486,7 @@ impl<'c> MapTree<'c> {
             revision,
             stored: std::collections::BTreeMap::new(),
             pending: std::collections::BTreeMap::new(),
+            decompressor: None,
             loaded: 0,
         }
     }
@@ -639,7 +658,7 @@ impl<'c> MapTree<'c> {
         Ok((recomputed, node, false))
     }
 
-    fn read_body(&self, digest: NodeDigest) -> crate::error::Result<Vec<u8>> {
+    fn read_body(&mut self, digest: NodeDigest) -> crate::error::Result<Vec<u8>> {
         use rusqlite::OptionalExtension;
         let bound = i64::try_from(MAX_NODE_BYTES)
             .map_err(|_| crate::error::Failure::ValueOutOfRange("manifest map node size"))?;
@@ -656,7 +675,44 @@ impl<'c> MapTree<'c> {
         let Some(body) = stored else {
             return Err(self.failure("a manifest map node is missing from the ledger"));
         };
-        body.ok_or_else(|| self.failure("a manifest map node exceeds its size bound"))
+        let raw = body.ok_or_else(|| self.failure("a manifest map node exceeds its size bound"))?;
+        self.unpack_stored_body(raw)
+    }
+
+    fn unpack_stored_body(&mut self, raw: Vec<u8>) -> crate::error::Result<Vec<u8>> {
+        if !raw.starts_with(NODE_ZSTD_MAGIC) {
+            return Ok(raw);
+        }
+        let header = raw
+            .get(NODE_ZSTD_MAGIC.len()..NODE_ZSTD_HEADER_LEN)
+            .ok_or_else(|| self.failure("compressed manifest map node header is truncated"))?;
+        let length_bytes: [u8; U32_LEN] = header
+            .try_into()
+            .map_err(|_| self.failure("compressed manifest map node header is invalid"))?;
+        let expected_len = u32::from_be_bytes(length_bytes);
+        if u64::from(expected_len) > MAX_NODE_BYTES {
+            return Err(self.failure("compressed manifest map node exceeds its size bound"));
+        }
+        let capacity = usize::try_from(expected_len)
+            .map_err(|_| self.failure("compressed manifest map node exceeds address space"))?;
+        let payload = raw
+            .get(NODE_ZSTD_HEADER_LEN..)
+            .ok_or_else(|| self.failure("compressed manifest map node payload is truncated"))?;
+        let decompressor = match &mut self.decompressor {
+            Some(decompressor) => decompressor,
+            None => {
+                let created = zstd::bulk::Decompressor::new()
+                    .map_err(|_| self.failure("manifest map node decompressor unavailable"))?;
+                self.decompressor.insert(created)
+            }
+        };
+        let unpacked = decompressor
+            .decompress(payload, capacity)
+            .map_err(|_| self.failure("compressed manifest map node is corrupt"))?;
+        if unpacked.len() != capacity || !unpacked.starts_with(NODE_MAGIC) {
+            return Err(self.failure("compressed manifest map node does not unpack canonically"));
+        }
+        Ok(unpacked)
     }
 
     /// The node at `digest`, verified by the kernel at `place` unless it was
@@ -1844,14 +1900,54 @@ impl<'a> BodyReader<'a> {
 }
 
 /// Write node bodies a commit produced; a node already stored is shared.
+///
+/// Bodies above [`MIN_COMPRESSED_NODE_BYTES`] are stored framed with
+/// [`NODE_ZSTD_MAGIC`] and zstd compression whenever that shrinks the SQLite
+/// row; the canonical [`NODE_MAGIC`] bytes and their digest remain unchanged.
 pub(super) fn write_nodes(
     connection: &rusqlite::Connection,
     nodes: &[(NodeDigest, Vec<u8>)],
 ) -> crate::error::Result<()> {
+    if nodes.is_empty() {
+        return Ok(());
+    }
     let mut statement = connection
         .prepare_cached("INSERT OR IGNORE INTO merkle_map_nodes (digest, body) VALUES (?1, ?2)")?;
+    let mut compressor = zstd::bulk::Compressor::new(NODE_ZSTD_LEVEL)
+        .ok()
+        .and_then(|mut comp| comp.include_checksum(true).ok().map(|()| comp));
+    let max_body = nodes
+        .iter()
+        .map(|(_, body)| body.len())
+        .max()
+        .unwrap_or_default();
+    let scratch_cap =
+        NODE_ZSTD_HEADER_LEN.saturating_add(zstd::zstd_safe::compress_bound(max_body));
+    let mut scratch = vec![0_u8; scratch_cap];
     for (digest, body) in nodes {
-        statement.execute(rusqlite::params![digest.as_slice(), body.as_slice()])?;
+        let stored: &[u8] = match (&mut compressor, u32::try_from(body.len())) {
+            (Some(comp), Ok(raw_len)) if body.len() >= MIN_COMPRESSED_NODE_BYTES => {
+                let Some(dest) = scratch.get_mut(NODE_ZSTD_HEADER_LEN..) else {
+                    statement.execute(rusqlite::params![digest.as_slice(), body.as_slice()])?;
+                    continue;
+                };
+                match comp.compress_to_buffer(body.as_slice(), dest) {
+                    Ok(compressed_len)
+                        if NODE_ZSTD_HEADER_LEN.saturating_add(compressed_len) < body.len() =>
+                    {
+                        let total_len = NODE_ZSTD_HEADER_LEN.saturating_add(compressed_len);
+                        if let Some(header) = scratch.get_mut(..NODE_ZSTD_HEADER_LEN) {
+                            header[..NODE_ZSTD_MAGIC.len()].copy_from_slice(NODE_ZSTD_MAGIC);
+                            header[NODE_ZSTD_MAGIC.len()..].copy_from_slice(&raw_len.to_be_bytes());
+                        }
+                        scratch.get(..total_len).unwrap_or(body.as_slice())
+                    }
+                    _ => body.as_slice(),
+                }
+            }
+            _ => body.as_slice(),
+        };
+        statement.execute(rusqlite::params![digest.as_slice(), stored])?;
     }
     Ok(())
 }
@@ -2390,5 +2486,100 @@ mod tests {
             seq_ms / batch_ms,
             seq_total_pending as f64 / batch_total_pending as f64
         );
+    }
+
+    #[test]
+    fn zstd_compressed_nodes_preserve_canonical_roots_and_fail_closed_on_tamper() {
+        let connection = ledger();
+        let all = digests(99, 64);
+        let mut sorted: Vec<super::MapEntry> = all
+            .iter()
+            .map(|key| {
+                // Use repetitive payload so at-rest MMZ2 compression activates.
+                let mut payload = key.to_vec();
+                payload.extend_from_slice(
+                    b"preserves-canonical-binary-v1:record-map-entry:source-revision:blake3",
+                );
+                let (derived_key, value) = derive(&payload).expect("derive");
+                super::MapEntry {
+                    key: derived_key,
+                    value,
+                    payload,
+                }
+            })
+            .collect();
+        sorted.sort_by_key(|entry| entry.key);
+        sorted.dedup_by_key(|entry| entry.key);
+        let mut map = open_tree(&connection);
+        let root = map.build(&sorted).expect("build");
+        let raw_nodes = map.finish(root).expect("finish");
+        let raw_bytes: usize = raw_nodes.iter().map(|(_, body)| body.len()).sum();
+        super::write_nodes(&connection, &raw_nodes).expect("write");
+
+        let stored_rows: Vec<(Vec<u8>, Vec<u8>)> = connection
+            .prepare("SELECT digest, body FROM merkle_map_nodes")
+            .expect("select")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        let stored_bytes: usize = stored_rows.iter().map(|(_, body)| body.len()).sum();
+        assert!(
+            stored_rows
+                .iter()
+                .any(|(_, body)| body.starts_with(super::NODE_ZSTD_MAGIC)),
+            "at least one node must use MMZ2 zstd framing"
+        );
+        assert!(
+            stored_bytes < raw_bytes,
+            "compressed nodes ({stored_bytes}) must be smaller than raw ({raw_bytes})"
+        );
+
+        // Fresh reader verifies every entry identically.
+        let read_back = open_tree(&connection).entries(root).expect("read back");
+        assert_eq!(read_back, sorted);
+
+        // Replacing one compressed node with its legacy uncompressed MMN2 body
+        // still verifies identically (100% backward compatibility).
+        let (first_digest, first_raw) = raw_nodes.first().expect("at least one node");
+        connection
+            .execute(
+                "UPDATE merkle_map_nodes SET body = ?1 WHERE digest = ?2",
+                rusqlite::params![first_raw.as_slice(), first_digest.as_slice()],
+            )
+            .expect("write raw MMN2");
+        assert_eq!(
+            open_tree(&connection)
+                .entries(root)
+                .expect("read mixed MMN2/MMZ2"),
+            sorted
+        );
+
+        // Oversized MMZ2 header (exceeding MAX_NODE_BYTES) must fail closed.
+        let mut bomb = Vec::from(*super::NODE_ZSTD_MAGIC);
+        bomb.extend_from_slice(&u32::MAX.to_be_bytes());
+        bomb.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]);
+        connection
+            .execute(
+                "UPDATE merkle_map_nodes SET body = ?1 WHERE digest = ?2",
+                rusqlite::params![bomb.as_slice(), root.as_slice()],
+            )
+            .expect("write oversized MMZ2");
+        assert!(matches!(
+            open_tree(&connection).entries(root),
+            Err(crate::error::Failure::Integrity { .. })
+        ));
+
+        // Truncated MMZ2 header must fail closed.
+        connection
+            .execute(
+                "UPDATE merkle_map_nodes SET body = ?1 WHERE digest = ?2",
+                rusqlite::params![super::NODE_ZSTD_MAGIC.as_slice(), root.as_slice()],
+            )
+            .expect("write truncated MMZ2");
+        assert!(matches!(
+            open_tree(&connection).entries(root),
+            Err(crate::error::Failure::Integrity { .. })
+        ));
     }
 }

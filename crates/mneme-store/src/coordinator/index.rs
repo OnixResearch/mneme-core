@@ -153,7 +153,7 @@ pub struct MetadataPage<T> {
 }
 
 type ActiveMetadataRow = (Vec<u8>, Vec<u8>, String, Vec<u8>, Vec<u8>, Vec<u8>);
-type CurrentRecordRow = (Vec<u8>, String, Vec<u8>, Vec<u8>, Vec<u8>);
+type CurrentRecordRow = (Vec<u8>, String, Vec<u8>, Vec<u8>, Vec<u8>, Option<String>);
 
 fn check_projection_marker(marker: &[u8]) -> crate::error::Result<()> {
     if marker == b"1".as_slice() {
@@ -575,7 +575,8 @@ impl super::Workspace {
         generation: u64,
         forgotten: &super::sweep::ForgottenSuppressions,
     ) -> crate::error::Result<Option<mneme_core::RecordEnvelope>> {
-        let (rev_bytes, kind_str, envelope_digest, payload_digest, full_digest) = row;
+        let (rev_bytes, kind_str, envelope_digest, payload_digest, full_digest, blob_algorithm) =
+            row;
         let revision_id = super::revision_id_from_blob(&rev_bytes, context)?;
         if forgotten.revisions.contains(&(record_id, revision_id)) {
             return Err(crate::error::Failure::RetentionSuppressed {
@@ -588,7 +589,26 @@ impl super::Workspace {
                 reason: format!("unknown record kind {kind_str}"),
             }
         })?;
-        let lengths = super::BlobIndex::new();
+        let mut lengths = super::BlobIndex::new();
+        if let Ok(key) = super::digest_32(&full_digest) {
+            let algorithm = super::parse_blob_algorithm(blob_algorithm.as_deref())?;
+            if let Ok(digest) = mneme_core::ContentDigest::from_parts(
+                algorithm,
+                mneme_core::EncodingProfile::CanonicalBinaryV1,
+                mneme_core::ValueBoundary::FullRecord,
+                key,
+            ) {
+                lengths.insert(
+                    key,
+                    (
+                        digest,
+                        0,
+                        mneme_core::EncodingProfile::CanonicalBinaryV1,
+                        mneme_core::ValueBoundary::FullRecord,
+                    ),
+                );
+            }
+        }
         let input = super::VerifiedRecordEnvelopeInput {
             record_id,
             revision_id,
@@ -614,6 +634,7 @@ fn map_current_record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CurrentRe
         row.get(2)?,
         row.get(3)?,
         row.get(4)?,
+        row.get(5)?,
     ))
 }
 
@@ -622,13 +643,17 @@ fn load_open_membership_row(
     record_id: mneme_core::RecordId,
 ) -> crate::error::Result<Option<CurrentRecordRow>> {
     use rusqlite::OptionalExtension;
-    connection
+    let mut statement = connection.prepare_cached(
+        "SELECT r.revision_id, r.kind, r.envelope_digest, r.payload_digest, r.full_digest,
+                b.algorithm
+         FROM record_membership m
+         JOIN records r ON r.record_id = m.record_id AND r.revision_id = m.revision_id
+         LEFT JOIN blobs b ON b.digest = r.full_digest
+         WHERE m.record_id = ?1 AND m.last_sequence IS NULL
+         ORDER BY r.revision_id ASC LIMIT 1",
+    )?;
+    statement
         .query_row(
-            "SELECT r.revision_id, r.kind, r.envelope_digest, r.payload_digest, r.full_digest
-             FROM record_membership m
-             JOIN records r ON r.record_id = m.record_id AND r.revision_id = m.revision_id
-             WHERE m.record_id = ?1 AND m.last_sequence IS NULL
-             ORDER BY r.revision_id ASC LIMIT 1",
             rusqlite::params![record_id.as_bytes().as_slice()],
             map_current_record_row,
         )
@@ -895,17 +920,17 @@ fn upsert_entity(
     let entity_type = payload_symbol(&record.payload, "entity-type");
     let label = payload_text(&record.payload, "label").unwrap_or("");
     let external_id = extract_external_id(&record.payload);
-    transaction.execute(
+    let mut statement = transaction.prepare_cached(
         "INSERT OR REPLACE INTO entities (record_id, revision_id, scope, entity_type, label, external_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        rusqlite::params![
-            record.record_id.as_bytes().as_slice(),
-            record.revision_id.as_bytes().as_slice(),
-            record.scope.to_string(),
-            entity_type,
-            label,
-            external_id,
-        ],
     )?;
+    statement.execute(rusqlite::params![
+        record.record_id.as_bytes().as_slice(),
+        record.revision_id.as_bytes().as_slice(),
+        record.scope.to_string(),
+        entity_type,
+        label,
+        external_id,
+    ])?;
     Ok(())
 }
 
@@ -916,17 +941,17 @@ fn upsert_relation(
     let relation_type = payload_symbol(&record.payload, "relation-type");
     let from_id = extract_reference_target(record.payload.get("from"));
     let to_id = extract_reference_target(record.payload.get("to"));
-    transaction.execute(
+    let mut statement = transaction.prepare_cached(
         "INSERT OR REPLACE INTO relations (record_id, revision_id, scope, relation_type, from_id, to_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        rusqlite::params![
-            record.record_id.as_bytes().as_slice(),
-            record.revision_id.as_bytes().as_slice(),
-            record.scope.to_string(),
-            relation_type,
-            from_id.map(|id| id.as_bytes().to_vec()),
-            to_id.map(|id| id.as_bytes().to_vec()),
-        ],
     )?;
+    statement.execute(rusqlite::params![
+        record.record_id.as_bytes().as_slice(),
+        record.revision_id.as_bytes().as_slice(),
+        record.scope.to_string(),
+        relation_type,
+        from_id.map(|id| id.as_bytes().to_vec()),
+        to_id.map(|id| id.as_bytes().to_vec()),
+    ])?;
     Ok(())
 }
 
@@ -937,17 +962,17 @@ fn upsert_document(
     let path = payload_text(&record.payload, "path");
     let title = payload_text(&record.payload, "title").unwrap_or("");
     let source_revision_id = extract_reference_target(record.payload.get("source-revision"));
-    transaction.execute(
+    let mut statement = transaction.prepare_cached(
         "INSERT OR REPLACE INTO documents (record_id, revision_id, scope, path, title, source_revision_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        rusqlite::params![
-            record.record_id.as_bytes().as_slice(),
-            record.revision_id.as_bytes().as_slice(),
-            record.scope.to_string(),
-            path,
-            title,
-            source_revision_id.map(|id| id.as_bytes().to_vec()),
-        ],
     )?;
+    statement.execute(rusqlite::params![
+        record.record_id.as_bytes().as_slice(),
+        record.revision_id.as_bytes().as_slice(),
+        record.scope.to_string(),
+        path,
+        title,
+        source_revision_id.map(|id| id.as_bytes().to_vec()),
+    ])?;
     Ok(())
 }
 

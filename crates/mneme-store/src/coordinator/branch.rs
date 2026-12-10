@@ -1155,10 +1155,13 @@ impl super::Workspace {
         records: &[mneme_core::RecordEnvelope],
     ) -> crate::error::Result<()> {
         let db = self.ledger()?;
+        let mut parent_stmt = db.prepare_cached("SELECT 1 FROM records WHERE revision_id = ?1")?;
+        let mut branch_stmt = db.prepare_cached(
+            "SELECT 1 FROM branch_records WHERE branch_id = ?1 AND revision_id = ?2",
+        )?;
         for record in records {
-            let in_parent: Option<i64> = db
+            let in_parent: Option<i64> = parent_stmt
                 .query_row(
-                    "SELECT 1 FROM records WHERE revision_id = ?1",
                     rusqlite::params![record.revision_id.as_bytes().as_slice()],
                     |row| row.get(0),
                 )
@@ -1169,9 +1172,8 @@ impl super::Workspace {
                     record.revision_id
                 )));
             }
-            let in_branch: Option<i64> = db
+            let in_branch: Option<i64> = branch_stmt
                 .query_row(
-                    "SELECT 1 FROM branch_records WHERE branch_id = ?1 AND revision_id = ?2",
                     rusqlite::params![
                         branch_id.as_bytes().as_slice(),
                         record.revision_id.as_bytes().as_slice(),

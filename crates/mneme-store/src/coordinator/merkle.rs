@@ -334,14 +334,29 @@ pub(super) fn ensure_history_tree(
     connection: &mut rusqlite::Connection,
 ) -> crate::error::Result<()> {
     connection.execute_batch(HISTORY_TREE_DDL)?;
+    ensure_history_tree_populated(connection)
+}
+
+/// Fast path for handles whose SQLite `schema_version` was already verified:
+/// skips the idempotent `CREATE TABLE IF NOT EXISTS` batch while still
+/// verifying that `history_tree_nodes` holds every committed leaf.
+pub(super) fn ensure_history_tree_fast(
+    connection: &mut rusqlite::Connection,
+) -> crate::error::Result<()> {
+    ensure_history_tree_populated(connection)
+}
+
+fn ensure_history_tree_populated(
+    connection: &mut rusqlite::Connection,
+) -> crate::error::Result<()> {
     let expected_leaves = super::meta_u64(connection, super::META_CURRENT_SEQUENCE)?
         .checked_add(1)
         .ok_or_else(|| crate::error::Failure::InvalidCommand("sequence overflow".to_owned()))?;
-    let existing_leaves: i64 = connection.query_row(
-        "SELECT COUNT(*) FROM history_tree_nodes WHERE level = 0",
-        [],
-        |row| row.get(0),
-    )?;
+    let existing_leaves: i64 = {
+        let mut statement =
+            connection.prepare_cached("SELECT COUNT(*) FROM history_tree_nodes WHERE level = 0")?;
+        statement.query_row([], |row| row.get(0))?
+    };
     if super::db_u64(existing_leaves, "history tree leaf count")? == expected_leaves {
         return Ok(());
     }
