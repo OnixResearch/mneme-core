@@ -446,6 +446,13 @@ struct BoundDocumentRequest<'a> {
 }
 
 fn document_request_fingerprint(request: &BoundDocumentRequest<'_>) -> mneme_core::ContentDigest {
+    document_request_fingerprint_with(request, mneme_core::HashAlgorithm::default())
+}
+
+fn document_request_fingerprint_with(
+    request: &BoundDocumentRequest<'_>,
+    algorithm: mneme_core::HashAlgorithm,
+) -> mneme_core::ContentDigest {
     let mut fields = Vec::with_capacity(request.options.len().saturating_add(5));
     fields.push(mneme_core::Value::symbol(request.operation));
     fields.push(request.scope.to_value());
@@ -462,10 +469,10 @@ fn document_request_fingerprint(request: &BoundDocumentRequest<'_>) -> mneme_cor
         None => mneme_core::Value::symbol("none"),
     });
     fields.extend(request.options.iter().cloned());
-    mneme_core::request_fingerprint(&mneme_core::Value::record_named(
-        format!("{}-request", request.operation),
-        fields,
-    ))
+    mneme_core::ContentDigest::of_payload_with(
+        &mneme_core::Value::record_named(format!("{}-request", request.operation), fields),
+        algorithm,
+    )
 }
 
 /// The options of an import or save request, as a fingerprint field.
@@ -2036,24 +2043,75 @@ impl<'w> Documents<'w> {
             .map(|prepared| prepared.validated)
     }
 
+    /// Check for an idempotent replay under `fingerprint`, falling back to the
+    /// exact legacy SHA-256 request fingerprint on conflict so identical retries
+    /// across the SHA-256 -> BLAKE3 content-addressing transition replay cleanly
+    /// without weakening conflict detection for any changed request.
+    fn replay_with_legacy_sha256(
+        &self,
+        actor: &str,
+        scope: &mneme_core::ScopeId,
+        idempotency_key: &str,
+        fingerprint: &mneme_core::ContentDigest,
+        legacy_sha256: impl FnOnce() -> Result<mneme_core::ContentDigest>,
+    ) -> Result<Option<mneme_store::CommitOutcome>> {
+        match self
+            .workspace
+            .replay_outcome(actor, scope, idempotency_key, fingerprint)
+        {
+            Ok(outcome) => Ok(outcome),
+            Err(mneme_store::Failure::IdempotencyConflict { key }) => {
+                let legacy = legacy_sha256()?;
+                match self
+                    .workspace
+                    .replay_outcome(actor, scope, idempotency_key, &legacy)
+                {
+                    Ok(Some(outcome)) => Ok(Some(outcome)),
+                    Ok(None) | Err(mneme_store::Failure::IdempotencyConflict { .. }) => Err(
+                        DocumentError::Store(mneme_store::Failure::IdempotencyConflict { key }),
+                    ),
+                    Err(other) => Err(DocumentError::Store(other)),
+                }
+            }
+            Err(other) => Err(DocumentError::Store(other)),
+        }
+    }
+
     /// Import the exact current bytes of a managed working file.
     pub fn import_working_file(&mut self, request: ImportRequest) -> Result<DocumentRevision> {
         validate_import_request(&request)?;
         let bytes = mneme_store::payload::read_working_file(self.workspace.root(), &request.path)?
             .ok_or_else(|| DocumentError::Io("working file does not exist".to_owned()))?;
+        let options = import_request_options(&request)?;
         let fingerprint = document_request_fingerprint(&BoundDocumentRequest {
             operation: "document-import",
             scope: &request.scope,
             target: request.document_id,
             path: Some(&request.path),
             source_digest: Some(mneme_core::ContentDigest::of_source_bytes(&bytes)),
-            options: import_request_options(&request)?,
+            options: options.clone(),
         });
-        if let Some(outcome) = self.workspace.replay_outcome(
+        if let Some(outcome) = self.replay_with_legacy_sha256(
             &request.actor,
             &request.scope,
             &request.idempotency_key,
             &fingerprint,
+            || {
+                Ok(document_request_fingerprint_with(
+                    &BoundDocumentRequest {
+                        operation: "document-import",
+                        scope: &request.scope,
+                        target: request.document_id,
+                        path: Some(&request.path),
+                        source_digest: Some(mneme_core::ContentDigest::of_source_bytes_with(
+                            &bytes,
+                            mneme_core::HashAlgorithm::Sha256,
+                        )),
+                        options,
+                    },
+                    mneme_core::HashAlgorithm::Sha256,
+                ))
+            },
         )? {
             return self.revision_from_outcome(
                 &request.scope,
@@ -2090,11 +2148,12 @@ impl<'w> Documents<'w> {
             })
             .collect::<Result<Vec<_>>>()?;
         let fingerprint = batch_fingerprint(&request, &files)?;
-        let (outcome, committed_ids) = match self.workspace.replay_outcome(
+        let (outcome, committed_ids) = match self.replay_with_legacy_sha256(
             &request.actor,
             &request.scope,
             &request.idempotency_key,
             &fingerprint,
+            || batch_fingerprint_with(&request, &files, mneme_core::HashAlgorithm::Sha256),
         )? {
             Some(outcome) => (outcome, None),
             None => {
@@ -2882,6 +2941,14 @@ fn batch_fingerprint(
     request: &BatchImportRequest,
     files: &[Vec<u8>],
 ) -> Result<mneme_core::ContentDigest> {
+    batch_fingerprint_with(request, files, mneme_core::HashAlgorithm::default())
+}
+
+fn batch_fingerprint_with(
+    request: &BatchImportRequest,
+    files: &[Vec<u8>],
+    algorithm: mneme_core::HashAlgorithm,
+) -> Result<mneme_core::ContentDigest> {
     let mut options = Vec::with_capacity(request.documents.len().saturating_add(2));
     options.push(document_policy_value(&request.policy)?);
     options.push(render_config_value(&request.render_config)?);
@@ -2898,18 +2965,21 @@ fn batch_fingerprint(
                     Some(document_id) => document_id.to_value(),
                     None => mneme_core::Value::symbol("none"),
                 },
-                mneme_core::ContentDigest::of_source_bytes(bytes).to_value(),
+                mneme_core::ContentDigest::of_source_bytes_with(bytes, algorithm).to_value(),
             ],
         ));
     }
-    Ok(document_request_fingerprint(&BoundDocumentRequest {
-        operation: "document-batch-import",
-        scope: &request.scope,
-        target: None,
-        path: None,
-        source_digest: None,
-        options,
-    }))
+    Ok(document_request_fingerprint_with(
+        &BoundDocumentRequest {
+            operation: "document-batch-import",
+            scope: &request.scope,
+            target: None,
+            path: None,
+            source_digest: None,
+            options,
+        },
+        algorithm,
+    ))
 }
 
 /// The exact digest of the source bytes a document revision commits.
@@ -4617,4 +4687,84 @@ fn index_documents(
         }
     }
     Ok((documents, paths))
+}
+
+#[cfg(test)]
+mod legacy_idempotency_tests {
+    use super::*;
+
+    #[test]
+    fn import_replays_identical_content_committed_with_legacy_sha256_fingerprint() {
+        let temp = tempfile::tempdir().expect("temp");
+        let config = mneme_store::WorkspaceConfig {
+            clock: Box::new(mneme_store::FixedClock::new(
+                mneme_core::Timestamp::from_nanos(1_000),
+            )),
+            faults: Box::new(mneme_store::NoFaults),
+        };
+        let mut workspace = mneme_store::Workspace::create(temp.path(), config).expect("create");
+        let scope =
+            mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "noble").expect("scope");
+        let path = "noble/00-overview.adoc";
+        let bytes = b"= Overview\n:scope: noble\n\nBody.\n";
+        let working = temp.path().join("working").join(path);
+        std::fs::create_dir_all(working.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&working, bytes).expect("write");
+
+        let make_req = |ws: &mneme_store::Workspace| ImportRequest {
+            actor: "noble-vault-sync".to_owned(),
+            scope: scope.clone(),
+            base_revision: ws.current_revision().expect("rev"),
+            idempotency_key: "noble-vault:00-overview:abcd".to_owned(),
+            path: path.to_owned(),
+            document_id: None,
+            title: None,
+            policy: DocumentPolicy::default(),
+            render_config: RenderConfig::default(),
+        };
+
+        let req = make_req(&workspace);
+        let legacy_fp = document_request_fingerprint_with(
+            &BoundDocumentRequest {
+                operation: "document-import",
+                scope: &req.scope,
+                target: req.document_id,
+                path: Some(&req.path),
+                source_digest: Some(mneme_core::ContentDigest::of_source_bytes_with(
+                    bytes,
+                    mneme_core::HashAlgorithm::Sha256,
+                )),
+                options: import_request_options(&req).expect("options"),
+            },
+            mneme_core::HashAlgorithm::Sha256,
+        );
+
+        // Commit the first import bound to the legacy SHA-256 fingerprint,
+        // matching a pre-BLAKE3 binary.
+        let first = {
+            let mut docs = Documents::new(&mut workspace);
+            let prepared = docs.prepare_source(&req, bytes).expect("prepare");
+            docs.commit_prepared(req, prepared, SourceEffect::Import, legacy_fp)
+                .expect("legacy commit")
+        };
+
+        // Retrying with identical bytes must replay cleanly rather than false-conflict.
+        let req_replay = make_req(&workspace);
+        let replay = Documents::new(&mut workspace)
+            .import_working_file(req_replay)
+            .expect("legacy SHA-256 identical retry must replay");
+        assert_eq!(replay.workspace_revision, first.workspace_revision);
+        assert_eq!(replay.document_id, first.document_id);
+
+        // Retrying with modified bytes must still fail closed with IdempotencyConflict.
+        std::fs::write(&working, b"= Overview\n:scope: noble\n\nChanged body.\n").expect("write");
+        let req_conflict = make_req(&workspace);
+        let err = Documents::new(&mut workspace)
+            .import_working_file(req_conflict)
+            .expect_err("changed bytes must still conflict");
+        assert!(matches!(
+            err,
+            DocumentError::Store(mneme_store::Failure::IdempotencyConflict { .. })
+        ));
+    }
 }

@@ -106,6 +106,19 @@ pub const FOLDER_WORKSPACE_DIRECTORY: &str = ".mneme";
 /// The supported on-disk layout version.
 pub const LAYOUT_VERSION: i64 = 1;
 
+/// The highest ledger writer version this build supports.
+///
+/// Workspaces carrying a higher `min_writer_version` in `meta` are refused
+/// fail-closed on writable open so older binaries never silently drift derived
+/// projections or write incompatible records.
+pub const WRITER_VERSION: u64 = 1;
+
+/// The highest ledger reader version this build supports.
+///
+/// Workspaces carrying a higher `min_reader_version` in `meta` are refused
+/// fail-closed on both read-only and writable open.
+pub const READER_VERSION: u64 = 1;
+
 const META_CURRENT_REVISION: &str = "current_revision";
 
 const META_CURRENT_SEQUENCE: &str = "current_sequence";
@@ -113,6 +126,10 @@ const META_CURRENT_SEQUENCE: &str = "current_sequence";
 const META_GENERATION: &str = "eligibility_generation";
 
 const META_LAYOUT: &str = "layout_version";
+
+const META_MIN_WRITER_VERSION: &str = "min_writer_version";
+
+const META_MIN_READER_VERSION: &str = "min_reader_version";
 
 const META_RETENTION_FORMAT: &str = "retention_format";
 
@@ -126,6 +143,12 @@ const META_MEMBERSHIP_FORMAT: &str = "membership_format";
 /// Durable marker for the SQLite metadata projection tables (`entities`,
 /// `relations`, `documents`).
 const META_METADATA_PROJECTION_FORMAT: &str = "metadata_projection_format";
+
+/// The workspace revision that the SQLite metadata projection tables last
+/// materialized. When this disagrees with `current_revision`, an older or
+/// out-of-band writer mutated the ledger without advancing projections and
+/// writable open repairs them from verified blobs before serving reads.
+const META_METADATA_PROJECTION_REVISION: &str = "metadata_projection_revision";
 
 /// Durable marker for the additive document path, binding, and anchor
 /// projection tables (`document_bindings`, `document_anchors`, `documents_path`).
@@ -1214,6 +1237,15 @@ pub enum MergeDecisionPresence {
     Absent,
 }
 
+/// Conflict describing an existing active scope that shares the same local name
+/// under a different scope class (for example `project:foo` vs `workspace:foo`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MixedScopeConflict {
+    pub local: String,
+    pub requested: mneme_core::ScopeId,
+    pub existing: Vec<(mneme_core::ScopeId, usize)>,
+}
+
 /// Current workspace status.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspaceStatus {
@@ -1486,6 +1518,10 @@ pub struct Workspace {
     /// Verified map nodes staged by `plan_incremental` and promoted only after
     /// the commit transaction commits at the expected sequence and roots.
     pending_map_nodes: std::cell::RefCell<Option<PendingMapNodes>>,
+    /// Whether commits that introduce a second scope class for an existing local
+    /// scope name (for example `workspace:foo` alongside active `project:foo`)
+    /// are rejected fail-closed inside the commit transaction.
+    reject_mixed_scope_classes: bool,
 }
 
 impl std::fmt::Debug for Workspace {
@@ -1739,9 +1775,16 @@ impl Workspace {
         let genesis_leaf = merkle::hash_history_leaf(0, revision, manifest_digest, 1);
         merkle::append_leaf(&transaction, 0, genesis_leaf)?;
         set_meta(&transaction, META_LAYOUT, b"1")?;
+        set_meta_u64(&transaction, META_MIN_WRITER_VERSION, WRITER_VERSION)?;
+        set_meta_u64(&transaction, META_MIN_READER_VERSION, READER_VERSION)?;
         set_meta(&transaction, META_RETENTION_FORMAT, b"1")?;
         set_meta(&transaction, META_MEMBERSHIP_FORMAT, b"2")?;
         set_meta(&transaction, META_METADATA_PROJECTION_FORMAT, b"1")?;
+        set_meta(
+            &transaction,
+            META_METADATA_PROJECTION_REVISION,
+            revision.as_bytes(),
+        )?;
         set_meta(&transaction, META_DOCUMENT_REF_PROJECTION_FORMAT, b"1")?;
         publishing::refresh_blob_shard_stamps(&transaction, root)?;
         set_meta(&transaction, META_CURRENT_REVISION, revision.as_bytes())?;
@@ -1805,6 +1848,8 @@ impl Workspace {
                 "ledger layout version {version} is not supported"
             )));
         }
+        check_min_reader_version(&connection)?;
+        check_min_writer_version(&connection)?;
         if meta_blob(&connection, META_CURRENT_REVISION)?.len() != 16 {
             return Err(crate::error::Failure::UnsupportedLayout(
                 "ledger has no readable current revision".to_owned(),
@@ -1824,6 +1869,7 @@ impl Workspace {
             .as_ref()
             .is_some_and(|cache| cache.has_verified_schema(identity, schema_version));
         if is_schema_verified {
+            index::ensure_metadata_projection_current(&root, &mut connection)?;
             merkle::ensure_history_tree_fast(&mut connection)?;
             if std::fs::symlink_metadata(root.join(crate::keytree::KEYTREE_DIRECTORY))
                 .is_ok_and(|metadata| metadata.is_dir())
@@ -1850,6 +1896,7 @@ impl Workspace {
             connection.execute_batch(branch::BRANCH_DDL)?;
             branch::migrate_branch_schema(&mut connection)?;
             custody::ensure_encrypted_scopes(&connection, &root)?;
+            ensure_compatibility_markers(&mut connection)?;
             if let Some(cache) = &shared {
                 let verified_version: i64 =
                     connection.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
@@ -1881,7 +1928,38 @@ impl Workspace {
             trace: std::cell::Cell::new(reads::ReadTrace::default()),
             map_cache_data_version: std::cell::Cell::new(None),
             pending_map_nodes: std::cell::RefCell::new(None),
+            reject_mixed_scope_classes: false,
         })
+    }
+
+    /// Whether commits introducing a second scope class for an existing local
+    /// scope name are rejected fail-closed by this handle.
+    pub fn rejects_mixed_scope_classes(&self) -> bool {
+        self.reject_mixed_scope_classes
+    }
+
+    /// Configure whether commits introducing a second scope class for an
+    /// existing local scope name are rejected fail-closed.
+    pub fn set_reject_mixed_scope_classes(&mut self, reject: bool) {
+        self.reject_mixed_scope_classes = reject;
+    }
+
+    /// Return this workspace handle configured to reject or allow mixed scope
+    /// classes for the same local scope name.
+    pub fn with_reject_mixed_scope_classes(mut self, reject: bool) -> Self {
+        self.reject_mixed_scope_classes = reject;
+        self
+    }
+
+    /// Check whether `scope` would collide with active non-forgotten records
+    /// sharing the same local name under a different scope class.
+    pub fn check_mixed_scope_class(
+        &self,
+        scope: &mneme_core::ScopeId,
+    ) -> crate::error::Result<Option<MixedScopeConflict>> {
+        let _fence = self.begin_read()?;
+        let db = self.ledger()?;
+        check_mixed_scope_class_in(&db, scope)
     }
 
     /// The on-disk compression policy for newly staged `source-bytes` blobs.
@@ -1985,6 +2063,7 @@ impl Workspace {
             )));
         }
         assert_eq!(version, LAYOUT_VERSION);
+        check_min_reader_version(&connection)?;
         if meta_blob(&connection, META_CURRENT_REVISION)?.len() != 16 {
             return Err(crate::error::Failure::UnsupportedLayout(
                 "ledger has no readable current revision".to_owned(),
@@ -2030,6 +2109,7 @@ impl Workspace {
             trace: std::cell::Cell::new(reads::ReadTrace::default()),
             map_cache_data_version: std::cell::Cell::new(None),
             pending_map_nodes: std::cell::RefCell::new(None),
+            reject_mixed_scope_classes: false,
         })
     }
 
@@ -4601,6 +4681,128 @@ fn set_meta(
         rusqlite::params![key, value],
     )?;
     Ok(())
+}
+
+fn meta_u64_optional(
+    connection: &rusqlite::Connection,
+    key: &str,
+) -> crate::error::Result<Option<u64>> {
+    let Some(bytes) = meta_blob_optional(connection, key)? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes).map_err(|_| {
+        crate::error::Failure::UnsupportedLayout(format!("ledger meta {key} is not text"))
+    })?;
+    let parsed = text.parse::<u64>().map_err(|_| {
+        crate::error::Failure::UnsupportedLayout(format!("ledger meta {key} is not a u64"))
+    })?;
+    Ok(Some(parsed))
+}
+
+fn check_min_reader_version(connection: &rusqlite::Connection) -> crate::error::Result<()> {
+    if let Some(required) = meta_u64_optional(connection, META_MIN_READER_VERSION)?
+        && required > READER_VERSION
+    {
+        return Err(crate::error::Failure::UnsupportedLayout(format!(
+            "ledger requires reader version {required}; this binary supports up to {READER_VERSION}"
+        )));
+    }
+    Ok(())
+}
+
+fn check_min_writer_version(connection: &rusqlite::Connection) -> crate::error::Result<()> {
+    if let Some(required) = meta_u64_optional(connection, META_MIN_WRITER_VERSION)?
+        && required > WRITER_VERSION
+    {
+        return Err(crate::error::Failure::UnsupportedLayout(format!(
+            "ledger requires writer version {required}; this binary supports up to {WRITER_VERSION}"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_compatibility_markers(connection: &mut rusqlite::Connection) -> crate::error::Result<()> {
+    let has_writer = meta_blob_optional(connection, META_MIN_WRITER_VERSION)?.is_some();
+    let has_reader = meta_blob_optional(connection, META_MIN_READER_VERSION)?.is_some();
+    if has_writer && has_reader {
+        return Ok(());
+    }
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if meta_blob_optional(&transaction, META_MIN_WRITER_VERSION)?.is_none() {
+        set_meta_u64(&transaction, META_MIN_WRITER_VERSION, WRITER_VERSION)?;
+    }
+    if meta_blob_optional(&transaction, META_MIN_READER_VERSION)?.is_none() {
+        set_meta_u64(&transaction, META_MIN_READER_VERSION, READER_VERSION)?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+fn check_mixed_scope_class_in(
+    connection: &rusqlite::Connection,
+    requested: &mneme_core::ScopeId,
+) -> crate::error::Result<Option<MixedScopeConflict>> {
+    let suffix = format!(":{}", requested.local());
+    let requested_str = requested.to_string();
+    let forgotten = sweep::forgotten_suppressions_in(connection)?;
+    let context = mneme_core::WorkspaceRevisionId::from_bytes([0; 16]);
+    let mut statement = connection.prepare(
+        "SELECT r.record_id, r.revision_id, r.scope
+         FROM record_membership m
+         JOIN records r ON r.record_id = m.record_id AND r.revision_id = m.revision_id
+         WHERE m.last_sequence IS NULL AND r.scope != ?1",
+    )?;
+    let rows = statement
+        .query_map(rusqlite::params![requested_str], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for (record_bytes, revision_bytes, scope_text) in rows {
+        if !scope_text.ends_with(&suffix) {
+            continue;
+        }
+        let Ok(record_id) = record_id_from_blob(&record_bytes, context) else {
+            continue;
+        };
+        let Ok(revision_id) = revision_id_from_blob(&revision_bytes, context) else {
+            continue;
+        };
+        if forgotten.matches(record_id, revision_id) {
+            continue;
+        }
+        let Some((class_text, local_text)) = scope_text.split_once(':') else {
+            continue;
+        };
+        if local_text == requested.local() && class_text != requested.class().symbol() {
+            *counts.entry(scope_text).or_insert(0) += 1;
+        }
+    }
+    if counts.is_empty() {
+        return Ok(None);
+    }
+    let mut existing = Vec::with_capacity(counts.len());
+    for (scope_text, count) in counts {
+        if let Some((class_text, local_text)) = scope_text.split_once(':')
+            && let Some(class) = mneme_core::ScopeClass::parse(class_text)
+            && let Ok(scope_id) = mneme_core::ScopeId::new(class, local_text)
+        {
+            existing.push((scope_id, count));
+        }
+    }
+    if existing.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(MixedScopeConflict {
+        local: requested.local().to_owned(),
+        requested: requested.clone(),
+        existing,
+    }))
 }
 
 fn set_meta_u64(

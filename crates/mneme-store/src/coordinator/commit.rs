@@ -1085,6 +1085,27 @@ impl super::Workspace {
         if let Some(guard) = merge_guard {
             verify_branch_merge_guard(&self.root, &transaction, guard, generation_now)?;
         }
+        if self.reject_mixed_scope_classes && !prepared.new_records.is_empty() {
+            let mut checked_scopes = std::collections::BTreeSet::new();
+            checked_scopes.insert(command.scope.clone());
+            for record in &prepared.new_records {
+                checked_scopes.insert(record.scope.clone());
+            }
+            for scope in &checked_scopes {
+                if let Some(conflict) = super::check_mixed_scope_class_in(&transaction, scope)? {
+                    let existing = conflict
+                        .existing
+                        .iter()
+                        .map(|(other, count)| format!("{other} ({count})"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(crate::error::Failure::InvalidCommand(format!(
+                        "mixed scope class rejected for local scope '{}': requested {} while active records exist under {}",
+                        conflict.local, conflict.requested, existing
+                    )));
+                }
+            }
+        }
         debug_assert_eq!(current_now.as_slice(), prepared.base.as_bytes());
         Self::ensure_commit_blobs_present(&self.root, &transaction, command, prepared, policy)?;
         let intent_ids =
@@ -1163,6 +1184,11 @@ impl super::Workspace {
         super::set_meta(
             transaction,
             super::META_CURRENT_REVISION,
+            prepared.revision_id.as_bytes(),
+        )?;
+        super::set_meta(
+            transaction,
+            super::META_METADATA_PROJECTION_REVISION,
             prepared.revision_id.as_bytes(),
         )?;
         super::set_meta_u64(

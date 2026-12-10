@@ -1286,6 +1286,22 @@ impl Scrub<'_> {
         {
             return Ok(());
         }
+        if let Ok(current_rev) = super::meta_blob(self.connection, super::META_CURRENT_REVISION)
+            && let Some(pinned_rev) = super::meta_blob_optional(
+                self.connection,
+                super::META_METADATA_PROJECTION_REVISION,
+            )?
+            && pinned_rev != current_rev
+        {
+            self.push(projection_issue(
+                None,
+                format!(
+                    "metadata_projection_revision {} disagrees with current_revision {}",
+                    hex(&pinned_rev),
+                    hex(&current_rev)
+                ),
+            ));
+        }
         let forgotten = super::sweep::forgotten_suppressions_in(self.connection)?;
         let context = mneme_core::WorkspaceRevisionId::from_bytes([0; 16]);
         let mut statement = self.connection.prepare(

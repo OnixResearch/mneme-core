@@ -166,7 +166,8 @@ fn check_projection_marker(marker: &[u8]) -> crate::error::Result<()> {
 }
 
 /// Upgrade an existing ledger in place by creating and populating the metadata
-/// projection tables from verified active record blobs.
+/// projection tables from verified active record blobs, and verify that the
+/// projection revision pin matches `current_revision`.
 pub(super) fn migrate_metadata_projection(
     root: &std::path::Path,
     connection: &mut rusqlite::Connection,
@@ -174,9 +175,42 @@ pub(super) fn migrate_metadata_projection(
     if let Some(marker) =
         super::meta_blob_optional(connection, super::META_METADATA_PROJECTION_FORMAT)?
     {
-        return check_projection_marker(&marker);
+        check_projection_marker(&marker)?;
+        return ensure_metadata_projection_current(root, connection);
     }
     migrate_projection_in_transaction(root, connection)
+}
+
+/// Ensure the SQLite metadata projection tables are pinned to `current_revision`.
+///
+/// An older or out-of-band writer that advances `current_revision` without
+/// updating `metadata_projection_revision` leaves the derived tables stale;
+/// this check detects the mismatch in O(1) and repairs the projection from
+/// verified blobs inside one immediate transaction.
+pub(super) fn ensure_metadata_projection_current(
+    root: &std::path::Path,
+    connection: &mut rusqlite::Connection,
+) -> crate::error::Result<()> {
+    let current = super::meta_blob(connection, super::META_CURRENT_REVISION)?;
+    if let Some(pinned) =
+        super::meta_blob_optional(connection, super::META_METADATA_PROJECTION_REVISION)?
+        && pinned == current
+    {
+        return Ok(());
+    }
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let current = super::meta_blob(&transaction, super::META_CURRENT_REVISION)?;
+    if let Some(pinned) =
+        super::meta_blob_optional(&transaction, super::META_METADATA_PROJECTION_REVISION)?
+        && pinned == current
+    {
+        transaction.commit()?;
+        return Ok(());
+    }
+    rebuild_from_ledger_in(&transaction, root)?;
+    transaction.commit()?;
+    Ok(())
 }
 
 /// Upgrade an existing ledger in place with the `documents_path` index and the
@@ -414,6 +448,11 @@ pub(super) fn rebuild_from_ledger_in(
     {
         rebuild_document_refs_in(transaction, root)?;
     }
+    super::set_meta(
+        transaction,
+        super::META_METADATA_PROJECTION_REVISION,
+        &stored,
+    )?;
     Ok(())
 }
 
@@ -1718,5 +1757,223 @@ mod tests {
         assert_eq!(entities.items.len(), 1);
         assert_eq!(entities.items[0].record_id, entity_id);
         assert_eq!(entities.items[0].label, "Recoverable");
+    }
+
+    #[test]
+    fn open_detects_stale_projection_revision_pin_and_repairs_from_ledger() {
+        let temp = tempfile::tempdir().expect("temp");
+        let mut workspace =
+            super::super::Workspace::create(temp.path(), config(1_000)).expect("create");
+        let genesis = workspace.current_revision().expect("genesis");
+        let entity_id = mneme_core::RecordId::from_bytes([0x51; 16]);
+        let entity_rev = mneme_core::RevisionId::from_bytes([0x52; 16]);
+        let committed = workspace
+            .commit(crate::CommitCommand {
+                base: genesis,
+                actor: "tester".to_owned(),
+                scope: scope(),
+                idempotency_key: "seed-pin".to_owned(),
+                records: vec![crate::RecordDraft {
+                    schema_version: 3,
+                    kind: mneme_core::RecordKind::Entity,
+                    record_id: entity_id,
+                    revision_id: entity_rev,
+                    predecessor: None,
+                    scope: scope(),
+                    payload: mneme_core::Payload::new([
+                        (
+                            mneme_core::Symbol::from("entity-type"),
+                            mneme_core::Value::symbol("topic"),
+                        ),
+                        (
+                            mneme_core::Symbol::from("label"),
+                            mneme_core::Value::string("Pinned"),
+                        ),
+                        (
+                            mneme_core::Symbol::from("properties"),
+                            mneme_core::Value::symbol_dictionary([]),
+                        ),
+                    ]),
+                }],
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+                import_candidates: Vec::new(),
+                retention: None,
+            })
+            .expect("commit");
+
+        // Simulate an older writer that advanced current_revision without updating
+        // the projection tables or metadata_projection_revision.
+        workspace
+            .connection
+            .get_mut()
+            .execute_batch("DELETE FROM entities;")
+            .expect("clear entities");
+        super::super::set_meta(
+            workspace.connection.get_mut(),
+            super::super::META_METADATA_PROJECTION_REVISION,
+            genesis.as_bytes(),
+        )
+        .expect("regress projection revision pin");
+        drop(workspace);
+
+        let before =
+            crate::verify_workspace(temp.path(), crate::VerifyMode::Quick).expect("verify");
+        assert!(!before.is_healthy());
+        assert!(before.issues.iter().any(|issue| {
+            issue.kind == crate::IssueKind::ProjectionMismatch
+                && issue.detail.contains("metadata_projection_revision")
+        }));
+
+        // Opening writable detects the revision mismatch in O(1) and repairs projections.
+        let reopened =
+            super::super::Workspace::open(temp.path(), config(2_000)).expect("reopen writable");
+        let entities = reopened
+            .query_entities(&EntityQuery::default())
+            .expect("query after reopen");
+        assert_eq!(entities.items.len(), 1);
+        assert_eq!(entities.items[0].record_id, entity_id);
+        let pinned = super::super::meta_blob(
+            &reopened.ledger().expect("ledger"),
+            super::super::META_METADATA_PROJECTION_REVISION,
+        )
+        .expect("pinned rev");
+        assert_eq!(pinned.as_slice(), committed.revision.as_bytes());
+        drop(reopened);
+
+        let after = crate::verify_workspace(temp.path(), crate::VerifyMode::Full).expect("verify");
+        assert!(after.is_healthy(), "issues={:?}", after.issues);
+    }
+
+    #[test]
+    fn min_writer_and_reader_version_markers_fail_closed() {
+        let temp = tempfile::tempdir().expect("temp");
+        let mut workspace =
+            super::super::Workspace::create(temp.path(), config(1_000)).expect("create");
+        super::super::set_meta_u64(
+            workspace.connection.get_mut(),
+            super::super::META_MIN_WRITER_VERSION,
+            super::super::WRITER_VERSION + 1,
+        )
+        .expect("bump min_writer_version");
+        drop(workspace);
+
+        let write_err = super::super::Workspace::open(temp.path(), config(2_000))
+            .expect_err("higher min_writer_version must fail closed on writable open");
+        assert!(matches!(write_err, crate::Failure::UnsupportedLayout(_)));
+
+        // Read-only open still succeeds when only min_writer_version is higher.
+        let ro = super::super::Workspace::open_read_only(temp.path(), config(2_000))
+            .expect("read-only open allowed when min_reader_version matches");
+        drop(ro);
+
+        // Bumping min_reader_version fails closed on BOTH read-only and writable open.
+        let conn = rusqlite::Connection::open(temp.path().join(super::super::LEDGER_FILE))
+            .expect("sqlite");
+        super::super::set_meta_u64(
+            &conn,
+            super::super::META_MIN_READER_VERSION,
+            super::super::READER_VERSION + 1,
+        )
+        .expect("bump min_reader_version");
+        drop(conn);
+
+        let ro_err = super::super::Workspace::open_read_only(temp.path(), config(3_000))
+            .expect_err("higher min_reader_version must fail closed on read-only open");
+        assert!(matches!(ro_err, crate::Failure::UnsupportedLayout(_)));
+    }
+
+    #[test]
+    fn mixed_scope_class_guard_fails_closed_when_enabled() {
+        let temp = tempfile::tempdir().expect("temp");
+        let mut workspace =
+            super::super::Workspace::create(temp.path(), config(1_000)).expect("create");
+        let proj_scope =
+            mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "onix-engineering")
+                .expect("project scope");
+        let ws_scope =
+            mneme_core::ScopeId::new(mneme_core::ScopeClass::Workspace, "onix-engineering")
+                .expect("workspace scope");
+
+        let make_entity = |byte: u8, s: &mneme_core::ScopeId| crate::RecordDraft {
+            schema_version: 3,
+            kind: mneme_core::RecordKind::Entity,
+            record_id: mneme_core::RecordId::from_bytes([byte; 16]),
+            revision_id: mneme_core::RevisionId::from_bytes([byte.wrapping_add(1); 16]),
+            predecessor: None,
+            scope: s.clone(),
+            payload: mneme_core::Payload::new([
+                (
+                    mneme_core::Symbol::from("entity-type"),
+                    mneme_core::Value::symbol("topic"),
+                ),
+                (
+                    mneme_core::Symbol::from("label"),
+                    mneme_core::Value::string(format!("Item-{byte}")),
+                ),
+                (
+                    mneme_core::Symbol::from("properties"),
+                    mneme_core::Value::symbol_dictionary([]),
+                ),
+            ]),
+        };
+
+        let base = workspace.current_revision().expect("base");
+        workspace
+            .commit(crate::CommitCommand {
+                base,
+                actor: "tester".to_owned(),
+                scope: proj_scope.clone(),
+                idempotency_key: "seed-proj".to_owned(),
+                records: vec![make_entity(0x61, &proj_scope)],
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+                import_candidates: Vec::new(),
+                retention: None,
+            })
+            .expect("commit project scope");
+
+        let conflict = workspace
+            .check_mixed_scope_class(&ws_scope)
+            .expect("check mixed")
+            .expect("conflict expected");
+        assert_eq!(conflict.local, "onix-engineering");
+        assert_eq!(conflict.existing, vec![(proj_scope.clone(), 1)]);
+
+        workspace.set_reject_mixed_scope_classes(true);
+        let base = workspace.current_revision().expect("base");
+        let err = workspace
+            .commit(crate::CommitCommand {
+                base,
+                actor: "tester".to_owned(),
+                scope: ws_scope.clone(),
+                idempotency_key: "seed-ws".to_owned(),
+                records: vec![make_entity(0x63, &ws_scope)],
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+                import_candidates: Vec::new(),
+                retention: None,
+            })
+            .expect_err("mixed scope class must be refused when guard is enabled");
+        assert!(
+            matches!(err, crate::Failure::InvalidCommand(ref msg) if msg.contains("mixed scope class"))
+        );
+
+        // Opting out allows the commit explicitly.
+        workspace.set_reject_mixed_scope_classes(false);
+        let base = workspace.current_revision().expect("base");
+        workspace
+            .commit(crate::CommitCommand {
+                base,
+                actor: "tester".to_owned(),
+                scope: ws_scope.clone(),
+                idempotency_key: "seed-ws-allowed".to_owned(),
+                records: vec![make_entity(0x63, &ws_scope)],
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+                import_candidates: Vec::new(),
+                retention: None,
+            })
+            .expect("commit allowed when guard is disabled");
     }
 }
