@@ -10,6 +10,18 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod contraction;
+pub mod retrievability;
+pub use retrievability::{
+    AdvisoryTag, CustodyDisposition, DEFAULT_RECENCY_HALF_LIFE_HOURS,
+    DEFAULT_TARGET_RETRIEVABILITY_PPM, FsrsBaseline, FsrsState, MAX_DIFFICULTY_MILLI,
+    MAX_INTERVAL_HOURS, MAX_STABILITY_MILLI_HOURS, MILLI_SCALE, MIN_DIFFICULTY_MILLI,
+    MIN_INTERVAL_HOURS, MIN_STABILITY_MILLI_HOURS, ModelBenchmarkMetrics, NEUTRAL_DIFFICULTY_MILLI,
+    NEUTRAL_RANKING_ACCURACY_PPM, PPM_SCALE, RecallOutcome, RecencyBaseline,
+    RetrievabilityBenchmarkReport, RetrievabilityConfig, RetrievabilityMode,
+    RetrievabilityModelKind, RetrievabilityPrediction, ReviewEvent, ReviewRating, ReviewSequence,
+    RwkvRecurrentPredictor, RwkvState, SalienceHint, compare_retrievability_models,
+    compare_retrievability_models_with, compute_salience_hint,
+};
 
 /// The policy version implemented by this build.
 pub const POLICY_VERSION: &str = "retention-policy/v1";
@@ -540,6 +552,37 @@ impl<'w> Engine<'w> {
         barrier: &mneme_store::KeyPunctureBarrier,
     ) -> Result<mneme_store::PunctureReport> {
         Ok(self.workspace.apply_key_puncture_barrier(barrier)?)
+    }
+
+    /// Compute an opt-in, strictly read-only advisory [`SalienceHint`] for
+    /// `sequence`, respecting active retention suppressions and custody barriers.
+    ///
+    /// Returns `Ok(None)` when `config.mode` is [`RetrievabilityMode::Disabled`]
+    /// or when `sequence.record_id` is currently suppressed in the workspace.
+    pub fn advisory_salience_hint(
+        &self,
+        config: &retrievability::RetrievabilityConfig,
+        sequence: &retrievability::ReviewSequence,
+        elapsed_since_last_hours: u64,
+    ) -> Result<Option<retrievability::SalienceHint>> {
+        if config.mode == retrievability::RetrievabilityMode::Disabled {
+            return Ok(None);
+        }
+        let suppressions = self.workspace.active_suppressions()?;
+        let custody = if suppressions
+            .iter()
+            .any(|suppression| suppression.target == sequence.record_id)
+        {
+            retrievability::CustodyDisposition::Suppressed
+        } else {
+            retrievability::CustodyDisposition::Eligible
+        };
+        Ok(retrievability::compute_salience_hint(
+            config,
+            custody,
+            sequence,
+            elapsed_since_last_hours,
+        ))
     }
 
     fn cleanup(&mut self, operation: mneme_store::RetentionOperation) -> Result<Outcome> {
