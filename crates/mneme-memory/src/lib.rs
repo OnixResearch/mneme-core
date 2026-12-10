@@ -35,12 +35,20 @@ pub use beliefs::aspic::{
     ArgumentationStatus, ArgumentationVerdict, DefeatKind, DefeatReason, EXPLICIT_DEFEAT_KEY,
     Opinion,
 };
+pub use beliefs::aumann::{
+    DisagreementKind, DisagreementReport, decompose_disagreement,
+    decompose_disagreement_with_regimes,
+};
 pub use beliefs::calculus::{
     FluentEvent, FluentTransitionKind, InertialFluent, clip_inertial_fluents,
 };
 pub use beliefs::traits::{
     DeadReason, FunctionalViolation, PREDICATE_TRAIT_PREDICATE, PredicateTrait, QueryLayer,
     SlotDiffEntry, SlotQuery, SlotStatus, parse_predicate_trait_value, predicate_trait_value,
+};
+pub use beliefs::voi::{
+    AssumptionRole, CandidateExperiment, EpistemicDebtItem, RankedExperiment, compare_rationals,
+    compute_epistemic_debt, plan_crucial_experiments,
 };
 pub use beliefs::{
     BeliefView, BitemporalChange, BitemporalChangeKind, BitemporalDiff, ConflictGroup,
