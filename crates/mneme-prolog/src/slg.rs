@@ -739,6 +739,33 @@ impl ProgramDb {
         Ok(db)
     }
 
+    /// Construct a bounded in-memory database directly from validated ground facts
+    /// and range-restricted rules (used by safe in-process verification seams).
+    pub(crate) fn from_atoms_and_rules(facts: &[crate::Atom], rules: &[crate::Rule]) -> Self {
+        let mut db = Self {
+            facts: std::collections::BTreeMap::new(),
+            first_arg_index: std::collections::BTreeMap::new(),
+            relation_head_index: std::collections::BTreeMap::new(),
+            rules: std::collections::BTreeMap::new(),
+            coverage_complete: true,
+            source_pruned: false,
+        };
+        for fact in facts {
+            db.insert_fact(fact.clone());
+        }
+        for rule in rules {
+            if rule.body.is_empty() && is_ground_atom(&rule.head) {
+                db.insert_fact(rule.head.clone());
+            } else {
+                db.rules
+                    .entry(atom_key(&rule.head))
+                    .or_default()
+                    .push(rule.clone());
+            }
+        }
+        db
+    }
+
     fn load_canonical(
         &mut self,
         canonical: &[crate::snapshot::CanonicalFact],

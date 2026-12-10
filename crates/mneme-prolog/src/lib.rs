@@ -56,10 +56,20 @@
 
 pub mod abduce;
 pub mod execution;
+pub mod induce;
 pub mod process;
 pub mod proof;
 pub mod slg;
 pub mod snapshot;
+
+pub use induce::{
+    ConstantPolicy, CoverageReceipt, DEFAULT_MAX_BODY_LITERALS,
+    DEFAULT_MAX_CANDIDATES_PER_ITERATION, DEFAULT_MAX_EVAL_STEPS, DEFAULT_MAX_ITERATIONS,
+    DEFAULT_MAX_RULES, DEFAULT_MAX_SEEDS_PER_ITERATION, DEFAULT_PER_GOAL_STEPS,
+    HARD_MAX_BODY_LITERALS, HARD_MAX_CANDIDATES_PER_ITERATION, HARD_MAX_EVAL_STEPS,
+    HARD_MAX_ITERATIONS, HARD_MAX_RULES, INDUCTION_SCORE_SCALE, InductionBudget, InductionError,
+    InductionReport, InductionStatus, ProposedInducedRule, RecursionPolicy, induce_horn_rules,
+};
 
 /// Prefix for an output candidate that is not ground.
 pub const UNBOUND_MARKER: &str = "!mneme-unbound";
