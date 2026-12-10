@@ -28,6 +28,13 @@ const BUNDLE_LABEL: &str = "mneme-record-exchange-v1";
 const SIGNED_LABEL: &str = "mneme-record-exchange-signed-v1";
 const BUNDLE_LABEL_V2: &str = "mneme-record-exchange-v2";
 const SIGNED_LABEL_V2: &str = "mneme-record-exchange-signed-v2";
+const HEAD_LABEL: &str = "exchange-head";
+const HEAD_FIELD_COUNT: usize = 5;
+const HISTORY_ROOT_LEN: usize = 32;
+const V1_LEGACY_SIGNED_FIELDS: usize = 8;
+const V1_HEAD_SIGNED_FIELDS: usize = 9;
+const V2_LEGACY_SIGNED_FIELDS: usize = 9;
+const V2_HEAD_SIGNED_FIELDS: usize = 10;
 /// Every version of the bundle label begins so.
 const BUNDLE_LABEL_FAMILY: &str = "mneme-record-exchange-v";
 const ENCODING_PROFILE: &str = "preserves-canonical-binary-v1";
@@ -150,6 +157,27 @@ enum Version {
     Two,
 }
 
+/// Cryptographic commitment to the workspace head snapshot a signed bundle was
+/// exported from.
+///
+/// Covered by the bundle's Ed25519 signature so relays and peers can verify
+/// that the bundle's records and suppression barriers belong to a proved
+/// workspace head snapshot via [`verify_bundle_head_binding`] or
+/// [`verify_bundle_head_with_proof`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkspaceHeadCommitment {
+    /// Committed workspace revision of the exported snapshot.
+    pub workspace_revision: mneme_core::WorkspaceRevisionId,
+    /// Zero-based ledger sequence of `workspace_revision` (`tree_size - 1`).
+    pub sequence: u64,
+    /// Committed manifest digest of `workspace_revision`.
+    pub manifest_digest: mneme_core::ContentDigest,
+    /// 32-byte BLAKE3 Merkle history tree root over leaves `0..=sequence`.
+    pub history_tree_root: [u8; HISTORY_ROOT_LEN],
+    /// Eligibility generation in force when the bundle was exported.
+    pub eligibility_generation: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SignedBundle {
     version: Version,
@@ -160,6 +188,7 @@ struct SignedBundle {
     notes: Vec<NoteReference>,
     barriers: Vec<Barrier>,
     assets: Vec<Asset>,
+    head: Option<WorkspaceHeadCommitment>,
     signature: [u8; 64],
 }
 
@@ -189,6 +218,14 @@ impl AuthenticatedBundle {
     pub fn assets(&self) -> &[Asset] {
         &self.bundle.assets
     }
+
+    /// The signed workspace head commitment, when present.
+    ///
+    /// Bundles exported by current versions always carry a head commitment;
+    /// legacy bundles without one decode cleanly with `None`.
+    pub fn head(&self) -> Option<WorkspaceHeadCommitment> {
+        self.bundle.head
+    }
 }
 
 /// A signed bundle and the large sources that travel beside it as chunks.
@@ -201,6 +238,8 @@ pub struct Export {
     /// The bytes the bundle's barriers forget and it no longer names; a
     /// transport removes whatever chunks of them it still offers.
     pub forgotten: Vec<mneme_core::ContentDigest>,
+    /// The committed workspace head bound inside the signed bundle.
+    pub head: WorkspaceHeadCommitment,
 }
 
 /// Record import result for one authenticated bundle.
@@ -291,6 +330,13 @@ pub enum Error {
     /// The selected source cannot be sent.
     #[error("the selected source is not available to send")]
     AssetUnavailable,
+    /// The bundle carries no signed workspace head commitment.
+    #[error("record exchange bundle carries no workspace head commitment")]
+    MissingHeadCommitment,
+    /// The bundle's signed workspace head commitment does not match the
+    /// expected or proved workspace head.
+    #[error("record exchange bundle workspace head commitment does not match expected head")]
+    HeadCommitmentMismatch,
 }
 
 /// Derive the public key associated with a 32-byte Ed25519 device secret.
@@ -318,10 +364,23 @@ pub fn export_workspace(
         return Err(Error::NoSharedScope);
     }
     let snapshot = workspace.snapshot()?;
+    let tree_size = snapshot
+        .sequence
+        .checked_add(1)
+        .ok_or(Error::MalformedBundle)?;
+    let history_tree_root = workspace.history_tree_root_at(tree_size)?;
     let notes = note_references(workspace, &snapshot)?;
-    let records = exportable(workspace, &snapshot, &notes, scopes)?;
+    let suppressions = workspace.active_suppressions()?;
+    let current_generation = workspace.eligibility_generation()?;
+    if current_generation != snapshot.eligibility_generation {
+        return Err(Error::Store(mneme_store::Failure::BarrierAdvanced {
+            pinned: snapshot.eligibility_generation,
+            current: current_generation,
+        }));
+    }
+    let records = exportable_with_suppressions(&snapshot, &notes, scopes, &suppressions)?;
     let notes = shared_notes(notes, &snapshot, scopes);
-    let mut barriers = export_barriers(workspace, &workspace.active_suppressions()?)?;
+    let mut barriers = export_barriers(workspace, &suppressions)?;
     barriers.retain(|barrier| scopes.contains(&barrier.scope));
     let mut forgotten = barriers
         .iter()
@@ -329,6 +388,13 @@ pub fn export_workspace(
         .collect::<Vec<_>>();
     forgotten.sort();
     forgotten.dedup();
+    let head = WorkspaceHeadCommitment {
+        workspace_revision: snapshot.revision,
+        sequence: snapshot.sequence,
+        manifest_digest: snapshot.manifest_digest,
+        history_tree_root,
+        eligibility_generation: snapshot.eligibility_generation,
+    };
     let signing_key = ed25519_dalek::SigningKey::from_bytes(secret);
     let mut bundle = SignedBundle {
         version: Version::One,
@@ -339,6 +405,7 @@ pub fn export_workspace(
         notes,
         barriers,
         assets: Vec::new(),
+        head: Some(head),
         signature: [0; 64],
     };
     let is_inline = bundle.records.iter().all(|record| {
@@ -353,6 +420,7 @@ pub fn export_workspace(
                     bundle: document,
                     assets: Vec::new(),
                     forgotten,
+                    head,
                 });
             }
             Err(Error::InputTooLarge) => {}
@@ -368,6 +436,7 @@ pub fn export_workspace(
         bundle: bundle.to_json_document()?,
         assets: bundle.assets,
         forgotten,
+        head,
     })
 }
 
@@ -381,17 +450,18 @@ fn exportable_records(
     }
     let snapshot = workspace.snapshot()?;
     let notes = note_references(workspace, &snapshot)?;
-    exportable(workspace, &snapshot, &notes, scopes)
+    let suppressions = workspace.active_suppressions()?;
+    exportable_with_suppressions(&snapshot, &notes, scopes, &suppressions)
 }
 
 /// The current records in `scopes` another device can import: never a
 /// note's own records, a record imported from elsewhere, a forgotten one, or
 /// one that cannot be checked without history the bundle does not carry.
-fn exportable(
-    workspace: &mneme_store::Workspace,
+fn exportable_with_suppressions(
     snapshot: &mneme_store::Snapshot,
     notes: &[NoteReference],
     scopes: &std::collections::BTreeSet<mneme_core::ScopeId>,
+    suppressions: &[mneme_store::RetentionSuppression],
 ) -> Result<Vec<mneme_core::RecordEnvelope>, Error> {
     let note_sources = notes
         .iter()
@@ -405,8 +475,7 @@ fn exportable(
         .iter()
         .filter_map(|note| note.entity)
         .collect::<std::collections::BTreeSet<_>>();
-    let suppressions = workspace.active_suppressions()?;
-    let blocked = blocked_records(&snapshot.records, &suppressions)?;
+    let blocked = blocked_records(&snapshot.records, suppressions)?;
     let history_bound = history_bound_records(&snapshot.records);
     let records = snapshot
         .records
@@ -494,6 +563,60 @@ pub fn authenticate_json(input: &[u8], policy: &Policy) -> Result<AuthenticatedB
     transfers::check_assets(&bundle.records, &inline, &bundle.assets)?;
     let digest = mneme_core::ContentDigest::of_payload(&bundle.signed_value());
     Ok(AuthenticatedBundle { bundle, digest })
+}
+
+/// Verify that an authenticated bundle carries a signed workspace head
+/// commitment matching `expected`.
+///
+/// Fails closed with [`Error::MissingHeadCommitment`] on legacy bundles that
+/// carry no head commitment, and with [`Error::HeadCommitmentMismatch`] if any
+/// field (`workspace_revision`, `sequence`, `manifest_digest`,
+/// `history_tree_root`, or `eligibility_generation`) disagrees with `expected`.
+pub fn verify_bundle_head_binding(
+    bundle: &AuthenticatedBundle,
+    expected: &WorkspaceHeadCommitment,
+) -> Result<(), Error> {
+    let Some(actual) = bundle.head() else {
+        return Err(Error::MissingHeadCommitment);
+    };
+    if actual != *expected {
+        return Err(Error::HeadCommitmentMismatch);
+    }
+    Ok(())
+}
+
+/// Verify that `bundle` carries a signed workspace head commitment matching
+/// `expected`, and that `tip_proof` cryptographically proves the committed
+/// `(sequence, workspace_revision, manifest_digest, tip_generation)` leaf is
+/// the tip of `expected.history_tree_root` with
+/// `tip_generation <= expected.eligibility_generation`.
+pub fn verify_bundle_head_with_proof(
+    bundle: &AuthenticatedBundle,
+    expected: &WorkspaceHeadCommitment,
+    tip_generation: u64,
+    tip_proof: &mneme_store::InclusionProof,
+) -> Result<(), Error> {
+    verify_bundle_head_binding(bundle, expected)?;
+    let expected_tree_size = expected
+        .sequence
+        .checked_add(1)
+        .ok_or(Error::HeadCommitmentMismatch)?;
+    if tip_generation > expected.eligibility_generation
+        || tip_proof.leaf_index != expected.sequence
+        || tip_proof.tree_size != expected_tree_size
+    {
+        return Err(Error::HeadCommitmentMismatch);
+    }
+    let expected_leaf = mneme_store::hash_history_leaf(
+        expected.sequence,
+        expected.workspace_revision,
+        expected.manifest_digest,
+        tip_generation,
+    );
+    if tip_proof.leaf_digest != expected_leaf || !tip_proof.verify(expected.history_tree_root) {
+        return Err(Error::HeadCommitmentMismatch);
+    }
+    Ok(())
 }
 
 /// The first scope of a record or a barrier in `bundle` that `accepted`
@@ -1793,11 +1916,19 @@ impl SignedBundle {
             mneme_core::Value::set(self.barriers.iter().map(barrier_value)),
         ];
         let label = match self.version {
-            Version::One => SIGNED_LABEL,
+            Version::One => {
+                if let Some(head) = &self.head {
+                    fields.push(head_value(head));
+                }
+                SIGNED_LABEL
+            }
             Version::Two => {
                 fields.push(mneme_core::Value::set(
                     self.assets.iter().map(transfers::asset_value),
                 ));
+                if let Some(head) = &self.head {
+                    fields.push(head_value(head));
+                }
                 SIGNED_LABEL_V2
             }
         };
@@ -1842,14 +1973,35 @@ impl SignedBundle {
 
     fn from_value(value: mneme_core::Value) -> Result<Self, Error> {
         let version = bundle_version(&value)?;
-        let (outer, signed) = match version {
+        let (outer, signed, assets, head) = match version {
             Version::One => {
                 let outer = record_fields(&value, BUNDLE_LABEL, 2)?;
-                (outer, record_fields(&outer[0], SIGNED_LABEL, 8)?)
+                let signed = record_fields_in(
+                    &outer[0],
+                    SIGNED_LABEL,
+                    V1_LEGACY_SIGNED_FIELDS,
+                    V1_HEAD_SIGNED_FIELDS,
+                )?;
+                let head = signed
+                    .get(V1_LEGACY_SIGNED_FIELDS)
+                    .map(read_head)
+                    .transpose()?;
+                (outer, signed, Vec::new(), head)
             }
             Version::Two => {
                 let outer = record_fields(&value, BUNDLE_LABEL_V2, 2)?;
-                (outer, record_fields(&outer[0], SIGNED_LABEL_V2, 9)?)
+                let signed = record_fields_in(
+                    &outer[0],
+                    SIGNED_LABEL_V2,
+                    V2_LEGACY_SIGNED_FIELDS,
+                    V2_HEAD_SIGNED_FIELDS,
+                )?;
+                let assets = transfers::read_asset_set(&signed[V1_LEGACY_SIGNED_FIELDS])?;
+                let head = signed
+                    .get(V2_LEGACY_SIGNED_FIELDS)
+                    .map(read_head)
+                    .transpose()?;
+                (outer, signed, assets, head)
             }
         };
         if read_symbol(&signed[0])? != ENCODING_PROFILE
@@ -1864,10 +2016,6 @@ impl SignedBundle {
         let sources = read_source_set(&signed[5])?;
         let notes = read_note_set(&signed[6])?;
         let barriers = read_barrier_set(&signed[7])?;
-        let assets = match signed.get(8) {
-            Some(value) => transfers::read_asset_set(value)?,
-            None => Vec::new(),
-        };
         let signature_bytes = signed_bytes(&outer[1])?;
         let signature: [u8; 64] = signature_bytes
             .try_into()
@@ -1881,9 +2029,69 @@ impl SignedBundle {
             notes,
             barriers,
             assets,
+            head,
             signature,
         })
     }
+}
+
+fn head_value(head: &WorkspaceHeadCommitment) -> mneme_core::Value {
+    mneme_core::Value::record_named(
+        HEAD_LABEL,
+        vec![
+            head.workspace_revision.to_value(),
+            mneme_core::Value::integer(head.sequence),
+            head.manifest_digest.to_value(),
+            mneme_core::Value::bytes(head.history_tree_root.to_vec()),
+            mneme_core::Value::integer(head.eligibility_generation),
+        ],
+    )
+}
+
+fn read_head(value: &mneme_core::Value) -> Result<WorkspaceHeadCommitment, Error> {
+    let fields = record_fields(value, HEAD_LABEL, HEAD_FIELD_COUNT)?;
+    let workspace_revision =
+        mneme_core::WorkspaceRevisionId::from_value(&fields[0], &mneme_core::Path::root())
+            .map_err(|_| Error::MalformedBundle)?;
+    let sequence = read_non_negative_u64(&fields[1])?;
+    let manifest_digest =
+        mneme_core::ContentDigest::from_value(&fields[2], &mneme_core::Path::root())
+            .map_err(|_| Error::MalformedBundle)?;
+    let history_tree_root: [u8; HISTORY_ROOT_LEN] = signed_bytes(&fields[3])?
+        .try_into()
+        .map_err(|_| Error::MalformedBundle)?;
+    let eligibility_generation = read_non_negative_u64(&fields[4])?;
+    Ok(WorkspaceHeadCommitment {
+        workspace_revision,
+        sequence,
+        manifest_digest,
+        history_tree_root,
+        eligibility_generation,
+    })
+}
+
+fn read_non_negative_u64(value: &mneme_core::Value) -> Result<u64, Error> {
+    value
+        .as_integer()
+        .and_then(mneme_core::SignedInteger::to_i64)
+        .and_then(|count| u64::try_from(count).ok())
+        .ok_or(Error::MalformedBundle)
+}
+
+fn record_fields_in<'a>(
+    value: &'a mneme_core::Value,
+    label: &str,
+    min_length: usize,
+    max_length: usize,
+) -> Result<&'a [mneme_core::Value], Error> {
+    let Some(record) = value.as_record() else {
+        return Err(Error::MalformedBundle);
+    };
+    let len = record.fields().len();
+    if record.label() != &mneme_core::Value::symbol(label) || len < min_length || len > max_length {
+        return Err(Error::MalformedBundle);
+    }
+    Ok(record.fields())
 }
 
 /// The version a bundle document declares. A later version of this exchange

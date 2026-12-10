@@ -38,8 +38,8 @@ pub use coordinator::verify::{
 };
 pub use coordinator::{
     CommitOutcome, ConsistencyProof, CustodyGuard, CustodyState, DocumentMetadata, DocumentQuery,
-    EntityMetadata, EntityQuery, FOLDER_WORKSPACE_DIRECTORY, HistoryTreeDb, HistoryTreeHead,
-    InclusionProof, JobClaim, LAYOUT_VERSION, LEDGER_FILE, MAX_METADATA_PAGE_SIZE,
+    EntityMetadata, EntityQuery, FOLDER_WORKSPACE_DIRECTORY, HistoryLeaf, HistoryTreeDb,
+    HistoryTreeHead, InclusionProof, JobClaim, LAYOUT_VERSION, LEDGER_FILE, MAX_METADATA_PAGE_SIZE,
     MergeDecisionPresence, MetadataPage, ProjectionRegistration, ProjectionResolution,
     ProjectionState, PublicationOutcome, PublicationState, ReadTrace, RecordRevisionCommit,
     RecordRevisionCommitPage, RecoveryReport, RelationMetadata, RelationQuery, RevisionCommit,

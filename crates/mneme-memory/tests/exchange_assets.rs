@@ -1140,3 +1140,48 @@ fn a_transfer_no_current_bundle_names_is_released() {
         mneme_memory::exchange::TransferUsage::default()
     );
 }
+
+#[test]
+fn version_two_bundle_commits_to_workspace_head_and_accepts_legacy_v2() {
+    let (_origin_temp, origin, _recording) = origin_with_recording();
+    let exported = export(&origin);
+    assert!(exported.bundle.contains("mneme-record-exchange-v2"));
+    let (tree_head, tip_leaf, tip_proof) = origin.history_tip_leaf().expect("tip leaf");
+    assert_eq!(exported.head.workspace_revision, tree_head.head_revision);
+    assert_eq!(exported.head.history_tree_root, tree_head.root);
+
+    let authenticated = authenticate(&exported.bundle);
+    assert_eq!(authenticated.head(), Some(exported.head));
+    mneme_memory::exchange::verify_bundle_head_with_proof(
+        &authenticated,
+        &exported.head,
+        tip_leaf.eligibility_generation,
+        &tip_proof,
+    )
+    .expect("v2 bundle head + inclusion proof verifies");
+
+    // Strip the 10th field (`exchange-head`) and re-sign as a 9-field legacy v2 bundle.
+    let value = mneme_core::decode_document(&exported.bundle).expect("decode v2 bundle");
+    let outer = value.as_record().expect("outer record");
+    let signed = outer.fields()[0].as_record().expect("signed v2 record");
+    assert_eq!(signed.fields().len(), 10);
+    let legacy_fields = signed.fields()[..9].to_vec();
+    let legacy_signed =
+        mneme_core::Value::record_named("mneme-record-exchange-signed-v2", legacy_fields);
+    let mut message = b"mneme.record-exchange.v2\0".to_vec();
+    message.extend_from_slice(&mneme_core::encode(&legacy_signed));
+    let signature = ed25519_dalek::SigningKey::from_bytes(&SECRET).sign(&message);
+    let legacy_doc = mneme_core::encode_document_string(&mneme_core::Value::record_named(
+        "mneme-record-exchange-v2",
+        vec![
+            legacy_signed,
+            mneme_core::Value::bytes(signature.to_bytes().to_vec()),
+        ],
+    ));
+    let legacy_auth = authenticate(&legacy_doc);
+    assert_eq!(legacy_auth.head(), None);
+    assert!(matches!(
+        mneme_memory::exchange::verify_bundle_head_binding(&legacy_auth, &exported.head),
+        Err(mneme_memory::exchange::Error::MissingHeadCommitment)
+    ));
+}

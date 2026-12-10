@@ -1882,3 +1882,192 @@ fn live_custody_in(
     transaction.commit()?;
     Ok((generation, custody, punctures))
 }
+
+impl super::Workspace {
+    /// Read the current committed snapshot, materializing only records
+    /// belonging to `scope` (while still verifying the committed manifest
+    /// membership and enforcing global retention/erasure barriers).
+    ///
+    /// Unreadable or corrupted payloads belonging to unrelated foreign scopes
+    /// are never opened and cannot block this read; any missing or corrupted
+    /// record envelope or retained source blob inside `scope` still fails closed.
+    pub fn snapshot_for_scope(
+        &self,
+        scope: &mneme_core::ScopeId,
+    ) -> crate::error::Result<super::Snapshot> {
+        let revision = self.current_revision()?;
+        self.snapshot_at_for_scope(revision, scope, None)
+    }
+
+    /// Read a pinned snapshot at `revision` (current or past), materializing
+    /// only records belonging to `scope` and optionally pinning
+    /// `pinned_generation`.
+    ///
+    /// Like [`super::Workspace::snapshot_at`], this holds the shared workspace
+    /// read fence, refuses pending restores, verifies the committed revision
+    /// manifest against the ledger, enforces all global retention/erasure
+    /// barriers, and rechecks the eligibility generation before returning.
+    /// Unlike a full snapshot read, only record envelopes and required retained
+    /// source blobs belonging to `scope` are read and verified from disk, and
+    /// the returned [`super::Snapshot::index`] includes only `scope`'s visible
+    /// records.
+    pub fn snapshot_at_for_scope(
+        &self,
+        revision: mneme_core::WorkspaceRevisionId,
+        scope: &mneme_core::ScopeId,
+        pinned_generation: Option<u64>,
+    ) -> crate::error::Result<super::Snapshot> {
+        let _fence = self.begin_read()?;
+        let row = super::revision_row_by_id(&*self.ledger()?, revision)?.ok_or_else(|| {
+            crate::error::Failure::Integrity {
+                revision,
+                reason: "revision is not present in the ledger".to_owned(),
+            }
+        })?;
+        let generation = self.eligibility_generation()?;
+        if let Some(pinned) = pinned_generation
+            && pinned != generation
+        {
+            return Err(crate::error::Failure::BarrierAdvanced {
+                pinned,
+                current: generation,
+            });
+        }
+        let snapshot = self
+            .load_scoped_snapshot_checked(row, scope, generation)
+            .map_err(|error| self.explain_barrier(error, generation))?;
+        let after = self.eligibility_generation()?;
+        if after != generation {
+            return Err(crate::error::Failure::BarrierAdvanced {
+                pinned: generation,
+                current: after,
+            });
+        }
+        Ok(snapshot)
+    }
+
+    fn load_scoped_snapshot_checked(
+        &self,
+        row: super::RevisionRow,
+        scope: &mneme_core::ScopeId,
+        generation: u64,
+    ) -> crate::error::Result<super::Snapshot> {
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
+        let loaded = self.load_scoped_snapshot_in(&transaction, &row, scope, generation);
+        match loaded {
+            Ok(snapshot) => {
+                transaction.commit()?;
+                Ok(snapshot)
+            }
+            Err(error) => {
+                drop(transaction);
+                Err(error)
+            }
+        }
+    }
+
+    fn load_scoped_snapshot_in(
+        &self,
+        connection: &rusqlite::Connection,
+        row: &super::RevisionRow,
+        scope: &mneme_core::ScopeId,
+        generation: u64,
+    ) -> crate::error::Result<super::Snapshot> {
+        let key = self.revision_key_in(connection, row, generation)?;
+        let membership = self.membership_in(connection, row, key)?;
+        let positions = scoped_member_positions_in(connection, &membership, scope)?;
+        let records = self.serve_scoped_members_in(connection, &membership, &positions, scope)?;
+        let frontier = records
+            .iter()
+            .map(|record| (record.record_id, record.kind, record.revision_id))
+            .collect::<Vec<_>>();
+        let forgotten = super::sweep::forgotten_suppressions_in(connection)?;
+        let index = super::snapshot_index(
+            connection,
+            &frontier,
+            row.revision,
+            row.sequence,
+            &forgotten,
+        )?;
+        Ok(super::Snapshot {
+            revision: row.revision,
+            sequence: row.sequence,
+            parent: row.parent,
+            manifest_digest: row.manifest_digest,
+            eligibility_generation: generation,
+            records,
+            index,
+        })
+    }
+
+    /// Load and verify only the members in `positions`, verifying that each
+    /// decoded envelope truly belongs to `scope` and checking only the retained
+    /// source blobs required by those records (never inspecting foreign scopes).
+    fn serve_scoped_members_in(
+        &self,
+        connection: &rusqlite::Connection,
+        membership: &VerifiedRevision,
+        positions: &[usize],
+        scope: &mneme_core::ScopeId,
+    ) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
+        let mut records = Vec::with_capacity(positions.len());
+        for position in positions {
+            let input = membership.input(*position)?;
+            let record = self.load_verified_record_envelope(input, super::PayloadCheck::Cached)?;
+            if record.scope != *scope {
+                return Err(crate::error::Failure::Integrity {
+                    revision: membership.row.revision,
+                    reason: format!(
+                        "record {} envelope scope {} does not match ledger scope {scope}",
+                        record.record_id, record.scope
+                    ),
+                });
+            }
+            records.push(record);
+        }
+        self.verify_v2_served_sources_in(
+            connection,
+            membership.row.revision,
+            membership.generation,
+            &records,
+        )?;
+        Ok(records)
+    }
+}
+
+/// Positions within `membership.members` whose ledger `records.scope` equals `scope`.
+fn scoped_member_positions_in(
+    connection: &rusqlite::Connection,
+    membership: &VerifiedRevision,
+    scope: &mneme_core::ScopeId,
+) -> crate::error::Result<Vec<usize>> {
+    let sequence = super::db_i64(membership.row.sequence, "sequence")?;
+    let scope_text = scope.to_string();
+    let mut statement = connection.prepare_cached(
+        "SELECT r.record_id, r.revision_id
+         FROM record_membership m
+         JOIN records r ON r.record_id = m.record_id AND r.revision_id = m.revision_id
+         WHERE m.first_sequence <= ?1
+           AND (m.last_sequence IS NULL OR m.last_sequence >= ?1)
+           AND r.scope = ?2
+         ORDER BY r.record_id",
+    )?;
+    let mut rows = statement.query(rusqlite::params![sequence, scope_text])?;
+    let mut scoped_keys = std::collections::BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        let record_id =
+            super::record_id_from_blob(&row.get::<_, Vec<u8>>(0)?, membership.row.revision)?;
+        let revision_id =
+            super::revision_id_from_blob(&row.get::<_, Vec<u8>>(1)?, membership.row.revision)?;
+        scoped_keys.insert((record_id, revision_id));
+    }
+    let positions = membership
+        .members
+        .iter()
+        .enumerate()
+        .filter(|(_, member)| scoped_keys.contains(&(member.record_id, member.revision_id)))
+        .map(|(position, _)| position)
+        .collect();
+    Ok(positions)
+}

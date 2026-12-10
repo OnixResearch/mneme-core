@@ -83,8 +83,8 @@ pub use index::{
 };
 pub use jobs::JobClaim;
 pub use merkle::{
-    ConsistencyProof, HistoryTreeDb, HistoryTreeHead, InclusionProof, digest_to_kernel,
-    hash_history_interior, hash_history_leaf,
+    ConsistencyProof, HistoryLeaf, HistoryTreeDb, HistoryTreeHead, InclusionProof,
+    digest_to_kernel, hash_history_interior, hash_history_leaf,
 };
 pub use reads::{CustodyGuard, CustodyState, ReadTrace, ScanBudget, SnapshotHandle};
 pub use sweep::is_draft_session_artifact;

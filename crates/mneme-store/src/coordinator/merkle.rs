@@ -6,6 +6,8 @@
 //! nodes in `history_tree_nodes(level, idx, digest)` inside the commit
 //! transaction. Existing frozen nodes are never overwritten.
 
+use rusqlite::OptionalExtension as _;
+
 const LEAF_DOMAIN_TAG: u8 = 0x00;
 const INTERIOR_DOMAIN_TAG: u8 = 0x01;
 const DIGEST_LEN: usize = 32;
@@ -24,6 +26,38 @@ CREATE TABLE IF NOT EXISTS history_tree_nodes (
     PRIMARY KEY (level, idx)
 );
 "#;
+
+/// SQLite DDL for optional per-leaf eligibility generation metadata in standalone
+/// [`HistoryTreeDb`] instances (workspace ledgers already persist this column in
+/// `revisions`).
+const HISTORY_LEAF_META_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS history_leaf_generations (
+    seq INTEGER PRIMARY KEY,
+    eligibility_generation INTEGER NOT NULL
+);
+"#;
+
+/// Committed metadata recorded in one RFC 6962 history tree leaf at `sequence`.
+///
+/// The leaf digest stored in `history_tree_nodes(level = 0, idx = sequence)` is
+/// `hash_history_leaf(sequence, revision, manifest_digest, eligibility_generation)`.
+/// Because barrier-only generation advances increment the workspace's live
+/// eligibility generation without committing a new revision, `eligibility_generation`
+/// here is the generation recorded *when this revision was committed* and may be
+/// arbitrarily lower than [`super::Workspace::eligibility_generation`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryLeaf {
+    /// Zero-based committed revision sequence (the leaf index in the history tree).
+    pub sequence: u64,
+    /// Committed workspace revision at `sequence`.
+    pub revision: mneme_core::WorkspaceRevisionId,
+    /// Committed manifest digest of `revision`.
+    pub manifest_digest: mneme_core::ContentDigest,
+    /// Eligibility generation recorded in this leaf when `revision` was committed.
+    pub eligibility_generation: u64,
+    /// 32-byte BLAKE3 leaf digest committed in the history tree at `(level = 0, idx = sequence)`.
+    pub leaf_digest: [u8; DIGEST_LEN],
+}
 
 /// Unsigned summary of the committed Merkle history tree head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -539,10 +573,116 @@ pub(super) fn read_tree_head(
     })
 }
 
+/// Read the committed [`HistoryLeaf`] metadata at `seq` in `O(1)` and verify
+/// that its recomputed leaf digest matches `history_tree_nodes(level = 0, idx = seq)`.
+pub(super) fn read_history_leaf(
+    connection: &rusqlite::Connection,
+    seq: u64,
+) -> crate::error::Result<HistoryLeaf> {
+    let row = connection
+        .query_row(
+            "SELECT revision_id, manifest_digest, manifest_algorithm, eligibility_generation
+             FROM revisions WHERE sequence = ?1",
+            rusqlite::params![super::db_i64(seq, "sequence")?],
+            |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((revision_blob, manifest_blob, manifest_algorithm, generation)) = row else {
+        return Err(crate::error::Failure::InvalidCommand(format!(
+            "history leaf sequence {seq} is not present in revisions"
+        )));
+    };
+    let revision = super::revision_from_blob(&revision_blob)?;
+    let manifest_digest = super::digest_with(
+        &manifest_blob,
+        manifest_algorithm
+            .as_deref()
+            .unwrap_or(mneme_core::hashing::ALGORITHM_SHA256),
+        "preserves-canonical-binary-v1",
+        "payload",
+        revision,
+    )?;
+    let eligibility_generation = super::db_u64(generation, "generation")?;
+    let leaf_digest = load_node(connection, 0, seq)?;
+    let expected_leaf = hash_history_leaf(seq, revision, manifest_digest, eligibility_generation);
+    if leaf_digest != expected_leaf {
+        return Err(crate::error::Failure::Integrity {
+            revision,
+            reason: format!(
+                "history tree leaf digest at sequence {seq} does not match committed revision metadata"
+            ),
+        });
+    }
+    Ok(HistoryLeaf {
+        sequence: seq,
+        revision,
+        manifest_digest,
+        eligibility_generation,
+        leaf_digest,
+    })
+}
+
 impl super::Workspace {
     /// Current committed Crosby-Wallach Merkle history tree head.
     pub fn history_tree_head(&self) -> crate::error::Result<HistoryTreeHead> {
         read_tree_head(&*self.ledger()?)
+    }
+
+    /// Read the committed [`HistoryLeaf`] (including its recorded
+    /// `eligibility_generation`) for sequence `seq` in `O(1)` without searching.
+    pub fn history_leaf(&self, seq: u64) -> crate::error::Result<HistoryLeaf> {
+        let ledger = self.ledger()?;
+        let head = read_tree_head(&ledger)?;
+        if seq >= head.tree_size {
+            return Err(crate::error::Failure::InvalidCommand(format!(
+                "history leaf sequence {seq} out of bounds for tree size {}",
+                head.tree_size
+            )));
+        }
+        read_history_leaf(&ledger, seq)
+    }
+
+    /// Return the eligibility generation recorded in the history tree leaf at
+    /// `seq` in `O(1)` (with no generation-search bound).
+    pub fn history_leaf_eligibility_generation(&self, seq: u64) -> crate::error::Result<u64> {
+        Ok(self.history_leaf(seq)?.eligibility_generation)
+    }
+
+    /// Atomically read the current [`HistoryTreeHead`], its tip [`HistoryLeaf`]
+    /// (with the tip leaf's exact recorded `eligibility_generation` and
+    /// `manifest_digest`), and the tip's [`InclusionProof`] inside a single
+    /// consistent ledger read transaction.
+    pub fn history_tip_leaf(
+        &self,
+    ) -> crate::error::Result<(HistoryTreeHead, HistoryLeaf, InclusionProof)> {
+        let ledger = self.ledger()?;
+        let transaction = ledger.unchecked_transaction()?;
+        let result = (|| {
+            let head = read_tree_head(&transaction)?;
+            let tip = head.tree_size.checked_sub(1).ok_or_else(|| {
+                crate::error::Failure::InvalidCommand("workspace history tree is empty".to_owned())
+            })?;
+            let leaf = read_history_leaf(&transaction, tip)?;
+            let proof = build_inclusion_proof(&transaction, tip, head.tree_size)?;
+            Ok((head, leaf, proof))
+        })();
+        match result {
+            Ok(tuple) => {
+                transaction.commit()?;
+                Ok(tuple)
+            }
+            Err(error) => {
+                drop(transaction);
+                Err(error)
+            }
+        }
     }
 
     /// Merkle root hash for the prefix of `tree_size` committed revisions.
@@ -600,6 +740,7 @@ impl HistoryTreeDb {
     pub fn open_in_memory() -> crate::error::Result<Self> {
         let connection = rusqlite::Connection::open_in_memory()?;
         connection.execute_batch(HISTORY_TREE_DDL)?;
+        connection.execute_batch(HISTORY_LEAF_META_DDL)?;
         Ok(Self { connection })
     }
 
@@ -615,9 +756,57 @@ impl HistoryTreeDb {
         Ok(())
     }
 
+    /// Append a batch of sequential `(seq, leaf_digest, eligibility_generation)`
+    /// leaves inside one SQLite transaction, recording each leaf's generation for
+    /// `O(1)` lookup via [`Self::leaf_eligibility_generation`].
+    pub fn append_batch_with_generations(
+        &mut self,
+        leaves: &[(u64, [u8; DIGEST_LEN], u64)],
+    ) -> crate::error::Result<()> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for (seq, digest, eligibility_generation) in leaves {
+            append_leaf(&tx, *seq, *digest)?;
+            insert_leaf_generation(&tx, *seq, *eligibility_generation)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Append a single leaf at `seq` in `O(log N)`.
     pub fn append(&self, seq: u64, leaf_digest: [u8; DIGEST_LEN]) -> crate::error::Result<()> {
         append_leaf(&self.connection, seq, leaf_digest)
+    }
+
+    /// Append a single leaf at `seq` in `O(log N)` and record its committed
+    /// `eligibility_generation` for `O(1)` lookup via
+    /// [`Self::leaf_eligibility_generation`].
+    pub fn append_with_generation(
+        &self,
+        seq: u64,
+        leaf_digest: [u8; DIGEST_LEN],
+        eligibility_generation: u64,
+    ) -> crate::error::Result<()> {
+        append_leaf(&self.connection, seq, leaf_digest)?;
+        insert_leaf_generation(&self.connection, seq, eligibility_generation)
+    }
+
+    /// Look up the recorded eligibility generation for leaf `seq` in `O(1)`.
+    ///
+    /// Returns `Ok(None)` for legacy leaves appended without generation metadata.
+    pub fn leaf_eligibility_generation(&self, seq: u64) -> crate::error::Result<Option<u64>> {
+        let generation: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT eligibility_generation FROM history_leaf_generations WHERE seq = ?1",
+                rusqlite::params![super::db_i64(seq, "sequence")?],
+                |row| row.get(0),
+            )
+            .optional()?;
+        generation
+            .map(|value| super::db_u64(value, "generation"))
+            .transpose()
     }
 
     /// Compute the Merkle root for `tree_size` leaves.
@@ -642,4 +831,20 @@ impl HistoryTreeDb {
     ) -> crate::error::Result<ConsistencyProof> {
         build_consistency_proof(&self.connection, old_size, new_size)
     }
+}
+
+fn insert_leaf_generation(
+    connection: &rusqlite::Connection,
+    seq: u64,
+    eligibility_generation: u64,
+) -> crate::error::Result<()> {
+    connection.execute(
+        "INSERT OR REPLACE INTO history_leaf_generations (seq, eligibility_generation)
+         VALUES (?1, ?2)",
+        rusqlite::params![
+            super::db_i64(seq, "sequence")?,
+            super::db_i64(eligibility_generation, "generation")?,
+        ],
+    )?;
+    Ok(())
 }

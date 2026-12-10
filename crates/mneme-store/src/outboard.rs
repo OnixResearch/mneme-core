@@ -622,7 +622,10 @@ fn open_regular_with_missing(
 ) -> crate::error::Result<std::fs::File> {
     match std::fs::symlink_metadata(file_path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-            return Err(crate::error::Failure::corrupt_blob(digest, "stored path is not a regular file"));
+            return Err(crate::error::Failure::corrupt_blob(
+                digest,
+                "stored path is not a regular file",
+            ));
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(on_not_found()),
@@ -634,7 +637,10 @@ fn open_regular_with_missing(
         .metadata()
         .map_err(|error| crate::error::Failure::io(file_path, error))?;
     if !metadata.is_file() {
-        return Err(crate::error::Failure::corrupt_blob(digest, "stored path is not a regular file"));
+        return Err(crate::error::Failure::corrupt_blob(
+            digest,
+            "stored path is not a regular file",
+        ));
     }
     Ok(file)
 }

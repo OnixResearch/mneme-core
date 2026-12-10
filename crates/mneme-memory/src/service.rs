@@ -98,6 +98,33 @@ impl<'w> Engine<'w> {
         .with_access(self.access.clone()))
     }
 
+    /// A read-only policy view over the current committed revision,
+    /// materializing only records belonging to `scope`.
+    pub fn view_for_scope(
+        &self,
+        scope: &mneme_core::ScopeId,
+    ) -> crate::failure::Result<crate::beliefs::View> {
+        scoped_view_for_scope(self.workspace, scope, &self.access)
+    }
+
+    /// A read-only policy view over `revision` (current or past),
+    /// materializing only records belonging to `scope` and optionally pinning
+    /// `pinned_generation`.
+    pub fn view_at_for_scope(
+        &self,
+        revision: mneme_core::WorkspaceRevisionId,
+        scope: &mneme_core::ScopeId,
+        pinned_generation: Option<u64>,
+    ) -> crate::failure::Result<crate::beliefs::View> {
+        scoped_view_at_for_scope(
+            self.workspace,
+            revision,
+            scope,
+            pinned_generation,
+            &self.access,
+        )
+    }
+
     /// All retained revisions of one record.
     pub fn revisions(
         &self,
@@ -742,6 +769,50 @@ pub fn view_context(
         history,
         revision_sequences,
     })
+}
+
+/// Build a read-only policy [`crate::beliefs::View`] over the current committed
+/// revision of `workspace`, materializing only records belonging to `scope`
+/// (plus global retention/erasure barriers).
+///
+/// Fails closed if `access` does not authorize `scope`. Unreadable or corrupted
+/// payloads in unrelated foreign scopes are never opened and do not block this
+/// read.
+pub fn scoped_view_for_scope(
+    workspace: &mneme_store::Workspace,
+    scope: &mneme_core::ScopeId,
+    access: &crate::authorization::Access,
+) -> crate::failure::Result<crate::beliefs::View> {
+    if !access.allows(scope) {
+        return Err(crate::failure::EvidenceError::policy(format!(
+            "caller is not authorized for requested scope {scope}"
+        )));
+    }
+    let snapshot = workspace.snapshot_for_scope(scope)?;
+    crate::beliefs::View::from_scoped_snapshot(workspace, snapshot, scope)
+}
+
+/// Build a read-only policy [`crate::beliefs::View`] over `revision` (current
+/// or past) of `workspace`, materializing only records belonging to `scope` and
+/// optionally pinning `pinned_generation`.
+///
+/// Fails closed if `access` does not authorize `scope` or if the eligibility
+/// generation moved past `pinned_generation`. Unreadable or corrupted payloads
+/// in unrelated foreign scopes are never opened and do not block this read.
+pub fn scoped_view_at_for_scope(
+    workspace: &mneme_store::Workspace,
+    revision: mneme_core::WorkspaceRevisionId,
+    scope: &mneme_core::ScopeId,
+    pinned_generation: Option<u64>,
+    access: &crate::authorization::Access,
+) -> crate::failure::Result<crate::beliefs::View> {
+    if !access.allows(scope) {
+        return Err(crate::failure::EvidenceError::policy(format!(
+            "caller is not authorized for requested scope {scope}"
+        )));
+    }
+    let snapshot = workspace.snapshot_at_for_scope(revision, scope, pinned_generation)?;
+    crate::beliefs::View::from_scoped_snapshot(workspace, snapshot, scope)
 }
 
 impl ViewContext {
