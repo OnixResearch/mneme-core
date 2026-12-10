@@ -1709,7 +1709,8 @@ fn is_note_local(
         | mneme_core::RecordKind::Derivation
         | mneme_core::RecordKind::Checkpoint
         | mneme_core::RecordKind::Proposal
-        | mneme_core::RecordKind::RetentionDirective => documents.contains(&record.record_id),
+        | mneme_core::RecordKind::RetentionDirective
+        | mneme_core::RecordKind::OracleVerdict => documents.contains(&record.record_id),
     }
 }
 

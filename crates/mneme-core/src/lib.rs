@@ -40,15 +40,17 @@ pub mod wire;
 
 pub use attestation::{
     ERASURE_COMPLIANCE_RECEIPT_FORMAT, ErasureComplianceReceipt, KERNEL_PROOF_RECEIPT_V2_FORMAT,
-    OracleVerdict, ReproducibilityReceipt, SignedReceiptEnvelope, compute_source_tree_merkle_root,
-    decode_hex_32, encode_hex_bytes,
+    OracleVerdict, OracleVerdictPayload, ReproducibilityReceipt, SignedReceiptEnvelope,
+    compute_source_tree_merkle_root, decode_hex_32, encode_hex_bytes,
 };
 pub use binary::MAX_INTEGER_BYTES;
 pub use binary::{decode, decode_canonical, encode};
 pub use clock::{RecordedTime, Timestamp, ValidTime};
 pub use fields::{
-    ExtensionPolicy, FieldSpec, FieldType, KindSchema, Lifecycle, Origin, RecordKind, RecordSchema,
-    SchemaRegistry,
+    ExtensionPolicy, FieldSpec, FieldType, KindSchema, Lifecycle, MAX_BOUNDARY_CONDITIONS_BYTES,
+    MAX_ORACLE_KIND_BYTES, ORACLE_VERDICT_SCHEMA_VERSION, OracleVerdictOutcome,
+    OracleVerdictStatus, Origin, RecordKind, RecordSchema, SchemaRegistry, format_artifact_digest,
+    is_valid_artifact_digest, is_valid_oracle_kind,
 };
 pub use hashing::{ContentDigest, EncodingProfile, HashAlgorithm, ValueBoundary};
 pub use hashing::{kernel_digest, request_fingerprint};

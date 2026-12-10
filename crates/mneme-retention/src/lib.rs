@@ -1550,6 +1550,9 @@ fn plan_forget(
     state
         .forgotten_records
         .extend(deps.recognition_segments.iter().copied());
+    state
+        .forgotten_records
+        .extend(deps.oracle_verdicts.iter().copied());
     mark_withdrawn_dependents(context, &deps, &withdrawn, &request.scope, &mut state)?;
     state
         .forgotten_records
@@ -2297,6 +2300,7 @@ pub(crate) struct Dependencies {
     pub(crate) derived_sources: std::collections::BTreeSet<mneme_core::RecordId>,
     pub(crate) recognition_runs: std::collections::BTreeSet<mneme_core::RecordId>,
     pub(crate) recognition_segments: std::collections::BTreeSet<mneme_core::RecordId>,
+    pub(crate) oracle_verdicts: std::collections::BTreeSet<mneme_core::RecordId>,
 }
 
 fn dependencies_for_sources(
@@ -2341,6 +2345,9 @@ fn add_dependency(
         mneme_core::RecordKind::Assertion => add_assertion_dependency(context, record, deps),
         mneme_core::RecordKind::Derivation => {
             add_derivation_dependency(context, record, closure, deps)
+        }
+        mneme_core::RecordKind::OracleVerdict => {
+            add_oracle_verdict_dependency(context, record, closure, deps)
         }
         _ => Ok(false),
     }
@@ -2434,6 +2441,24 @@ fn add_episode_dependency(
     Ok(is_dependent)
 }
 
+fn add_oracle_verdict_dependency(
+    context: &PlanContext<'_>,
+    record: &mneme_core::RecordEnvelope,
+    closure: &std::collections::BTreeSet<mneme_core::RecordId>,
+    deps: &mut Dependencies,
+) -> Result<bool> {
+    let verdict = context.view.oracle_verdict(record.record_id)?;
+    let is_dependent = verdict
+        .artifact_sources
+        .iter()
+        .filter_map(mneme_core::Reference::target)
+        .any(|source| closure.contains(&source));
+    if is_dependent {
+        deps.oracle_verdicts.insert(record.record_id);
+    }
+    Ok(is_dependent)
+}
+
 fn add_evidence_dependency(
     context: &PlanContext<'_>,
     record: &mneme_core::RecordEnvelope,
@@ -2500,6 +2525,7 @@ fn dependency_closure(
     closure.extend(deps.derived_sources.iter().copied());
     closure.extend(deps.recognition_runs.iter().copied());
     closure.extend(deps.recognition_segments.iter().copied());
+    closure.extend(deps.oracle_verdicts.iter().copied());
     closure
 }
 
@@ -2520,6 +2546,7 @@ fn dependency_is_known(
         || deps.derived_sources.contains(&record.record_id)
         || deps.recognition_runs.contains(&record.record_id)
         || deps.recognition_segments.contains(&record.record_id)
+        || deps.oracle_verdicts.contains(&record.record_id)
 }
 
 /// The records whose support no longer survives the selection.

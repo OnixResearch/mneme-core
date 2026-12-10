@@ -1,15 +1,68 @@
-//! Projection of typed `OracleVerdict` / `ReproducibilityReceipt` episodes into
-//! canonical Datalog `verdict/6` (`verdict(V, Target, Outcome, ArtifactDigest,
-//! ToolchainDigest, EvalRev)`).
+//! Projection of first-class schema v7 `oracle-verdict` records and legacy
+//! `OracleVerdict` / `ReproducibilityReceipt` episodes into canonical Datalog
+//! `verdict/6` (`verdict(V, Target, Outcome, ArtifactDigest, ToolchainDigest, EvalRev)`).
 
 const VERDICT_ARITY: usize = 6;
 const LOCAL_REF_LABEL: &str = "local-ref";
 const RECORD_ID_LABEL: &str = "record-id";
 
-/// Extract the 6 canonical `verdict/6` terms from an `oracle_verdict` [`mneme_core::RecordEnvelope`].
+/// Extract the 6 canonical `verdict/6` terms from a first-class
+/// [`mneme_core::RecordKind::OracleVerdict`] record or a legacy `oracle_verdict`
+/// [`mneme_core::RecordKind::Episode`].
 ///
-/// Returns `None` for episodes that are not oracle verdicts.
+/// Returns `None` for records that are not oracle verdicts.
 pub(crate) fn extract_terms(record: &mneme_core::RecordEnvelope) -> Option<Vec<mneme_core::Value>> {
+    match record.kind {
+        mneme_core::RecordKind::OracleVerdict => extract_typed_verdict_terms(record),
+        mneme_core::RecordKind::Episode => extract_legacy_episode_terms(record),
+        _ => None,
+    }
+}
+
+fn extract_typed_verdict_terms(
+    record: &mneme_core::RecordEnvelope,
+) -> Option<Vec<mneme_core::Value>> {
+    let payload = mneme_core::OracleVerdictPayload::from_envelope(record).ok()?;
+    let target = payload.hypothesis.target()?.to_value();
+    let toolchain_digest = payload
+        .receipt
+        .as_ref()
+        .map(|r| r.flake_lock_digest.clone())
+        .or_else(|| {
+            record
+                .payload
+                .get("toolchain-digest")
+                .and_then(mneme_core::Value::as_string)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let eval_rev = payload
+        .receipt
+        .as_ref()
+        .map(|r| r.git_rev.clone())
+        .or_else(|| {
+            record
+                .payload
+                .get("eval-rev")
+                .and_then(mneme_core::Value::as_string)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let terms = vec![
+        record.record_id.to_value(),
+        target,
+        payload.outcome.to_value(),
+        mneme_core::Value::string(payload.artifact_digest),
+        mneme_core::Value::string(toolchain_digest),
+        mneme_core::Value::string(eval_rev),
+    ];
+    debug_assert_eq!(terms.len(), VERDICT_ARITY);
+    Some(terms)
+}
+
+fn extract_legacy_episode_terms(
+    record: &mneme_core::RecordEnvelope,
+) -> Option<Vec<mneme_core::Value>> {
     if record.kind != mneme_core::RecordKind::Episode {
         return None;
     }

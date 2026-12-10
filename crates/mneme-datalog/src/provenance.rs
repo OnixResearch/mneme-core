@@ -138,9 +138,25 @@ fn status_property(record: &mneme_core::RecordEnvelope) -> Option<&mneme_core::V
         .or_else(|| properties.get(&mneme_core::Value::string("status")))
 }
 
-/// Extract epistemic status from a canonical record's `properties.status` field,
-/// defaulting to [`EpistemicStatus::Accepted`] when no epistemic status property is set.
+/// Extract epistemic status from a canonical record:
+/// - For first-class [`mneme_core::RecordKind::OracleVerdict`] records, reads
+///   the top-level `status` field (`accepted -> Accepted`, `proposed -> Proposed`,
+///   `rejected | superseded | retracted -> Rejected`, defaulting fail-closed to
+///   `Proposed`).
+/// - For all other record kinds, reads `properties.status`, defaulting to
+///   [`EpistemicStatus::Accepted`] when no epistemic status property is set.
 pub(crate) fn record_epistemic_status(record: &mneme_core::RecordEnvelope) -> EpistemicStatus {
+    if record.kind == mneme_core::RecordKind::OracleVerdict {
+        return match record.oracle_verdict_status() {
+            Some(mneme_core::OracleVerdictStatus::Accepted) => EpistemicStatus::Accepted,
+            Some(mneme_core::OracleVerdictStatus::Proposed) | None => EpistemicStatus::Proposed,
+            Some(
+                mneme_core::OracleVerdictStatus::Rejected
+                | mneme_core::OracleVerdictStatus::Superseded
+                | mneme_core::OracleVerdictStatus::Retracted,
+            ) => EpistemicStatus::Rejected,
+        };
+    }
     status_property(record)
         .and_then(|value| {
             value

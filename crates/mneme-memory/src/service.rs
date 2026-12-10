@@ -824,7 +824,8 @@ fn wanted_revisions<'a>(
             | mneme_core::RecordKind::DocumentAnchor
             | mneme_core::RecordKind::RecognitionRun
             | mneme_core::RecordKind::RecognitionSegment
-            | mneme_core::RecordKind::Comment => {}
+            | mneme_core::RecordKind::Comment
+            | mneme_core::RecordKind::OracleVerdict => {}
         }
     }
     Ok(wanted)
@@ -1611,6 +1612,7 @@ fn validate_record(
         mneme_core::RecordKind::RecognitionSegment => {
             validate_recognition_segment(envelope, context)
         }
+        mneme_core::RecordKind::OracleVerdict => validate_oracle_verdict(envelope, context),
         mneme_core::RecordKind::Entity if crate::playbook::is_playbook_record(envelope) => {
             crate::playbook::validate_playbook_commit(
                 envelope,
@@ -2113,6 +2115,20 @@ fn validate_episode(
     }
     for related in &episode.related {
         context.reference(&episode.record, *related)?;
+    }
+    Ok(())
+}
+
+fn validate_oracle_verdict(
+    envelope: &mneme_core::RecordEnvelope,
+    context: &BatchValidation<'_>,
+) -> crate::failure::Result<()> {
+    let verdict = crate::model::OracleVerdictView::parse(envelope.clone())?;
+    context.reference(&verdict.record, verdict.hypothesis)?;
+    for source in &verdict.artifact_sources {
+        if let Some(target) = source.target() {
+            context.reference(&verdict.record, target)?;
+        }
     }
     Ok(())
 }

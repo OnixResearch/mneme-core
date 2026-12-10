@@ -189,6 +189,256 @@ impl OracleVerdict {
     }
 }
 
+/// Typed payload builder and decoder for first-class schema v7
+/// [`crate::fields::RecordKind::OracleVerdict`] records.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OracleVerdictPayload {
+    /// Producing oracle identifier matching `[a-z0-9][a-z0-9_.-]{0,63}`.
+    pub oracle_kind: String,
+    /// Subject artifact digest (`sha256:<64 hex>` or `blake3:<64 hex>`).
+    pub artifact_digest: String,
+    /// Closed verdict outcome (`verified`, `falsified`, or `inconclusive`).
+    pub outcome: crate::fields::OracleVerdictOutcome,
+    /// Target hypothesis or asset reference (`local-ref` or `pinned-ref`).
+    pub hypothesis: crate::pointer::Reference,
+    /// Optional boundary conditions text under which the verdict holds.
+    pub boundary_conditions: Option<String>,
+    /// Source revisions cited as artifact provenance (`source-revision` references).
+    pub artifact_sources: Vec<crate::pointer::Reference>,
+    /// Optional embedded [`ReproducibilityReceipt`].
+    pub receipt: Option<ReproducibilityReceipt>,
+    /// Epistemic lifecycle status (`proposed`, `accepted`, `rejected`, `superseded`, or `retracted`).
+    pub status: crate::fields::OracleVerdictStatus,
+}
+
+impl OracleVerdictPayload {
+    /// Encode this typed payload as a durable [`crate::wire::Payload`].
+    pub fn to_payload(&self) -> crate::wire::Payload {
+        let mut payload = crate::wire::Payload::new([
+            (
+                crate::typed::Symbol::from("oracle-kind"),
+                crate::typed::Value::symbol(self.oracle_kind.clone()),
+            ),
+            (
+                crate::typed::Symbol::from("artifact-digest"),
+                crate::typed::Value::string(self.artifact_digest.clone()),
+            ),
+            (
+                crate::typed::Symbol::from("outcome"),
+                self.outcome.to_value(),
+            ),
+            (
+                crate::typed::Symbol::from("hypothesis"),
+                self.hypothesis.to_value(),
+            ),
+            (
+                crate::typed::Symbol::from("artifact-sources"),
+                crate::typed::Value::set(
+                    self.artifact_sources
+                        .iter()
+                        .map(crate::pointer::Reference::to_value),
+                ),
+            ),
+            (crate::typed::Symbol::from("status"), self.status.to_value()),
+        ]);
+        if let Some(boundary_conditions) = &self.boundary_conditions {
+            payload.insert(
+                "boundary-conditions",
+                crate::typed::Value::string(boundary_conditions.clone()),
+            );
+        }
+        if let Some(receipt) = &self.receipt {
+            payload.insert("receipt", receipt.to_value());
+        }
+        payload
+    }
+
+    /// Wrap this payload into a schema v7 [`crate::wire::RecordEnvelope`].
+    pub fn to_envelope(
+        &self,
+        record_id: crate::ids::RecordId,
+        revision_id: crate::ids::RevisionId,
+        predecessor: Option<crate::ids::RevisionId>,
+        scope: crate::tenancy::ScopeId,
+        recorded: crate::clock::RecordedTime,
+    ) -> crate::wire::RecordEnvelope {
+        crate::wire::RecordEnvelope {
+            schema_version: crate::fields::ORACLE_VERDICT_SCHEMA_VERSION,
+            kind: crate::fields::RecordKind::OracleVerdict,
+            record_id,
+            revision_id,
+            predecessor,
+            scope,
+            recorded,
+            payload: self.to_payload(),
+        }
+    }
+
+    /// Decode a typed [`OracleVerdictPayload`] from a [`crate::wire::Payload`].
+    pub fn from_payload(
+        payload: &crate::wire::Payload,
+        path: &crate::problem::Path,
+    ) -> Result<Self, crate::problem::Diagnostic> {
+        let oracle_kind = require_payload_symbol(payload, "oracle-kind", path)?;
+        if !crate::fields::is_valid_oracle_kind(&oracle_kind) {
+            return Err(verdict_domain_diag(
+                &path.field("oracle-kind"),
+                "oracle-kind must match [a-z0-9][a-z0-9_.-]{0,63}",
+            ));
+        }
+        let artifact_digest = require_payload_string(payload, "artifact-digest", path)?;
+        if !crate::fields::is_valid_artifact_digest(&artifact_digest) {
+            return Err(verdict_domain_diag(
+                &path.field("artifact-digest"),
+                "artifact-digest must be sha256:<64 lowercase hex> or blake3:<64 lowercase hex>",
+            ));
+        }
+        let outcome_val = require_payload_field(payload, "outcome", path)?;
+        let outcome =
+            crate::fields::OracleVerdictOutcome::from_value(outcome_val, &path.field("outcome"))?;
+        let hypothesis_val = require_payload_field(payload, "hypothesis", path)?;
+        let hypothesis =
+            crate::pointer::Reference::from_value(hypothesis_val, &path.field("hypothesis"))?;
+        if hypothesis.is_external() || hypothesis.is_unresolved() {
+            return Err(verdict_domain_diag(
+                &path.field("hypothesis"),
+                "oracle-verdict hypothesis must be a local or pinned reference",
+            ));
+        }
+        let boundary_conditions = match payload.get("boundary-conditions") {
+            Some(val) => {
+                let text = val.as_string().ok_or_else(|| {
+                    verdict_domain_diag(
+                        &path.field("boundary-conditions"),
+                        "boundary-conditions must be text",
+                    )
+                })?;
+                if text.len() > crate::fields::MAX_BOUNDARY_CONDITIONS_BYTES as usize {
+                    return Err(verdict_domain_diag(
+                        &path.field("boundary-conditions"),
+                        "boundary-conditions exceeds maximum byte length",
+                    ));
+                }
+                Some(text.to_owned())
+            }
+            None => None,
+        };
+        let sources_val = require_payload_field(payload, "artifact-sources", path)?;
+        let sources_set = sources_val.as_set().ok_or_else(|| {
+            verdict_domain_diag(
+                &path.field("artifact-sources"),
+                "artifact-sources must be a set of source-revision references",
+            )
+        })?;
+        let mut artifact_sources = Vec::with_capacity(sources_set.len());
+        let sources_path = path.field("artifact-sources");
+        for (idx, item) in sources_set.iter().enumerate() {
+            let item_path = sources_path.index(idx);
+            let reference = crate::pointer::Reference::from_value(item, &item_path)?;
+            if reference.kind() != crate::fields::RecordKind::SourceRevision {
+                return Err(crate::problem::Diagnostic::new(
+                    crate::problem::Stage::Domain,
+                    crate::problem::ErrorCode::ReferenceKindMismatch,
+                    item_path,
+                    "artifact-sources entries must reference source-revision records",
+                ));
+            }
+            if reference.is_external() || reference.is_unresolved() {
+                return Err(verdict_domain_diag(
+                    &item_path,
+                    "artifact-sources entries must be local or pinned references",
+                ));
+            }
+            artifact_sources.push(reference);
+        }
+        let receipt = match payload.get("receipt") {
+            Some(val) => Some(
+                ReproducibilityReceipt::from_value(val)
+                    .map_err(|msg| verdict_domain_diag(&path.field("receipt"), &msg))?,
+            ),
+            None => None,
+        };
+        let status_val = require_payload_field(payload, "status", path)?;
+        let status =
+            crate::fields::OracleVerdictStatus::from_value(status_val, &path.field("status"))?;
+        Ok(Self {
+            oracle_kind,
+            artifact_digest,
+            outcome,
+            hypothesis,
+            boundary_conditions,
+            artifact_sources,
+            receipt,
+            status,
+        })
+    }
+
+    /// Decode a typed [`OracleVerdictPayload`] from a [`crate::wire::RecordEnvelope`].
+    pub fn from_envelope(
+        envelope: &crate::wire::RecordEnvelope,
+    ) -> Result<Self, crate::problem::Diagnostic> {
+        let root = crate::problem::Path::root();
+        if envelope.kind != crate::fields::RecordKind::OracleVerdict {
+            return Err(crate::problem::Diagnostic::new(
+                crate::problem::Stage::Envelope,
+                crate::problem::ErrorCode::TypeMismatch,
+                root.field("kind"),
+                format!(
+                    "expected oracle-verdict record, found {}",
+                    envelope.kind.symbol()
+                ),
+            ));
+        }
+        Self::from_payload(&envelope.payload, &root.field("payload"))
+    }
+}
+
+fn require_payload_field<'a>(
+    payload: &'a crate::wire::Payload,
+    name: &'static str,
+    path: &crate::problem::Path,
+) -> Result<&'a crate::typed::Value, crate::problem::Diagnostic> {
+    payload.get(name).ok_or_else(|| {
+        crate::problem::Diagnostic::new(
+            crate::problem::Stage::Domain,
+            crate::problem::ErrorCode::MissingField,
+            path.field(name),
+            format!("required field {name} is absent"),
+        )
+    })
+}
+
+fn require_payload_symbol(
+    payload: &crate::wire::Payload,
+    name: &'static str,
+    path: &crate::problem::Path,
+) -> Result<String, crate::problem::Diagnostic> {
+    let val = require_payload_field(payload, name, path)?;
+    val.as_symbol()
+        .map(|sym| sym.as_str().to_owned())
+        .ok_or_else(|| verdict_domain_diag(&path.field(name), "expected symbol"))
+}
+
+fn require_payload_string(
+    payload: &crate::wire::Payload,
+    name: &'static str,
+    path: &crate::problem::Path,
+) -> Result<String, crate::problem::Diagnostic> {
+    let val = require_payload_field(payload, name, path)?;
+    val.as_string()
+        .map(str::to_owned)
+        .ok_or_else(|| verdict_domain_diag(&path.field(name), "expected string"))
+}
+
+fn verdict_domain_diag(path: &crate::problem::Path, message: &str) -> crate::problem::Diagnostic {
+    crate::problem::Diagnostic::new(
+        crate::problem::Stage::Domain,
+        crate::problem::ErrorCode::TypeMismatch,
+        path.clone(),
+        message,
+    )
+}
+
 /// Reusable Ed25519-signed canonical Preserves envelope for proof-carrying
 /// receipts and retention erasure compliance receipts.
 #[derive(Clone, Debug, PartialEq, Eq)]
