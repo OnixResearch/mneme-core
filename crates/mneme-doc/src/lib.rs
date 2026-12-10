@@ -855,6 +855,12 @@ impl<'w> TargetedContext<'w> {
     }
 
     fn document_id_by_path(&self, path: &str) -> Result<Option<mneme_core::RecordId>> {
+        Ok(self
+            .document_by_path(path)?
+            .map(|document| document.record.record_id))
+    }
+
+    fn document_by_path(&self, path: &str) -> Result<Option<DocumentView>> {
         if self.is_live_head()? {
             let page = self
                 .workspace
@@ -874,22 +880,25 @@ impl<'w> TargetedContext<'w> {
                     if let Some(doc) = self.document(meta.record_id)?
                         && doc.path.as_deref() == Some(path)
                     {
-                        return Ok(Some(meta.record_id));
+                        return Ok(Some(doc));
                     }
                     // Projection disagreed with authenticated head: fail over to full snapshot.
-                    return Ok(self.fallback()?.paths.get(path).copied());
+                    let fallback = self.fallback()?;
+                    return Ok(fallback
+                        .paths
+                        .get(path)
+                        .and_then(|id| fallback.documents.get(id))
+                        .cloned());
                 }
                 return Ok(None);
             }
         }
-        Ok(self.fallback()?.paths.get(path).copied())
-    }
-
-    fn document_by_path(&self, path: &str) -> Result<Option<DocumentView>> {
-        let Some(id) = self.document_id_by_path(path)? else {
-            return Ok(None);
-        };
-        self.document(id)
+        let fallback = self.fallback()?;
+        Ok(fallback
+            .paths
+            .get(path)
+            .and_then(|id| fallback.documents.get(id))
+            .cloned())
     }
 
     fn entity(
@@ -2732,15 +2741,14 @@ fn revision_from_context(
     path: &str,
     outcome: &mneme_store::CommitOutcome,
 ) -> Result<DocumentRevision> {
-    let document_id = match document_id {
-        Some(document_id) => document_id,
+    let document = match document_id {
+        Some(document_id) => context
+            .document(document_id)?
+            .ok_or(DocumentError::Missing(document_id))?,
         None => context
-            .document_id_by_path(path)?
+            .document_by_path(path)?
             .ok_or_else(|| DocumentError::Io("committed document path is missing".to_owned()))?,
     };
-    let document = context
-        .document(document_id)?
-        .ok_or(DocumentError::Missing(document_id))?;
     if document.record.scope != *scope {
         return Err(DocumentError::Invalid("document scope is not authorized"));
     }

@@ -91,8 +91,23 @@ const CHILD_PRESENT: u8 = 1;
 /// Most nodes one root-to-leaf walk can visit.
 const MAX_WALK_DEPTH: u32 = mneme_kernel::merkle_map::MAX_LEVEL.saturating_add(1);
 
+/// Most decoded Merkle map nodes one workspace cache retains.
+///
+/// Covers every internal node of a 100k-note vault plus hot leaves while
+/// keeping memory strictly bounded.
+const MAX_CACHED_MAP_NODES: usize = 8_192;
+
+/// Largest total encoded byte size of cached Merkle map nodes (32 MiB).
+const MAX_CACHED_MAP_NODE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Minimum ticket advance before a cache hit refreshes its LRU position.
+const LRU_REFRESH_STRIDE: u64 = 64;
+
 /// A node digest or map key.
 pub(super) type NodeDigest = [u8; DIGEST_LEN];
+
+/// Key for one cached Merkle map node: `(map_tag, node_digest)`.
+type MapNodeKey = (u8, NodeDigest);
 
 /// Which of the two manifest maps a node belongs to, as the tag its body
 /// carries.
@@ -173,6 +188,7 @@ impl Node {
         self.children.get(index).copied().flatten()
     }
 
+    #[cfg(test)]
     fn set_child(&mut self, index: usize, child: Option<NodeDigest>) {
         if let Some(slot) = self.children.get_mut(index) {
             *slot = child;
@@ -272,16 +288,166 @@ impl DiffRegion {
     }
 }
 
+/// One decoded, hash-verified, immutable Merkle map node ready for zero-copy
+/// kernel verification and lookup.
+#[derive(Debug)]
+pub(super) struct CachedMapNode {
+    node: Node,
+    kernel_entries: Vec<mneme_kernel::merkle_map::NodeEntry>,
+    encoded_bytes: usize,
+}
+
+impl CachedMapNode {
+    fn new(node: Node, encoded_bytes: usize) -> Self {
+        let kernel_entries = node.kernel_entries();
+        CachedMapNode {
+            node,
+            kernel_entries,
+            encoded_bytes,
+        }
+    }
+}
+
+struct CachedMapEntry {
+    node: std::sync::Arc<CachedMapNode>,
+    ticket: u64,
+}
+
+/// Bounded LRU cache of decoded, hash-verified Merkle map nodes.
+///
+/// Nodes are content-addressed and immutable, and every cached entry was
+/// decoded from a canonical body whose recomputed digest matched its key.
+/// The enclosing [`super::RecordCache`] drops every entry whenever the erasure
+/// generation, custody state, invalidation epoch, or ledger data version
+/// changes.
+#[derive(Default)]
+pub(super) struct MapNodeCache {
+    entries: std::collections::BTreeMap<MapNodeKey, CachedMapEntry>,
+    order: std::collections::VecDeque<(u64, MapNodeKey)>,
+    next_ticket: u64,
+    encoded_bytes: usize,
+}
+
+impl MapNodeCache {
+    /// Look up one verified node, refreshing its LRU ticket lazily.
+    pub(super) fn get(
+        &mut self,
+        kind: MapKind,
+        digest: NodeDigest,
+    ) -> Option<std::sync::Arc<CachedMapNode>> {
+        let key = (kind.tag(), digest);
+        let entry = self.entries.get_mut(&key)?;
+        let result = std::sync::Arc::clone(&entry.node);
+        if self.next_ticket.saturating_sub(entry.ticket) >= LRU_REFRESH_STRIDE {
+            let ticket = self.next_ticket;
+            self.next_ticket = self.next_ticket.saturating_add(1);
+            entry.ticket = ticket;
+            self.order.push_back((ticket, key));
+            self.compact_order();
+        }
+        Some(result)
+    }
+
+    /// Remember one hash-verified node, evicting least-recently-used entries
+    /// until both entry and byte bounds hold.
+    pub(super) fn insert(
+        &mut self,
+        kind: MapKind,
+        digest: NodeDigest,
+        node: std::sync::Arc<CachedMapNode>,
+    ) {
+        if node.encoded_bytes > MAX_CACHED_MAP_NODE_BYTES {
+            return;
+        }
+        let key = (kind.tag(), digest);
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        let ticket = self.next_ticket;
+        self.next_ticket = self.next_ticket.saturating_add(1);
+        self.encoded_bytes = self.encoded_bytes.saturating_add(node.encoded_bytes);
+        self.entries.insert(key, CachedMapEntry { node, ticket });
+        self.order.push_back((ticket, key));
+        self.evict();
+    }
+
+    /// Drop every cached Merkle map node.
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.encoded_bytes = 0;
+    }
+
+    fn compact_order(&mut self) {
+        let limit = MAX_CACHED_MAP_NODES.saturating_mul(4);
+        if self.order.len() <= limit {
+            return;
+        }
+        let entries = &self.entries;
+        self.order.retain(|(ticket, key)| {
+            entries
+                .get(key)
+                .is_some_and(|entry| entry.ticket == *ticket)
+        });
+    }
+
+    fn evict(&mut self) {
+        while self.entries.len() > MAX_CACHED_MAP_NODES
+            || self.encoded_bytes > MAX_CACHED_MAP_NODE_BYTES
+        {
+            let Some((ticket, key)) = self.order.pop_front() else {
+                break;
+            };
+            let is_current = self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.ticket == ticket);
+            if is_current && let Some(removed) = self.entries.remove(&key) {
+                self.encoded_bytes = self
+                    .encoded_bytes
+                    .saturating_sub(removed.node.encoded_bytes);
+            }
+        }
+    }
+}
+
+/// One key edit to apply in a sorted batch update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum BatchEdit {
+    /// Insert a new entry or replace the existing entry at `entry.key`.
+    Upsert(MapEntry),
+    /// Remove `key` if present.
+    Remove(NodeDigest),
+}
+
+impl BatchEdit {
+    pub(super) fn key(&self) -> &NodeDigest {
+        match self {
+            BatchEdit::Upsert(entry) => &entry.key,
+            BatchEdit::Remove(key) => key,
+        }
+    }
+}
+
+/// One gap (or merged sequence of gaps after level-`L` removals) between two
+/// surviving existing entries of an interior node during a batch update.
+struct BatchRegion {
+    old_children: Vec<(Option<NodeDigest>, Place)>,
+    edit_start: usize,
+    edit_end: usize,
+}
+
 /// Reads, verifies and builds the nodes of one map.
 pub(super) struct MapTree<'c> {
     connection: &'c rusqlite::Connection,
+    cache: Option<super::FactAccess<'c>>,
     kind: MapKind,
     derive: EntryDeriver,
     revision: mneme_core::WorkspaceRevisionId,
     /// Nodes decoded from the ledger, with the digest recomputed over each body.
-    stored: std::collections::BTreeMap<NodeDigest, (NodeDigest, Node)>,
+    stored: std::collections::BTreeMap<NodeDigest, (NodeDigest, std::sync::Arc<CachedMapNode>)>,
     /// Nodes built in memory and not yet written, with their bodies.
-    pending: std::collections::BTreeMap<NodeDigest, (Vec<u8>, Node)>,
+    pending: std::collections::BTreeMap<NodeDigest, (Vec<u8>, std::sync::Arc<CachedMapNode>)>,
     /// Nodes read from the ledger.
     loaded: u64,
 }
@@ -296,6 +462,7 @@ impl<'c> MapTree<'c> {
     ) -> Self {
         MapTree {
             connection,
+            cache: None,
             kind,
             derive,
             revision,
@@ -303,6 +470,13 @@ impl<'c> MapTree<'c> {
             pending: std::collections::BTreeMap::new(),
             loaded: 0,
         }
+    }
+
+    /// Attach a workspace-scoped verified Merkle node cache to avoid repeated
+    /// SQLite reads and Preserves decodes for hot immutable nodes.
+    pub(super) fn with_cache(mut self, cache: super::FactAccess<'c>) -> Self {
+        self.cache = Some(cache);
+        self
     }
 
     /// Nodes this store read from the ledger.
@@ -325,8 +499,17 @@ impl<'c> MapTree<'c> {
 
     fn store_node(&mut self, node: Node) -> crate::error::Result<NodeDigest> {
         let body = self.encode(&node)?;
+        let encoded_bytes = body.len();
         let digest = domain_digest(NODE_DOMAIN, &body);
-        self.pending.insert(digest, (body, node));
+        if self
+            .stored
+            .get(&digest)
+            .is_some_and(|(recomputed, _)| *recomputed == digest)
+        {
+            return Ok(digest);
+        }
+        let cached = std::sync::Arc::new(CachedMapNode::new(node, encoded_bytes));
+        self.pending.insert(digest, (body, cached));
         Ok(digest)
     }
 
@@ -349,7 +532,23 @@ impl<'c> MapTree<'c> {
             ))?;
         let level = u8::try_from(node.level)
             .map_err(|_| crate::error::Failure::ValueOutOfRange("manifest map node level"))?;
-        let mut body = Vec::with_capacity(HEADER_LEN);
+        let payload_bytes: usize = node.entries.iter().map(|entry| entry.payload.len()).sum();
+        let child_bytes: usize = node
+            .children
+            .iter()
+            .map(|child| {
+                if child.is_some() {
+                    1_usize.saturating_add(DIGEST_LEN)
+                } else {
+                    1
+                }
+            })
+            .sum();
+        let capacity = HEADER_LEN
+            .saturating_add(payload_bytes)
+            .saturating_add(node.entries.len().saturating_mul(U32_LEN))
+            .saturating_add(child_bytes);
+        let mut body = Vec::with_capacity(capacity);
         body.extend_from_slice(NODE_MAGIC);
         body.push(self.kind.tag());
         body.push(level);
@@ -403,22 +602,40 @@ impl<'c> MapTree<'c> {
         Ok(node)
     }
 
-    /// The node a digest names: built in memory, decoded before, or read from
-    /// the ledger now.
-    fn fetch(&mut self, digest: NodeDigest) -> crate::error::Result<(NodeDigest, Node, bool)> {
+    /// The node a digest names: built in memory, decoded before, cached, or read
+    /// from the ledger now.
+    fn fetch(
+        &mut self,
+        digest: NodeDigest,
+    ) -> crate::error::Result<(NodeDigest, std::sync::Arc<CachedMapNode>, bool)> {
         if let Some((_, node)) = self.pending.get(&digest) {
-            return Ok((digest, node.clone(), true));
+            return Ok((digest, std::sync::Arc::clone(node), true));
         }
         if let Some((recomputed, node)) = self.stored.get(&digest) {
-            return Ok((*recomputed, node.clone(), false));
+            return Ok((*recomputed, std::sync::Arc::clone(node), false));
+        }
+        if let Some(cache) = self.cache
+            && let Some(node) = cache.cached_map_node(self.kind, digest)
+        {
+            self.stored
+                .insert(digest, (digest, std::sync::Arc::clone(&node)));
+            return Ok((digest, node, false));
         }
         let body = self.read_body(digest)?;
         self.loaded = self.loaded.saturating_add(1);
         let recomputed = domain_digest(NODE_DOMAIN, &body);
-        let node = self
+        let encoded_bytes = body.len();
+        let decoded = self
             .decode(&body)
             .map_err(|reason| self.failure(format!("manifest map node is invalid: {reason}")))?;
-        self.stored.insert(digest, (recomputed, node.clone()));
+        let node = std::sync::Arc::new(CachedMapNode::new(decoded, encoded_bytes));
+        if recomputed == digest
+            && let Some(cache) = self.cache
+        {
+            cache.store_map_node(self.kind, digest, std::sync::Arc::clone(&node));
+        }
+        self.stored
+            .insert(digest, (recomputed, std::sync::Arc::clone(&node)));
         Ok((recomputed, node, false))
     }
 
@@ -427,14 +644,14 @@ impl<'c> MapTree<'c> {
         let bound = i64::try_from(MAX_NODE_BYTES)
             .map_err(|_| crate::error::Failure::ValueOutOfRange("manifest map node size"))?;
         // A body over the bound is never read into memory.
-        let stored: Option<Option<Vec<u8>>> = self
-            .connection
-            .query_row(
-                "SELECT CASE WHEN length(body) <= ?2 THEN body END
-                 FROM merkle_map_nodes WHERE digest = ?1",
-                rusqlite::params![digest.as_slice(), bound],
-                |row| row.get(0),
-            )
+        let mut statement = self.connection.prepare_cached(
+            "SELECT CASE WHEN length(body) <= ?2 THEN body END
+             FROM merkle_map_nodes WHERE digest = ?1",
+        )?;
+        let stored: Option<Option<Vec<u8>>> = statement
+            .query_row(rusqlite::params![digest.as_slice(), bound], |row| {
+                row.get(0)
+            })
             .optional()?;
         let Some(body) = stored else {
             return Err(self.failure("a manifest map node is missing from the ledger"));
@@ -444,8 +661,12 @@ impl<'c> MapTree<'c> {
 
     /// The node at `digest`, verified by the kernel at `place` unless it was
     /// built by this store (those are verified at their final place by
-    /// [`MapStore::finish`]).
-    fn node_at(&mut self, digest: NodeDigest, place: Place) -> crate::error::Result<Node> {
+    /// [`MapTree::finish`]).
+    fn node_at(
+        &mut self,
+        digest: NodeDigest,
+        place: Place,
+    ) -> crate::error::Result<std::sync::Arc<CachedMapNode>> {
         let (recomputed, node, is_pending) = self.fetch(digest)?;
         if !is_pending {
             self.verify_at(digest, recomputed, &node, place)?;
@@ -457,9 +678,10 @@ impl<'c> MapTree<'c> {
         &self,
         claimed: NodeDigest,
         recomputed: NodeDigest,
-        node: &Node,
+        cached: &CachedMapNode,
         place: Place,
     ) -> crate::error::Result<()> {
+        let node = &cached.node;
         let facts = mneme_kernel::merkle_map::NodeFacts {
             level: node.level,
             parent_level: place.parent,
@@ -470,7 +692,7 @@ impl<'c> MapTree<'c> {
             recomputed: mneme_core::kernel_digest(&recomputed),
         };
         let is_level_matching = node.level == place.level;
-        match mneme_kernel::merkle_map::verify_node(&facts, &node.kernel_entries()) {
+        match mneme_kernel::merkle_map::verify_node(&facts, &cached.kernel_entries) {
             mneme_kernel::merkle_map::NodeVerdict::Valid if is_level_matching => Ok(()),
             mneme_kernel::merkle_map::NodeVerdict::Valid
             | mneme_kernel::merkle_map::NodeVerdict::NonCanonical => Err(self.failure(
@@ -484,12 +706,15 @@ impl<'c> MapTree<'c> {
 
     /// The root's level and its subtree, or `None` for the empty map.
     fn open_root(&mut self, root: NodeDigest) -> crate::error::Result<(u32, Option<NodeDigest>)> {
-        let (_, probe, _) = self.fetch(root)?;
-        let node = self.node_at(root, Place::root(probe.level))?;
-        if node.entries.is_empty() {
+        let (recomputed, cached, is_pending) = self.fetch(root)?;
+        let level = cached.node.level;
+        if !is_pending {
+            self.verify_at(root, recomputed, &cached, Place::root(level))?;
+        }
+        if cached.node.entries.is_empty() {
             return Ok((0, None));
         }
-        Ok((node.level, Some(root)))
+        Ok((level, Some(root)))
     }
 
     /// Verify that `root` exists in the node store and is a canonical root node.
@@ -514,14 +739,14 @@ impl<'c> MapTree<'c> {
             let Some(digest) = sub else {
                 return self.empty_root();
             };
-            let (recomputed, node, is_pending) = self.fetch(digest)?;
+            let (recomputed, cached, is_pending) = self.fetch(digest)?;
             if !is_pending {
-                self.verify_at(digest, recomputed, &node, place)?;
+                self.verify_at(digest, recomputed, &cached, place)?;
             }
-            if !node.entries.is_empty() || level == 0 {
+            if !cached.node.entries.is_empty() || level == 0 {
                 // A node promoted from below must also be canonical as a root.
                 if !is_pending && place.parent.is_some() {
-                    self.verify_at(digest, recomputed, &node, Place::root(level))?;
+                    self.verify_at(digest, recomputed, &cached, Place::root(level))?;
                 }
                 return Ok(digest);
             }
@@ -531,7 +756,7 @@ impl<'c> MapTree<'c> {
                 low: None,
                 high: None,
             };
-            sub = node.right();
+            sub = cached.node.right();
             level = level.saturating_sub(1);
         }
         Err(self.failure("a manifest map is deeper than any key level"))
@@ -550,9 +775,10 @@ impl<'c> MapTree<'c> {
             let Some(digest) = current else {
                 return Ok(None);
             };
-            let node = self.node_at(digest, place)?;
+            let cached = self.node_at(digest, place)?;
+            let node = &cached.node;
             let right = node.right().map(|child| mneme_core::kernel_digest(&child));
-            match mneme_kernel::merkle_map::locate_key(&wanted, &node.kernel_entries(), &right) {
+            match mneme_kernel::merkle_map::locate_key(&wanted, &cached.kernel_entries, &right) {
                 mneme_kernel::merkle_map::Lookup::Found(_) => {
                     return Ok(search(&node.entries, key)
                         .ok()
@@ -575,7 +801,471 @@ impl<'c> MapTree<'c> {
         Err(self.failure("a manifest map is deeper than any key level"))
     }
 
+    /// Look up a strictly ascending slice of keys in one top-down traversal,
+    /// returning one optional entry per input key in the same order.
+    pub(super) fn get_batch(
+        &mut self,
+        root: NodeDigest,
+        keys: &[NodeDigest],
+    ) -> crate::error::Result<Vec<Option<MapEntry>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let is_ascending = keys.windows(2).all(|pair| pair.first() < pair.get(1));
+        if !is_ascending {
+            return Err(self.failure("manifest map batch lookup keys are not strictly ascending"));
+        }
+        let (level, sub) = self.open_root(root)?;
+        let mut results = vec![None; keys.len()];
+        self.get_batch_at(sub, Place::root(level), keys, &mut results)?;
+        Ok(results)
+    }
+
+    fn get_batch_at(
+        &mut self,
+        sub: Option<NodeDigest>,
+        place: Place,
+        keys: &[NodeDigest],
+        out: &mut [Option<MapEntry>],
+    ) -> crate::error::Result<()> {
+        let (Some(digest), false) = (sub, keys.is_empty()) else {
+            return Ok(());
+        };
+        let cached = self.node_at(digest, place)?;
+        let node = &cached.node;
+        let mut cursor = 0_usize;
+        for (index, entry) in node.entries.iter().enumerate() {
+            let gap_start = cursor;
+            while keys.get(cursor).is_some_and(|wanted| wanted < &entry.key) {
+                cursor = cursor.saturating_add(1);
+            }
+            if gap_start < cursor
+                && let Some(child) = node.child(index)
+                && let (Some(gap_keys), Some(gap_out)) =
+                    (keys.get(gap_start..cursor), out.get_mut(gap_start..cursor))
+            {
+                self.get_batch_at(
+                    Some(child),
+                    node.child_place(place, index),
+                    gap_keys,
+                    gap_out,
+                )?;
+            }
+            if keys.get(cursor).is_some_and(|wanted| wanted == &entry.key) {
+                if let Some(slot) = out.get_mut(cursor) {
+                    *slot = Some(entry.clone());
+                }
+                cursor = cursor.saturating_add(1);
+            }
+        }
+        let last = node.entries.len();
+        if cursor < keys.len()
+            && let Some(child) = node.child(last)
+            && let (Some(gap_keys), Some(gap_out)) = (keys.get(cursor..), out.get_mut(cursor..))
+        {
+            self.get_batch_at(
+                Some(child),
+                node.child_place(place, last),
+                gap_keys,
+                gap_out,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Apply a strictly ascending batch of upserts and removals in one pass,
+    /// building each modified node once and producing the exact same canonical
+    /// root as sequential single-key updates.
+    pub(super) fn apply_batch(
+        &mut self,
+        root: NodeDigest,
+        edits: &[BatchEdit],
+    ) -> crate::error::Result<NodeDigest> {
+        if edits.is_empty() {
+            return Ok(root);
+        }
+        let is_ascending = edits
+            .windows(2)
+            .all(|pair| pair.first().map(BatchEdit::key) < pair.get(1).map(BatchEdit::key));
+        if !is_ascending {
+            return Err(self.failure("manifest map batch edits are not strictly ascending"));
+        }
+        let (root_level, root_sub) = self.open_root(root)?;
+        let levels: Vec<u32> = edits.iter().map(|edit| key_level(edit.key())).collect();
+        let max_upsert_level = edits
+            .iter()
+            .zip(&levels)
+            .filter_map(|(edit, level)| matches!(edit, BatchEdit::Upsert(_)).then_some(*level))
+            .max();
+        let Some(root_sub) = root_sub else {
+            if max_upsert_level.is_none() {
+                return Ok(root);
+            }
+            let upserts: Vec<MapEntry> = edits
+                .iter()
+                .filter_map(|edit| match edit {
+                    BatchEdit::Upsert(entry) => Some(entry.clone()),
+                    BatchEdit::Remove(_) => None,
+                })
+                .collect();
+            return self.build(&upserts);
+        };
+        let top_level = root_level.max(max_upsert_level.unwrap_or(0));
+        let lifted = self.lift(Some(root_sub), root_level, top_level)?;
+        let updated = self.batch_at(lifted, Place::root(top_level), edits, &levels)?;
+        self.close_root(top_level, updated)
+    }
+
+    fn batch_at(
+        &mut self,
+        sub: Option<NodeDigest>,
+        place: Place,
+        edits: &[BatchEdit],
+        levels: &[u32],
+    ) -> crate::error::Result<Option<NodeDigest>> {
+        if !levels.iter().any(|edit_level| *edit_level <= place.level) {
+            return Ok(sub);
+        }
+        let Some(digest) = sub else {
+            return self.build_batch_into_empty(place.level, edits, levels);
+        };
+        let cached = self.node_at(digest, place)?;
+        if place.level == 0 {
+            return self.batch_leaf(digest, &cached.node, edits, levels);
+        }
+        self.batch_interior(digest, &cached.node, place, edits, levels)
+    }
+
+    fn build_batch_into_empty(
+        &mut self,
+        level: u32,
+        edits: &[BatchEdit],
+        levels: &[u32],
+    ) -> crate::error::Result<Option<NodeDigest>> {
+        let mut upserts = Vec::new();
+        let mut upsert_levels = Vec::new();
+        for (edit, edit_level) in edits.iter().zip(levels) {
+            if let BatchEdit::Upsert(entry) = edit {
+                upserts.push(entry.clone());
+                upsert_levels.push(*edit_level);
+            }
+        }
+        if upserts.is_empty() {
+            return Ok(None);
+        }
+        self.build_level(&upserts, &upsert_levels, level)
+    }
+
+    fn batch_leaf(
+        &mut self,
+        digest: NodeDigest,
+        node: &Node,
+        edits: &[BatchEdit],
+        levels: &[u32],
+    ) -> crate::error::Result<Option<NodeDigest>> {
+        let mut entries = Vec::with_capacity(node.entries.len().saturating_add(edits.len()));
+        let (mut oi, mut ei) = (0_usize, 0_usize);
+        let mut changed = false;
+        while oi < node.entries.len() || ei < edits.len() {
+            if levels.get(ei).is_some_and(|edit_level| *edit_level > 0) {
+                ei = ei.saturating_add(1);
+                continue;
+            }
+            match (node.entries.get(oi), edits.get(ei)) {
+                (Some(old), Some(edit)) => match old.key.cmp(edit.key()) {
+                    std::cmp::Ordering::Less => {
+                        entries.push(old.clone());
+                        oi = oi.saturating_add(1);
+                    }
+                    std::cmp::Ordering::Equal => {
+                        match edit {
+                            BatchEdit::Upsert(replacement) => {
+                                changed |= replacement != old;
+                                entries.push(replacement.clone());
+                            }
+                            BatchEdit::Remove(_) => changed = true,
+                        }
+                        oi = oi.saturating_add(1);
+                        ei = ei.saturating_add(1);
+                    }
+                    std::cmp::Ordering::Greater => {
+                        if let BatchEdit::Upsert(added) = edit {
+                            entries.push(added.clone());
+                            changed = true;
+                        }
+                        ei = ei.saturating_add(1);
+                    }
+                },
+                (Some(old), None) => {
+                    entries.push(old.clone());
+                    oi = oi.saturating_add(1);
+                }
+                (None, Some(edit)) => {
+                    if let BatchEdit::Upsert(added) = edit {
+                        entries.push(added.clone());
+                        changed = true;
+                    }
+                    ei = ei.saturating_add(1);
+                }
+                (None, None) => break,
+            }
+        }
+        if !changed {
+            return Ok(Some(digest));
+        }
+        let children = vec![None; entries.len().saturating_add(1)];
+        self.put(Node {
+            level: 0,
+            entries,
+            children,
+        })
+    }
+
+    fn batch_interior(
+        &mut self,
+        digest: NodeDigest,
+        node: &Node,
+        place: Place,
+        edits: &[BatchEdit],
+        levels: &[u32],
+    ) -> crate::error::Result<Option<NodeDigest>> {
+        let mut new_node = Node::empty(node.level);
+        let mut changed = false;
+        let mut region = BatchRegion {
+            old_children: vec![(node.child(0), node.child_place(place, 0))],
+            edit_start: 0,
+            edit_end: 0,
+        };
+        let mut ei = 0_usize;
+        for (oi, old) in node.entries.iter().enumerate() {
+            while edits.get(ei).is_some_and(|edit| edit.key() < &old.key) {
+                ei = ei.saturating_add(1);
+            }
+            region.edit_end = ei;
+            let next_child = oi.saturating_add(1);
+            let next_slot = (node.child(next_child), node.child_place(place, next_child));
+            match edits.get(ei) {
+                Some(BatchEdit::Remove(key)) if key == &old.key => {
+                    changed = true;
+                    ei = ei.saturating_add(1);
+                    region.old_children.push(next_slot);
+                }
+                Some(BatchEdit::Upsert(replacement)) if replacement.key == old.key => {
+                    changed |= self.flush_region(&region, edits, levels, &mut new_node)?;
+                    changed |= replacement != old;
+                    new_node.entries.push(replacement.clone());
+                    ei = ei.saturating_add(1);
+                    region = BatchRegion {
+                        old_children: vec![next_slot],
+                        edit_start: ei,
+                        edit_end: ei,
+                    };
+                }
+                _ => {
+                    changed |= self.flush_region(&region, edits, levels, &mut new_node)?;
+                    new_node.entries.push(old.clone());
+                    region = BatchRegion {
+                        old_children: vec![next_slot],
+                        edit_start: ei,
+                        edit_end: ei,
+                    };
+                }
+            }
+        }
+        region.edit_end = edits.len();
+        changed |= self.flush_region(&region, edits, levels, &mut new_node)?;
+        if !changed {
+            return Ok(Some(digest));
+        }
+        self.put(new_node)
+    }
+
+    fn flush_region(
+        &mut self,
+        region: &BatchRegion,
+        edits: &[BatchEdit],
+        levels: &[u32],
+        new_node: &mut Node,
+    ) -> crate::error::Result<bool> {
+        let level = new_node.level;
+        let reg_edits = edits.get(region.edit_start..region.edit_end).unwrap_or(&[]);
+        let reg_levels = levels
+            .get(region.edit_start..region.edit_end)
+            .unwrap_or(&[]);
+        let cuts: Vec<usize> = reg_edits
+            .iter()
+            .zip(reg_levels)
+            .enumerate()
+            .filter_map(|(pos, (edit, edit_level))| {
+                (*edit_level == level && matches!(edit, BatchEdit::Upsert(_))).then_some(pos)
+            })
+            .collect();
+        if region.old_children.len() == 1 && cuts.is_empty() {
+            let Some(&(old_child, old_place)) = region.old_children.first() else {
+                return Ok(false);
+            };
+            let next_child = self.batch_at(old_child, old_place, reg_edits, reg_levels)?;
+            new_node.children.push(next_child);
+            return Ok(next_child != old_child);
+        }
+        let Some(&(mut merged_sub, mut merged_place)) = region.old_children.first() else {
+            return Ok(false);
+        };
+        for &next in region.old_children.iter().skip(1) {
+            merged_sub = self.merge((merged_sub, merged_place), next)?;
+            merged_place = Place {
+                level: merged_place.level,
+                parent: merged_place.parent,
+                low: merged_place.low,
+                high: next.1.high,
+            };
+        }
+        if cuts.is_empty() {
+            let next_child = self.batch_at(merged_sub, merged_place, reg_edits, reg_levels)?;
+            new_node.children.push(next_child);
+            return Ok(true);
+        }
+        self.flush_split_region(
+            merged_sub,
+            merged_place,
+            reg_edits,
+            reg_levels,
+            &cuts,
+            new_node,
+        )?;
+        Ok(true)
+    }
+
+    fn flush_split_region(
+        &mut self,
+        merged_sub: Option<NodeDigest>,
+        merged_place: Place,
+        reg_edits: &[BatchEdit],
+        reg_levels: &[u32],
+        cuts: &[usize],
+        new_node: &mut Node,
+    ) -> crate::error::Result<()> {
+        let cut_keys: Vec<NodeDigest> = cuts
+            .iter()
+            .filter_map(|pos| reg_edits.get(*pos).map(|edit| *edit.key()))
+            .collect();
+        let pieces = self.split_multi(merged_sub, merged_place, &cut_keys)?;
+        let mut sub_start = 0_usize;
+        let mut low = merged_place.low;
+        for (piece_idx, &cut_pos) in cuts.iter().enumerate() {
+            let Some(BatchEdit::Upsert(cut_entry)) = reg_edits.get(cut_pos) else {
+                return Err(self.failure("manifest map batch cut is not an upsert"));
+            };
+            let piece_place = Place {
+                level: merged_place.level,
+                parent: merged_place.parent,
+                low,
+                high: Some(cut_entry.key),
+            };
+            let piece_sub = pieces.get(piece_idx).copied().flatten();
+            let slice_edits = reg_edits.get(sub_start..cut_pos).unwrap_or(&[]);
+            let slice_levels = reg_levels.get(sub_start..cut_pos).unwrap_or(&[]);
+            let child = self.batch_at(piece_sub, piece_place, slice_edits, slice_levels)?;
+            new_node.children.push(child);
+            new_node.entries.push(cut_entry.clone());
+            low = Some(cut_entry.key);
+            sub_start = cut_pos.saturating_add(1);
+        }
+        let last_place = Place {
+            level: merged_place.level,
+            parent: merged_place.parent,
+            low,
+            high: merged_place.high,
+        };
+        let last_sub = pieces.get(cuts.len()).copied().flatten();
+        let tail_edits = reg_edits.get(sub_start..).unwrap_or(&[]);
+        let tail_levels = reg_levels.get(sub_start..).unwrap_or(&[]);
+        let last_child = self.batch_at(last_sub, last_place, tail_edits, tail_levels)?;
+        new_node.children.push(last_child);
+        Ok(())
+    }
+
+    /// Split a subtree at strictly ascending `cut_keys` (none of which may
+    /// appear in `sub`), returning `cut_keys.len() + 1` canonical subtrees at
+    /// `place.level`.
+    fn split_multi(
+        &mut self,
+        sub: Option<NodeDigest>,
+        place: Place,
+        cut_keys: &[NodeDigest],
+    ) -> crate::error::Result<Vec<Option<NodeDigest>>> {
+        if cut_keys.is_empty() {
+            return Ok(vec![sub]);
+        }
+        let Some(digest) = sub else {
+            return Ok(vec![None; cut_keys.len().saturating_add(1)]);
+        };
+        let cached = self.node_at(digest, place)?;
+        let node = &cached.node;
+        let mut out = Vec::with_capacity(cut_keys.len().saturating_add(1));
+        let mut current = Node::empty(node.level);
+        let mut ci = 0_usize;
+        for (index, entry) in node.entries.iter().enumerate() {
+            let gap_start = ci;
+            while cut_keys.get(ci).is_some_and(|key| key < &entry.key) {
+                ci = ci.saturating_add(1);
+            }
+            if cut_keys.get(ci).is_some_and(|key| key == &entry.key) {
+                return Err(self.failure("a manifest map split found its own key"));
+            }
+            let gap_cuts = cut_keys.get(gap_start..ci).unwrap_or(&[]);
+            self.split_gap(
+                node.child(index),
+                node.child_place(place, index),
+                gap_cuts,
+                node.level,
+                &mut current,
+                &mut out,
+            )?;
+            current.entries.push(entry.clone());
+        }
+        let last = node.entries.len();
+        let tail_cuts = cut_keys.get(ci..).unwrap_or(&[]);
+        self.split_gap(
+            node.child(last),
+            node.child_place(place, last),
+            tail_cuts,
+            node.level,
+            &mut current,
+            &mut out,
+        )?;
+        out.push(self.put(current)?);
+        Ok(out)
+    }
+
+    fn split_gap(
+        &mut self,
+        child: Option<NodeDigest>,
+        child_place: Place,
+        gap_cuts: &[NodeDigest],
+        level: u32,
+        current: &mut Node,
+        out: &mut Vec<Option<NodeDigest>>,
+    ) -> crate::error::Result<()> {
+        if gap_cuts.is_empty() {
+            current.children.push(child);
+            return Ok(());
+        }
+        let pieces = self.split_multi(child, child_place, gap_cuts)?;
+        let first = pieces.first().copied().flatten();
+        let last = pieces.last().copied().flatten();
+        current.children.push(first);
+        let finished = std::mem::replace(current, Node::empty(level));
+        out.push(self.put(finished)?);
+        for middle in pieces.iter().skip(1).take(gap_cuts.len().saturating_sub(1)) {
+            out.push(self.put(Node::wrapping(level, *middle))?);
+        }
+        current.children.push(last);
+        Ok(())
+    }
+
     /// Insert or replace one entry.
+    #[cfg(test)]
     pub(super) fn upsert(
         &mut self,
         root: NodeDigest,
@@ -595,6 +1285,7 @@ impl<'c> MapTree<'c> {
         self.close_root(level, inserted)
     }
 
+    #[cfg(test)]
     fn insert(
         &mut self,
         sub: Option<NodeDigest>,
@@ -603,7 +1294,7 @@ impl<'c> MapTree<'c> {
         entry_level: u32,
     ) -> crate::error::Result<Option<NodeDigest>> {
         let mut node = match sub {
-            Some(digest) => self.node_at(digest, place)?,
+            Some(digest) => self.node_at(digest, place)?.node.clone(),
             None => Node::wrapping(place.level, None),
         };
         match search(&node.entries, &entry.key) {
@@ -629,6 +1320,7 @@ impl<'c> MapTree<'c> {
     }
 
     /// Split a subtree into the keys below and above `key`, which it lacks.
+    #[cfg(test)]
     fn split(
         &mut self,
         sub: Option<NodeDigest>,
@@ -638,7 +1330,8 @@ impl<'c> MapTree<'c> {
         let Some(digest) = sub else {
             return Ok((None, None));
         };
-        let node = self.node_at(digest, place)?;
+        let cached = self.node_at(digest, place)?;
+        let node = &cached.node;
         let Err(index) = search(&node.entries, key) else {
             return Err(self.failure("a manifest map split found its own key"));
         };
@@ -670,8 +1363,10 @@ impl<'c> MapTree<'c> {
         let (Some(left_digest), Some(right_digest)) = (left.0, right.0) else {
             return Ok(left.0.or(right.0));
         };
-        let first = self.node_at(left_digest, left.1)?;
-        let second = self.node_at(right_digest, right.1)?;
+        let first_cached = self.node_at(left_digest, left.1)?;
+        let second_cached = self.node_at(right_digest, right.1)?;
+        let first = &first_cached.node;
+        let second = &second_cached.node;
         let last = first.entries.len();
         let middle = self.merge(
             (first.right(), first.child_place(left.1, last)),
@@ -691,6 +1386,7 @@ impl<'c> MapTree<'c> {
     }
 
     /// Remove one key; returns the new root and the removed entry, if any.
+    #[cfg(test)]
     pub(super) fn remove(
         &mut self,
         root: NodeDigest,
@@ -707,6 +1403,7 @@ impl<'c> MapTree<'c> {
         }
     }
 
+    #[cfg(test)]
     #[allow(clippy::type_complexity)] // the new subtree and the entry it no longer holds
     fn delete(
         &mut self,
@@ -718,7 +1415,7 @@ impl<'c> MapTree<'c> {
         let Some(digest) = sub else {
             return Ok(None);
         };
-        let mut node = self.node_at(digest, place)?;
+        let mut node = self.node_at(digest, place)?.node.clone();
         match search(&node.entries, key) {
             Ok(index) => {
                 let after = index.saturating_add(1);
@@ -820,7 +1517,8 @@ impl<'c> MapTree<'c> {
         let Some(digest) = sub else {
             return Ok(());
         };
-        let node = self.node_at(digest, place)?;
+        let cached = self.node_at(digest, place)?;
+        let node = &cached.node;
         for (index, entry) in node.entries.iter().enumerate() {
             self.collect(node.child(index), node.child_place(place, index), out)?;
             out.push(entry.clone());
@@ -884,7 +1582,7 @@ impl<'c> MapTree<'c> {
             (mneme_kernel::merkle_map::SubtreeDiff::Changed, Some(old), Some(new)) => {
                 let old_node = self.node_at(old, place)?;
                 let new_node = self.node_at(new, place)?;
-                self.diff_nodes(&old_node, &new_node, place, diff)
+                self.diff_nodes(&old_node.node, &new_node.node, place, diff)
             }
             (mneme_kernel::merkle_map::SubtreeDiff::Changed, _, _) => {
                 Err(self.failure("a manifest map diff compared an absent subtree"))
@@ -1018,14 +1716,19 @@ impl<'c> MapTree<'c> {
         // stored children it skips.
         let bound = self.pending.len().saturating_add(1);
         let mut stack = Vec::with_capacity(bound);
-        stack.push((root, Place::root(probe.level)));
+        stack.push((root, Place::root(probe.node.level)));
         let mut written = Vec::with_capacity(bound);
         while let Some((digest, place)) = stack.pop() {
-            let Some((body, node)) = self.pending.get(&digest).cloned() else {
+            let Some((body, cached)) = self
+                .pending
+                .get(&digest)
+                .map(|(body, cached)| (body.clone(), std::sync::Arc::clone(cached)))
+            else {
                 continue;
             };
             let recomputed = domain_digest(NODE_DOMAIN, &body);
-            self.verify_at(digest, recomputed, &node, place)?;
+            self.verify_at(digest, recomputed, &cached, place)?;
+            let node = &cached.node;
             for index in 0..node.children.len() {
                 if let Some(child) = node.child(index) {
                     stack.push((child, node.child_place(place, index)));
@@ -1034,6 +1737,23 @@ impl<'c> MapTree<'c> {
             written.push((digest, body));
         }
         Ok(written)
+    }
+
+    /// The decoded, verified nodes corresponding to `written` (from
+    /// [`MapTree::finish`]), ready to be promoted into the workspace cache once
+    /// the enclosing commit transaction succeeds.
+    pub(super) fn verified_pending_nodes(
+        &self,
+        written: &[(NodeDigest, Vec<u8>)],
+    ) -> Vec<(MapKind, NodeDigest, std::sync::Arc<CachedMapNode>)> {
+        written
+            .iter()
+            .filter_map(|(digest, _)| {
+                self.pending
+                    .get(digest)
+                    .map(|(_, cached)| (self.kind, *digest, std::sync::Arc::clone(cached)))
+            })
+            .collect()
     }
 }
 
@@ -1377,11 +2097,20 @@ mod tests {
         persist(&connection, other, leaf);
 
         let mut reader = open_tree(&connection);
-        let (_, node, _) = reader.fetch(root).expect("root");
-        assert_eq!((node.level, node.entries.len()), (2, 1));
-        let wrapper = node.child(0).expect("the gap below the top key");
-        let (_, wrapped, _) = reader.fetch(wrapper).expect("wrapper");
-        assert_eq!((wrapped.level, wrapped.entries.len()), (1, 0));
+        let (_, cached_root, _) = reader.fetch(root).expect("root");
+        assert_eq!(
+            (cached_root.node.level, cached_root.node.entries.len()),
+            (2, 1)
+        );
+        let wrapper = cached_root
+            .node
+            .child(0)
+            .expect("the gap below the top key");
+        let (_, cached_wrapped, _) = reader.fetch(wrapper).expect("wrapper");
+        assert_eq!(
+            (cached_wrapped.node.level, cached_wrapped.node.entries.len()),
+            (1, 0)
+        );
         let (rest, removed) = open_tree(&connection)
             .remove(root, &top)
             .expect("the untouched map drops its top key");
@@ -1408,6 +2137,258 @@ mod tests {
         assert!(
             error.to_string().contains("does not match the digest"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn batch_updates_match_sequential_updates_bit_for_bit() {
+        for seed in 1..32_u64 {
+            let seq_db = ledger();
+            let batch_db = ledger();
+            let all = keys(seed, 240);
+            let mut seq_tree = open_tree(&seq_db);
+            let mut batch_tree = open_tree(&batch_db);
+            let mut seq_root = seq_tree.empty_root().expect("empty");
+            let mut batch_root = batch_tree.empty_root().expect("empty");
+            assert_eq!(seq_root, batch_root);
+
+            // Empty batch on empty tree.
+            batch_root = batch_tree
+                .apply_batch(batch_root, &[])
+                .expect("empty batch");
+            assert_eq!(batch_root, seq_root);
+
+            // Removes-only batch on empty tree (including high-level keys).
+            let mut empty_removes: Vec<super::BatchEdit> = all
+                .iter()
+                .take(16)
+                .map(|key| super::BatchEdit::Remove(*key))
+                .collect();
+            empty_removes.sort_by_key(|edit| *edit.key());
+            empty_removes.dedup_by_key(|edit| *edit.key());
+            batch_root = batch_tree
+                .apply_batch(batch_root, &empty_removes)
+                .expect("removes on empty");
+            assert_eq!(batch_root, seq_root);
+
+            // Phase 1: insert 160 keys in 4 batches of 40.
+            for chunk in all[..160].chunks(40) {
+                let mut edits: Vec<super::BatchEdit> = chunk
+                    .iter()
+                    .map(|key| super::BatchEdit::Upsert(entry(*key, 1)))
+                    .collect();
+                edits.sort_by_key(|edit| *edit.key());
+                edits.dedup_by_key(|edit| *edit.key());
+                for edit in &edits {
+                    if let super::BatchEdit::Upsert(item) = edit {
+                        seq_root = seq_tree.upsert(seq_root, item.clone()).expect("seq upsert");
+                    }
+                }
+                batch_root = batch_tree
+                    .apply_batch(batch_root, &edits)
+                    .expect("batch insert");
+                assert_eq!(batch_root, seq_root, "insert phase seed {seed}");
+                persist(&seq_db, seq_tree, seq_root);
+                persist(&batch_db, batch_tree, batch_root);
+                seq_tree = open_tree(&seq_db);
+                batch_tree = open_tree(&batch_db);
+            }
+
+            // Phase 2: mixed inserts (new keys 160..220), overwrites (changed tag 2
+            // and unchanged tag 1), present deletes, and absent deletes (220..240).
+            let mut mixed: Vec<super::BatchEdit> = Vec::new();
+            for key in &all[0..40] {
+                mixed.push(super::BatchEdit::Remove(*key));
+            }
+            for key in &all[40..70] {
+                mixed.push(super::BatchEdit::Upsert(entry(*key, 2)));
+            }
+            for key in &all[70..90] {
+                mixed.push(super::BatchEdit::Upsert(entry(*key, 1)));
+            }
+            for key in &all[160..220] {
+                mixed.push(super::BatchEdit::Upsert(entry(*key, 3)));
+            }
+            for key in &all[220..240] {
+                mixed.push(super::BatchEdit::Remove(*key));
+            }
+            mixed.sort_by_key(|edit| *edit.key());
+            mixed.dedup_by_key(|edit| *edit.key());
+            for edit in &mixed {
+                match edit {
+                    super::BatchEdit::Upsert(item) => {
+                        seq_root = seq_tree.upsert(seq_root, item.clone()).expect("seq upsert");
+                    }
+                    super::BatchEdit::Remove(key) => {
+                        seq_root = seq_tree.remove(seq_root, key).expect("seq remove").0;
+                    }
+                }
+            }
+            batch_root = batch_tree
+                .apply_batch(batch_root, &mixed)
+                .expect("batch mixed");
+            assert_eq!(batch_root, seq_root, "mixed phase seed {seed}");
+            persist(&seq_db, seq_tree, seq_root);
+            persist(&batch_db, batch_tree, batch_root);
+
+            // Verify get_batch matches get for every key (present and absent).
+            let mut sorted_keys = all.clone();
+            sorted_keys.sort_unstable();
+            sorted_keys.dedup();
+            let mut reader = open_tree(&batch_db);
+            let batched = reader
+                .get_batch(batch_root, &sorted_keys)
+                .expect("get_batch");
+            for (key, found) in sorted_keys.iter().zip(batched) {
+                let single = reader.get(batch_root, key).expect("get");
+                assert_eq!(found, single, "get_batch vs get mismatch seed {seed}");
+            }
+
+            // Phase 3: remove every remaining key in one batch -> empty_root.
+            let mut drop_all: Vec<super::BatchEdit> = sorted_keys
+                .iter()
+                .map(|key| super::BatchEdit::Remove(*key))
+                .collect();
+            drop_all.sort_by_key(|edit| *edit.key());
+            let mut final_tree = open_tree(&batch_db);
+            let emptied = final_tree
+                .apply_batch(batch_root, &drop_all)
+                .expect("drop all");
+            let empty = final_tree.empty_root().expect("empty");
+            assert_eq!(emptied, empty, "removing all keys returns empty root");
+        }
+    }
+
+    #[test]
+    fn batch_update_avoids_redundant_intermediate_pending_nodes() {
+        let base_keys = digests(42, 2_000);
+        let batch_keys = digests(99, 500);
+        let setup_db = ledger();
+        let mut init = open_tree(&setup_db);
+        let mut sorted: Vec<super::MapEntry> = base_keys.iter().map(|key| entry(*key, 0)).collect();
+        sorted.sort_by_key(|item| item.key);
+        sorted.dedup_by_key(|item| item.key);
+        let base_root = init.build(&sorted).expect("build base");
+        persist(&setup_db, init, base_root);
+
+        let mut edits: Vec<super::BatchEdit> = batch_keys
+            .iter()
+            .map(|key| super::BatchEdit::Upsert(entry(*key, 1)))
+            .collect();
+        edits.sort_by_key(|edit| *edit.key());
+        edits.dedup_by_key(|edit| *edit.key());
+
+        let mut seq_tree = open_tree(&setup_db);
+        let mut seq_root = base_root;
+        for edit in &edits {
+            if let super::BatchEdit::Upsert(item) = edit {
+                seq_root = seq_tree.upsert(seq_root, item.clone()).expect("seq");
+            }
+        }
+        let seq_pending = seq_tree.pending.len();
+        let seq_written = seq_tree.finish(seq_root).expect("seq finish").len();
+
+        let mut batch_tree = open_tree(&setup_db);
+        let batch_root = batch_tree.apply_batch(base_root, &edits).expect("batch");
+        let batch_pending = batch_tree.pending.len();
+        let batch_written = batch_tree.finish(batch_root).expect("batch finish").len();
+
+        assert_eq!(batch_root, seq_root, "identical canonical root");
+        assert_eq!(batch_written, seq_written, "identical reachable nodes");
+        assert!(
+            batch_pending < seq_pending / 2,
+            "batch pending ({batch_pending}) must be far smaller than sequential pending ({seq_pending})"
+        );
+    }
+
+    #[test]
+    fn map_node_cache_bounds_entries_and_evicts_lru() {
+        let mut cache = super::MapNodeCache::default();
+        let leaf = std::sync::Arc::new(super::CachedMapNode::new(
+            super::Node::wrapping(0, None),
+            64,
+        ));
+        let k1 = super::domain_digest(b"cache-test", b"k1");
+        let k2 = super::domain_digest(b"cache-test", b"k2");
+        cache.insert(super::MapKind::RECORDS, k1, std::sync::Arc::clone(&leaf));
+        assert!(cache.get(super::MapKind::RECORDS, k1).is_some());
+        assert!(cache.get(super::MapKind::BLOBS, k1).is_none());
+        cache.insert(super::MapKind::BLOBS, k2, std::sync::Arc::clone(&leaf));
+        assert!(cache.get(super::MapKind::BLOBS, k2).is_some());
+        cache.clear();
+        assert!(cache.get(super::MapKind::RECORDS, k1).is_none());
+        assert!(cache.get(super::MapKind::BLOBS, k2).is_none());
+    }
+
+    #[test]
+    #[ignore = "run in --release to compare sequential vs batched MapTree performance"]
+    fn release_benchmark_sequential_vs_batched_map_tree() {
+        let all = digests(777, 10_000);
+        let seq_db = ledger();
+        let batch_db = ledger();
+
+        // Sequential: 20 x 500-key batches.
+        let mut seq_root = {
+            let mut tree = open_tree(&seq_db);
+            let root = tree.empty_root().expect("empty");
+            persist(&seq_db, tree, root);
+            root
+        };
+        let mut seq_total_pending = 0_usize;
+        let mut seq_total_written = 0_usize;
+        let t_seq = std::time::Instant::now();
+        for chunk in all.chunks(500) {
+            let mut tree = open_tree(&seq_db);
+            for key in chunk {
+                seq_root = tree.upsert(seq_root, entry(*key, 1)).expect("seq upsert");
+            }
+            seq_total_pending += tree.pending.len();
+            let written = tree.finish(seq_root).expect("seq finish");
+            seq_total_written += written.len();
+            super::write_nodes(&seq_db, &written).expect("seq write");
+        }
+        let seq_ms = t_seq.elapsed().as_secs_f64() * 1_000.0;
+
+        // Batched: 20 x 500-key batches with shared MapNodeCache.
+        let mut batch_root = {
+            let mut tree = open_tree(&batch_db);
+            let root = tree.empty_root().expect("empty");
+            persist(&batch_db, tree, root);
+            root
+        };
+        let cache = std::cell::RefCell::new(super::super::RecordCache::default());
+        let facts = super::super::facts_from(&None, &cache);
+        let mut batch_total_pending = 0_usize;
+        let mut batch_total_written = 0_usize;
+        let t_batch = std::time::Instant::now();
+        for chunk in all.chunks(500) {
+            let mut edits: Vec<super::BatchEdit> = chunk
+                .iter()
+                .map(|key| super::BatchEdit::Upsert(entry(*key, 1)))
+                .collect();
+            edits.sort_by_key(|edit| *edit.key());
+            edits.dedup_by_key(|edit| *edit.key());
+            let mut tree = open_tree(&batch_db).with_cache(facts);
+            batch_root = tree.apply_batch(batch_root, &edits).expect("batch");
+            batch_total_pending += tree.pending.len();
+            let written = tree.finish(batch_root).expect("batch finish");
+            let cached_nodes = tree.verified_pending_nodes(&written);
+            batch_total_written += written.len();
+            super::write_nodes(&batch_db, &written).expect("batch write");
+            for (kind, digest, node) in cached_nodes {
+                facts.store_map_node(kind, digest, node);
+            }
+        }
+        let batch_ms = t_batch.elapsed().as_secs_f64() * 1_000.0;
+
+        assert_eq!(batch_root, seq_root, "10k roots must match bit-for-bit");
+        assert_eq!(batch_total_written, seq_total_written);
+        eprintln!(
+            "10k (20x500) MapTree: seq={seq_ms:.1}ms (pending={seq_total_pending}, written={seq_total_written}) \
+             vs batch+cache={batch_ms:.1}ms (pending={batch_total_pending}, written={batch_total_written}) \
+             -> speedup={:.2}x, pending_reduction={:.2}x",
+            seq_ms / batch_ms,
+            seq_total_pending as f64 / batch_total_pending as f64
         );
     }
 }

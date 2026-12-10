@@ -190,6 +190,12 @@ const MAX_CACHED_RECORDS: usize = 262_144;
 /// Largest total encoded size of the record envelopes one handle keeps.
 const MAX_CACHED_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
+/// SQLite page cache size in KiB (negative values name KiB: 64 MiB).
+///
+/// SQLite's default 2 MiB cache spills on 10k-100k Merkle map trees; 64 MiB
+/// keeps hot internal pages resident while staying strictly bounded.
+const SQLITE_CACHE_SIZE_KIB: i64 = -65_536;
+
 /// A history result is complete or refused, never silently truncated. Enforce
 /// the memory layer's existing bound before decoding an entry beyond it.
 const MAX_HISTORY_REVISIONS: usize = 1_000_000;
@@ -360,6 +366,10 @@ struct RecordCache {
     /// Verified per-revision states, keyed by the generation and custody state
     /// they were verified under and cleared with every other fact.
     revisions: reads::RevisionCache,
+    /// Bounded LRU cache of decoded, hash-verified Merkle map nodes, cleared
+    /// whenever the erasure generation, custody state, invalidation epoch or
+    /// ledger data version changes.
+    map_nodes: searchtree::MapNodeCache,
 }
 
 impl RecordCache {
@@ -388,6 +398,7 @@ impl RecordCache {
         self.sources.clear();
         self.order.clear();
         self.revisions.clear();
+        self.map_nodes.clear();
         self.encoded_bytes = 0;
     }
 
@@ -768,6 +779,31 @@ impl FactAccess<'_> {
     /// read.
     fn forget_all(self) {
         self.with(RecordCache::clear_facts);
+    }
+
+    /// Look up one verified Merkle map node in this handle's bounded LRU cache.
+    fn cached_map_node(
+        self,
+        kind: searchtree::MapKind,
+        digest: searchtree::NodeDigest,
+    ) -> Option<std::sync::Arc<searchtree::CachedMapNode>> {
+        self.with(|cache| cache.map_nodes.get(kind, digest))
+    }
+
+    /// Remember one hash-verified Merkle map node in this handle's bounded LRU cache.
+    fn store_map_node(
+        self,
+        kind: searchtree::MapKind,
+        digest: searchtree::NodeDigest,
+        node: std::sync::Arc<searchtree::CachedMapNode>,
+    ) {
+        self.with(|cache| cache.map_nodes.insert(kind, digest, node));
+    }
+
+    /// Drop every cached Merkle map node (e.g. when another connection updated
+    /// the ledger or a read-only ledger connection reopened).
+    fn clear_map_nodes(self) {
+        self.with(|cache| cache.map_nodes.clear());
     }
 }
 
@@ -1348,6 +1384,19 @@ pub enum ProjectionResolution {
     Missing,
 }
 
+/// Newly constructed, kernel-verified Merkle map nodes staged during commit
+/// preparation and promoted into `MapNodeCache` only after the commit
+/// transaction lands at the expected sequence and roots.
+struct PendingMapNodes {
+    expected_sequence: u64,
+    expected_roots: crate::catalog::ManifestMapRoots,
+    nodes: Vec<(
+        searchtree::MapKind,
+        searchtree::NodeDigest,
+        std::sync::Arc<searchtree::CachedMapNode>,
+    )>,
+}
+
 /// An open workspace coordinator.
 pub struct Workspace {
     root: std::path::PathBuf,
@@ -1400,6 +1449,13 @@ pub struct Workspace {
     hlc_max_skew_ns: i64,
     /// Read work this handle performed, for stage traces and tests.
     trace: std::cell::Cell<reads::ReadTrace>,
+    /// Last `PRAGMA data_version` observed on this handle's SQLite connection;
+    /// a change means another connection modified the ledger and invalidates
+    /// cached Merkle map nodes so external tampering still fails closed.
+    map_cache_data_version: std::cell::Cell<Option<i64>>,
+    /// Verified map nodes staged by `plan_incremental` and promoted only after
+    /// the commit transaction commits at the expected sequence and roots.
+    pending_map_nodes: std::cell::RefCell<Option<PendingMapNodes>>,
 }
 
 impl std::fmt::Debug for Workspace {
@@ -1771,6 +1827,8 @@ impl Workspace {
             hlc_last: std::cell::Cell::new(hlc_last),
             hlc_max_skew_ns: mneme_kernel::hlc::DEFAULT_MAX_SKEW_NS,
             trace: std::cell::Cell::new(reads::ReadTrace::default()),
+            map_cache_data_version: std::cell::Cell::new(None),
+            pending_map_nodes: std::cell::RefCell::new(None),
         })
     }
 
@@ -1916,6 +1974,8 @@ impl Workspace {
             hlc_last: std::cell::Cell::new(hlc_last),
             hlc_max_skew_ns: mneme_kernel::hlc::DEFAULT_MAX_SKEW_NS,
             trace: std::cell::Cell::new(reads::ReadTrace::default()),
+            map_cache_data_version: std::cell::Cell::new(None),
+            pending_map_nodes: std::cell::RefCell::new(None),
         })
     }
 
@@ -2178,6 +2238,24 @@ impl Workspace {
     /// kinds of handle cannot serve each other's unverified material.
     fn facts(&self) -> FactAccess<'_> {
         facts_from(&self.shared, &self.records)
+    }
+
+    /// The verified Merkle map node cache for `connection`, dropping cached
+    /// nodes whenever another connection modified the ledger (`PRAGMA
+    /// data_version` advanced) so external tampering still fails closed.
+    fn map_node_cache_for<'a>(
+        &'a self,
+        connection: &rusqlite::Connection,
+    ) -> crate::error::Result<FactAccess<'a>> {
+        let data_version: i64 =
+            connection.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        if let Some(previous) = self.map_cache_data_version.get()
+            && previous != data_version
+        {
+            self.facts().clear_map_nodes();
+        }
+        self.map_cache_data_version.set(Some(data_version));
+        Ok(self.facts())
     }
 
     /// The current committed revision sequence.
@@ -4044,6 +4122,7 @@ fn open_connection(root: &std::path::Path) -> crate::error::Result<rusqlite::Con
     connection.pragma_update(None, "journal_mode", "WAL")?;
     connection.pragma_update(None, "synchronous", "FULL")?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
+    connection.pragma_update(None, "cache_size", SQLITE_CACHE_SIZE_KIB)?;
     connection.busy_timeout(std::time::Duration::from_secs(5))?;
     add_command_fingerprint_column(&connection)?;
     add_revision_manifest_algorithm_column(&connection)?;

@@ -155,6 +155,7 @@ pub(super) fn open_read_only_connection(
         rusqlite::Connection::open_with_flags(uri, flags)?
     };
     connection.pragma_update(None, "query_only", true)?;
+    connection.pragma_update(None, "cache_size", super::SQLITE_CACHE_SIZE_KIB)?;
     connection.busy_timeout(std::time::Duration::from_millis(50))?;
     assert!(connection.is_autocommit());
     Ok(connection)
@@ -717,6 +718,8 @@ impl super::Workspace {
         };
         *connection = open_read_only_connection(&self.root)?;
         self.ledger_files.set(Some(current));
+        self.map_cache_data_version.set(None);
+        self.facts().clear_map_nodes();
         self.count(|trace| trace.ledger_reopens = trace.ledger_reopens.saturating_add(1));
         Ok(())
     }
@@ -758,18 +761,64 @@ impl super::Workspace {
     /// Returns `false`, having dropped every fact, when the live stamp cannot be
     /// read; the caller then records nothing new.
     pub(super) fn realign_facts(&self, generation: u64) -> bool {
-        let stamp = self
-            .ledger()
-            .and_then(|ledger| self.cache_stamp_in(&ledger, generation));
-        match stamp {
-            Ok(stamp) => {
-                self.facts().align(stamp);
-                true
-            }
-            Err(_) => {
-                self.facts().forget_all();
-                false
-            }
+        let pending = self.pending_map_nodes.borrow_mut().take();
+        let Ok(ledger) = self.ledger() else {
+            self.facts().forget_all();
+            return false;
+        };
+        let Ok(stamp) = self.cache_stamp_in(&ledger, generation) else {
+            self.facts().forget_all();
+            return false;
+        };
+        self.facts().align(stamp);
+        if let Some(staged) = pending {
+            self.promote_committed_map_nodes(&ledger, staged);
+        }
+        true
+    }
+
+    /// Promote staged Merkle map nodes into `MapNodeCache` only when the
+    /// committed ledger head matches the exact sequence and roots they were
+    /// planned for.
+    fn promote_committed_map_nodes(
+        &self,
+        connection: &rusqlite::Connection,
+        staged: super::PendingMapNodes,
+    ) {
+        let Ok(current_sequence) = super::meta_u64(connection, super::META_CURRENT_SEQUENCE) else {
+            return;
+        };
+        if current_sequence != staged.expected_sequence {
+            return;
+        }
+        let Ok(revision_blob) = super::meta_blob(connection, super::META_CURRENT_REVISION) else {
+            return;
+        };
+        let Ok(mut statement) = connection.prepare_cached(
+            "SELECT record_map_root, blob_map_root FROM revisions WHERE revision_id = ?1",
+        ) else {
+            return;
+        };
+        let Ok((Some(record_root), Some(blob_root))) =
+            statement.query_row(rusqlite::params![revision_blob.as_slice()], |row| {
+                Ok((
+                    row.get::<_, Option<Vec<u8>>>(0)?,
+                    row.get::<_, Option<Vec<u8>>>(1)?,
+                ))
+            })
+        else {
+            return;
+        };
+        if record_root.as_slice() != staged.expected_roots.record_map_root.as_slice()
+            || blob_root.as_slice() != staged.expected_roots.blob_map_root.as_slice()
+        {
+            return;
+        }
+        let Ok(cache) = self.map_node_cache_for(connection) else {
+            return;
+        };
+        for (kind, digest, node) in staged.nodes {
+            cache.store_map_node(kind, digest, node);
         }
     }
 
@@ -1103,7 +1152,9 @@ impl super::Workspace {
         }
         self.facts().align(stamp);
         if let Some(roots) = super::manifestv2::verified_roots(&row)? {
+            let cache = self.map_node_cache_for(connection)?;
             super::manifestv2::record_tree(connection, revision)
+                .with_cache(cache)
                 .verify_root(roots.record_map_root)?;
             return Ok((row, stamp, Some(roots), None));
         }
@@ -1279,7 +1330,8 @@ impl super::Workspace {
                     .to_owned(),
             });
         }
-        let mut tree = super::manifestv2::record_tree(connection, revision);
+        let cache = self.map_node_cache_for(connection)?;
+        let mut tree = super::manifestv2::record_tree(connection, revision).with_cache(cache);
         let mapped = tree
             .get(
                 roots.record_map_root,

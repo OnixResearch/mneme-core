@@ -263,23 +263,18 @@ fn open_revisions(
 }
 
 /// The open revisions of one record at the head, after requiring membership
-/// and the record map to name the same revisions.
+/// and the pre-fetched record map entry to name the same revisions.
 ///
 /// The kind the validation base uses is the one the authenticated record map
 /// names; the unauthenticated records table must agree with it.
-fn mapped_open_revisions(
+fn verify_mapped_open_revisions(
     connection: &rusqlite::Connection,
-    records: &mut super::searchtree::MapTree<'_>,
-    head: &HeadMaps,
+    revision: mneme_core::WorkspaceRevisionId,
     record_id: mneme_core::RecordId,
+    mapped_entry: Option<super::searchtree::MapEntry>,
 ) -> crate::error::Result<Vec<OpenRevision>> {
-    let revision = head.row.revision;
     let open = open_revisions(connection, record_id, revision)?;
-    let mapped = records
-        .get(
-            head.roots.record_map_root,
-            &super::manifestv2::record_key(record_id),
-        )?
+    let mapped = mapped_entry
         .map(|entry| super::manifestv2::RecordMapEntry::from_payload(&entry.payload))
         .transpose()
         .map_err(|reason| crate::error::Failure::Integrity { revision, reason })?;
@@ -520,11 +515,21 @@ impl super::Workspace {
             .collect();
         let mut index = mneme_core::SnapshotIndex::new();
         let mut to_load = Vec::with_capacity(batch.len());
-        let mut records = super::manifestv2::record_tree(&transaction, revision);
+        let mut touched: Vec<(super::searchtree::NodeDigest, mneme_core::RecordId)> =
+            touched_records(command)
+                .into_iter()
+                .map(|record_id| (super::manifestv2::record_key(record_id), record_id))
+                .collect();
+        touched.sort_by_key(|(key, _)| *key);
+        let keys: Vec<super::searchtree::NodeDigest> =
+            touched.iter().map(|(key, _)| *key).collect();
+        let cache = self.map_node_cache_for(&transaction)?;
+        let mut records = super::manifestv2::record_tree(&transaction, revision).with_cache(cache);
+        let mapped_entries = records.get_batch(head.roots.record_map_root, &keys)?;
         let no_parents = std::collections::BTreeSet::new();
-        for record_id in touched_records(command) {
+        for ((_, record_id), mapped_entry) in touched.into_iter().zip(mapped_entries) {
             let visible: Vec<OpenRevision> =
-                mapped_open_revisions(&transaction, &mut records, head, record_id)?
+                verify_mapped_open_revisions(&transaction, revision, record_id, mapped_entry)?
                     .into_iter()
                     .filter(|open| !forgotten.matches(record_id, open.revision_id))
                     .collect();
@@ -543,6 +548,7 @@ impl super::Workspace {
                 to_load.extend(visible.into_iter().map(|open| (record_id, open)));
             }
         }
+        to_load.sort_by_key(|(record_id, _)| *record_id);
         let prior = self.load_open_envelopes(&transaction, &to_load, revision, generation)?;
         let (paths, digests) = claimed_sources(command)?;
         let bindings = prior_bindings(&transaction, &paths, &forgotten, revision)?;
@@ -699,6 +705,7 @@ impl super::Workspace {
         head: &HeadMaps,
         new_records: &[mneme_core::RecordEnvelope],
     ) -> crate::error::Result<CommitPlan> {
+        *self.pending_map_nodes.borrow_mut() = None;
         let db = self.ledger()?;
         let revision = head.row.revision;
         let forgotten = super::sweep::forgotten_suppressions_in(&db)?;
@@ -714,28 +721,48 @@ impl super::Workspace {
             .chain(forgotten.revisions.iter().map(|(record_id, _)| *record_id))
             .filter(|record_id| !batch_ids.contains(record_id))
             .collect();
-        let mut records = super::manifestv2::record_tree(&db, revision);
-        let mut record_root = head.roots.record_map_root;
+        let cache = self.map_node_cache_for(&db)?;
+        let mut records = super::manifestv2::record_tree(&db, revision).with_cache(cache);
         let mut changes = RecordChanges::default();
         let batches = ordered
             .chunk_by(|left, right| left.record_id == right.record_id)
             .filter_map(|batch| batch.first().map(|first| (first.record_id, batch)));
         let forgotten_only = forgotten_ids.iter().map(|record_id| (*record_id, &[][..]));
-        for (record_id, batch) in batches.chain(forgotten_only) {
+        let mut work: Vec<(
+            super::searchtree::NodeDigest,
+            mneme_core::RecordId,
+            &[&mneme_core::RecordEnvelope],
+        )> = batches
+            .chain(forgotten_only)
+            .map(|(record_id, batch)| (super::manifestv2::record_key(record_id), record_id, batch))
+            .collect();
+        work.sort_by_key(|(key, _, _)| *key);
+        let record_keys: Vec<super::searchtree::NodeDigest> =
+            work.iter().map(|(key, _, _)| *key).collect();
+        let prior_records = records.get_batch(head.roots.record_map_root, &record_keys)?;
+        let mut record_edits = Vec::with_capacity(work.len());
+        for ((key, record_id, batch), prior_entry) in work.into_iter().zip(prior_records) {
             let edit = RecordEdit {
                 record_id,
                 batch,
                 forgotten: &forgotten,
             };
-            record_root = apply_record(&mut records, record_root, &edit, &mut changes)?;
+            if let Some(batch_edit) =
+                plan_record_edit(&records, key, prior_entry, &edit, &mut changes)?
+            {
+                record_edits.push(batch_edit);
+            }
         }
-        let mut nodes = records.finish(record_root)?;
+        let record_root = records.apply_batch(head.roots.record_map_root, &record_edits)?;
+        let record_written = records.finish(record_root)?;
+        let mut staged_cached = records.verified_pending_nodes(&record_written);
+        let mut nodes = record_written;
         let published: std::collections::BTreeSet<mneme_core::ContentDigest> = command
             .publications
             .iter()
             .map(crate::requests::PublicationDraft::desired_digest)
             .collect();
-        let mut blobs = super::manifestv2::blob_tree(&db, revision);
+        let mut blobs = super::manifestv2::blob_tree(&db, revision).with_cache(cache);
         let previously_published = base_publications(&db, head.row.sequence)?;
         let journal = apply_blobs(
             &mut blobs,
@@ -744,17 +771,25 @@ impl super::Workspace {
             &published,
             &previously_published,
         )?;
-        nodes.extend(blobs.finish(journal.root)?);
+        let blob_written = blobs.finish(journal.root)?;
+        staged_cached.extend(blobs.verified_pending_nodes(&blob_written));
+        nodes.extend(blob_written);
+        let roots = crate::catalog::ManifestMapRoots {
+            record_map_root: record_root,
+            blob_map_root: journal.root,
+        };
+        *self.pending_map_nodes.borrow_mut() = Some(super::PendingMapNodes {
+            expected_sequence: head.row.sequence.saturating_add(1),
+            expected_roots: roots,
+            nodes: staged_cached,
+        });
         let loaded = records.nodes_loaded().saturating_add(blobs.nodes_loaded());
         self.count(|trace| trace.map_nodes_loaded = trace.map_nodes_loaded.saturating_add(loaded));
         let mut required = changes.required;
         required.extend(published);
         let sources_added = source_rows(&changes.opened_records)?;
         Ok(CommitPlan {
-            roots: crate::catalog::ManifestMapRoots {
-                record_map_root: record_root,
-                blob_map_root: journal.root,
-            },
+            roots,
             nodes,
             sources_removed: changes.membership.closed.clone(),
             membership: changes.membership,
@@ -774,6 +809,7 @@ impl super::Workspace {
         command: &crate::requests::CommitCommand,
         state: FullState<'_>,
     ) -> crate::error::Result<CommitPlan> {
+        *self.pending_map_nodes.borrow_mut() = None;
         let db = self.ledger()?;
         let revision = state.prior.revision;
         let mut entries: std::collections::BTreeMap<
@@ -886,22 +922,21 @@ struct RecordEdit<'a> {
     forgotten: &'a super::sweep::ForgottenSuppressions,
 }
 
-/// Apply one record's new revisions, the parents they supersede and any
-/// forgotten revisions to the record map.
-fn apply_record(
-    store: &mut super::searchtree::MapTree<'_>,
-    root: super::searchtree::NodeDigest,
+/// Plan one record's map edit from its pre-fetched prior entry, updating
+/// membership and blob reference-count changes.
+fn plan_record_edit(
+    store: &super::searchtree::MapTree<'_>,
+    key: super::searchtree::NodeDigest,
+    prior_entry: Option<super::searchtree::MapEntry>,
     edit: &RecordEdit<'_>,
     changes: &mut RecordChanges,
-) -> crate::error::Result<super::searchtree::NodeDigest> {
+) -> crate::error::Result<Option<super::searchtree::BatchEdit>> {
     let RecordEdit {
         record_id,
         batch,
         forgotten,
     } = *edit;
-    let key = super::manifestv2::record_key(record_id);
-    let prior = store
-        .get(root, &key)?
+    let prior = prior_entry
         .map(|entry| super::manifestv2::RecordMapEntry::from_payload(&entry.payload))
         .transpose()
         .map_err(|reason| store.failure(reason))?;
@@ -910,7 +945,7 @@ fn apply_record(
         .map(|record| record.kind)
         .or(prior.as_ref().map(|entry| entry.kind))
     else {
-        return Ok(root);
+        return Ok(None);
     };
     let before = prior.map(|entry| entry.revisions).unwrap_or_default();
     let mut after = before.clone();
@@ -949,18 +984,20 @@ fn apply_record(
         changes.opened_records.push((*record).clone());
     }
     if after == before {
-        return Ok(root);
+        return Ok(None);
     }
     if after.is_empty() {
         changes.membership.dropped.push(record_id);
-        return store.remove(root, &key).map(|(root, _)| root);
+        return Ok(Some(super::searchtree::BatchEdit::Remove(key)));
     }
     let entry = super::manifestv2::RecordMapEntry {
         record_id,
         kind,
         revisions: after,
     };
-    store.upsert(root, entry.to_map_entry())
+    Ok(Some(super::searchtree::BatchEdit::Upsert(
+        entry.to_map_entry(),
+    )))
 }
 
 /// The blob map after a commit and the required-set changes it journals.
@@ -971,7 +1008,7 @@ struct BlobJournal {
 }
 
 /// Apply reference-count changes and this commit's publications to the blob
-/// map.
+/// map in one sorted batch lookup and one sorted batch tree update.
 ///
 /// The digests touched are those whose count changes, those this commit
 /// publishes, and those the base revision published: only those can hold a
@@ -999,13 +1036,29 @@ fn apply_blobs(
     }
     let is_published: std::collections::BTreeSet<[u8; 32]> =
         published.iter().map(|digest| *digest.as_bytes()).collect();
+    let mut work: Vec<(
+        super::searchtree::NodeDigest,
+        [u8; 32],
+        Option<mneme_core::ContentDigest>,
+    )> = candidates
+        .into_iter()
+        .map(|(bytes, candidate)| (super::manifestv2::blob_key_bytes(&bytes), bytes, candidate))
+        .collect();
+    work.sort_by_key(|(key, _, _)| *key);
+    let blob_keys: Vec<super::searchtree::NodeDigest> =
+        work.iter().map(|(key, _, _)| *key).collect();
+    let prior_blobs = store.get_batch(root, &blob_keys)?;
     let mut journal = BlobJournal {
         root,
         added: std::collections::BTreeSet::new(),
         removed: std::collections::BTreeSet::new(),
     };
-    for (bytes, candidate) in candidates {
-        let prior = lookup_blob(store, journal.root, &bytes)?;
+    let mut blob_edits = Vec::with_capacity(work.len());
+    for ((key, bytes, candidate), prior_entry) in work.into_iter().zip(prior_blobs) {
+        let prior = prior_entry
+            .map(|entry| super::manifestv2::BlobMapEntry::from_payload(&entry.payload))
+            .transpose()
+            .map_err(|reason| store.failure(reason))?;
         let Some(digest) = prior.map(|entry| entry.digest).or(candidate) else {
             continue;
         };
@@ -1018,36 +1071,21 @@ fn apply_blobs(
             ))?;
         let next = super::manifestv2::BlobMapEntry { digest, refs };
         let is_required = refs > 0 || is_published.contains(&bytes);
-        journal.root = match (prior, is_required) {
+        match (prior, is_required) {
             (Some(_), false) => {
                 journal.removed.insert(digest);
-                store
-                    .remove(journal.root, &super::manifestv2::blob_key(&digest))?
-                    .0
+                blob_edits.push(super::searchtree::BatchEdit::Remove(key));
             }
             (None, true) => {
                 journal.added.insert(digest);
-                store.upsert(journal.root, next.to_map_entry())?
+                blob_edits.push(super::searchtree::BatchEdit::Upsert(next.to_map_entry()));
             }
             (Some(entry), true) if entry != next => {
-                store.upsert(journal.root, next.to_map_entry())?
+                blob_edits.push(super::searchtree::BatchEdit::Upsert(next.to_map_entry()));
             }
-            (Some(_), true) | (None, false) => journal.root,
-        };
+            (Some(_), true) | (None, false) => {}
+        }
     }
+    journal.root = store.apply_batch(root, &blob_edits)?;
     Ok(journal)
-}
-
-/// The blob map entry for digest bytes, if any.
-fn lookup_blob(
-    store: &mut super::searchtree::MapTree<'_>,
-    root: super::searchtree::NodeDigest,
-    bytes: &[u8; 32],
-) -> crate::error::Result<Option<super::manifestv2::BlobMapEntry>> {
-    let key = super::manifestv2::blob_key_bytes(bytes);
-    store
-        .get(root, &key)?
-        .map(|entry| super::manifestv2::BlobMapEntry::from_payload(&entry.payload))
-        .transpose()
-        .map_err(|reason| store.failure(reason))
 }
