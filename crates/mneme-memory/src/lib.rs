@@ -42,6 +42,17 @@ pub use beliefs::aumann::{
 pub use beliefs::calculus::{
     FluentEvent, FluentTransitionKind, InertialFluent, clip_inertial_fluents,
 };
+pub use beliefs::calibration::{
+    BRIER_SCALE, CalibratedEvidenceItem, CalibrationLedger, CalibrationOutcome, CalibrationSource,
+    OutcomeTruth, POSITIVE_PREDICTION_THRESHOLD_PPM, PROBABILITY_SCALE, PROBABILITY_SCALE_U128,
+    ProducerCalibration, discount_opinion, project_calibrated_opinion,
+};
+pub use beliefs::lineage::{
+    CollapsedChain, EffectiveSampleSize, LineageEvidenceItem, LineageTraversal,
+    MAX_LINEAGE_TRAVERSAL_NODES, READ_SET_ALT_FIELD, READ_SET_FIELD, ReadSetGraph, ReadSetLineage,
+    ReadSetObservation, compute_effective_sample_size, project_assertion_lineage_opinion,
+    project_lineage_adjusted_opinion,
+};
 pub use beliefs::traits::{
     DeadReason, FunctionalViolation, PREDICATE_TRAIT_PREDICATE, PredicateTrait, QueryLayer,
     SlotDiffEntry, SlotQuery, SlotStatus, parse_predicate_trait_value, predicate_trait_value,
@@ -49,6 +60,10 @@ pub use beliefs::traits::{
 pub use beliefs::voi::{
     AssumptionRole, CandidateExperiment, EpistemicDebtItem, RankedExperiment, compare_rationals,
     compute_epistemic_debt, plan_crucial_experiments,
+};
+pub use beliefs::warrant::{
+    DerivedClaimCandidate, EpistemicPosture, PremiseWarrant, WarrantDecision, WarrantViolation,
+    audit_epistemic_warrant, check_warrant_conservation,
 };
 pub use beliefs::{
     BeliefView, BitemporalChange, BitemporalChangeKind, BitemporalDiff, ConflictGroup,
