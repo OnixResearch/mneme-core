@@ -238,13 +238,58 @@ impl OrchestraContext {
 }
 
 fn extract_facts_from_build(build: &crate::Build) -> Vec<OrchestraFact> {
-    let layered = build.lineage_facts();
-    let mut resolver = crate::lineage::Resolver::over(&layered);
     let mut meter = StepMeter {
         remaining: LINEAGE_RESOLVE_METER_STEPS,
     };
     let mut facts = Vec::new();
 
+    if let Some(col) = &build.columnar {
+        let mut resolver =
+            crate::lineage::Resolver::new(crate::columnar_eval::ColumnarLineageGraph { db: col });
+        let mut pred_names: Vec<(crate::interner::PredId, &str)> = col
+            .interner
+            .predicates_slice()
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (crate::interner::PredId(i as u16), s.as_str()))
+            .collect();
+        pred_names.sort_by_key(|&(_, name)| name);
+        for (pred_id, predicate) in pred_names {
+            let Some(rel) = col.relation(pred_id) else {
+                continue;
+            };
+            for (arity, row) in col.canonical_sorted_rows(pred_id) {
+                let Some(part) = rel.partition(arity) else {
+                    continue;
+                };
+                if !part.is_active_row(row) {
+                    continue;
+                }
+                let Some(terms) = col.interner.decode_tuple(part.tuples.get_slice(row)) else {
+                    continue;
+                };
+                let mut roots = BTreeSet::new();
+                if let Some(cid) = part.row_canonical(row)
+                    && let Some(rec) = col.interner.get_record(cid)
+                {
+                    roots.insert(rec);
+                }
+                if let Ok(closure) = resolver.closure(&(pred_id, arity, row), &mut meter) {
+                    roots.extend(closure.roots.iter().copied());
+                }
+                facts.push(OrchestraFact {
+                    predicate: predicate.to_owned(),
+                    terms,
+                    epistemic: part.row_epistemic(row),
+                    witness_records: roots.into_iter().collect(),
+                });
+            }
+        }
+        return facts;
+    }
+
+    let layered = build.lineage_facts();
+    let mut resolver = crate::lineage::Resolver::over(&layered);
     for (predicate, rows) in &build.facts {
         for (terms, data) in rows {
             if !data.is_active() {

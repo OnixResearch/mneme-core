@@ -430,7 +430,7 @@ fn check_present(
     coverage: &[crate::Coverage],
     context: &ExplainContext<'_>,
 ) -> Option<MissingExplanation> {
-    let data = build.facts.get(predicate)?.get(terms)?;
+    let data = build.get_fact_data_owned(predicate, terms)?;
     if !data.is_active() {
         return None;
     }
@@ -440,7 +440,7 @@ fn check_present(
         .iter()
         .all(|item| item.status == crate::CoverageStatus::Complete);
     let fact_ref = (predicate.to_owned(), terms.to_vec());
-    let (projected, _) = build.justifications.project_derivations_bounded(
+    let (projected, _) = build.justifications().project_derivations_bounded(
         &fact_ref,
         build.context.served_revision,
         &build.context.scope,
@@ -456,10 +456,12 @@ fn check_present(
             .cancellation
             .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
     });
-    let facts = build.lineage_facts();
-    let (present_supports, is_unresolved) = match crate::lineage::FactResolver::over(&facts)
-        .resolved_supports((predicate, terms), present_supports.clone(), &mut meter)
-    {
+    let (present_supports, is_unresolved) = match build.resolve_supports_for_fact(
+        predicate,
+        terms,
+        present_supports.clone(),
+        &mut meter,
+    ) {
         Ok(resolved) => (resolved, false),
         Err(_) => (present_supports, true),
     };
@@ -1085,12 +1087,7 @@ fn check_ground_positive(
 ) -> GroundCheck {
     let terms = resolved_terms(atom, binding);
     assert_eq!(terms.len(), atom.terms.len());
-    let is_present = state
-        .build
-        .facts
-        .get(&atom.predicate)
-        .and_then(|rows| rows.get(&terms))
-        .is_some_and(crate::FactData::is_active);
+    let is_present = state.build.is_active_fact(&atom.predicate, &terms);
     if is_present {
         return GroundCheck::Satisfied;
     }
@@ -1137,9 +1134,7 @@ fn check_ground_negative(
     let is_strict = state.build.negation_semantics == crate::NegationSemantics::Strict;
     let Some(data) = state
         .build
-        .facts
-        .get(&atom.predicate)
-        .and_then(|rows| rows.get(&terms))
+        .get_fact_data_owned(&atom.predicate, &terms)
         .filter(|data| {
             data.is_active()
                 && if is_strict {
@@ -1152,7 +1147,7 @@ fn check_ground_negative(
         return GroundCheck::Satisfied;
     };
     let fact_ref = (atom.predicate.clone(), terms.clone());
-    let (projected, _) = state.build.justifications.project_derivations_bounded(
+    let (projected, _) = state.build.justifications().project_derivations_bounded(
         &fact_ref,
         state.build.context.served_revision,
         &state.build.context.scope,
@@ -1163,14 +1158,14 @@ fn check_ground_negative(
     } else {
         projected
     };
-    let facts = state.build.lineage_facts();
     let mut meter = crate::lineage::ReadMeter::new(&state.build.limits, || {
         state
             .cancellation
             .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
     });
-    let resolved = crate::lineage::FactResolver::over(&facts).resolved_supports(
-        (&atom.predicate, &terms),
+    let resolved = state.build.resolve_supports_for_fact(
+        &atom.predicate,
+        &terms,
         blocker_supports.clone(),
         &mut meter,
     );
@@ -1343,10 +1338,7 @@ fn existential_candidate_score(
     binding: &Binding,
     body_idx: usize,
 ) -> (usize, usize, usize, usize) {
-    let extent = build
-        .facts
-        .get(&atom.predicate)
-        .map_or(0, |rows| rows.len());
+    let extent = build.row_count(&atom.predicate);
     let unbound = atom
         .terms
         .iter()
@@ -1378,6 +1370,34 @@ fn collect_matching_bindings(
     atom: &crate::Atom,
     binding: &Binding,
 ) -> Vec<Binding> {
+    if let Some(col) = &state.build.columnar {
+        let Some((pred_id, rel)) = col.relation_by_name(&atom.predicate) else {
+            return Vec::new();
+        };
+        let mut matches = Vec::new();
+        for (arity, row) in col.canonical_sorted_rows(pred_id) {
+            if !state.charge(1) {
+                break;
+            }
+            if arity != atom.terms.len() {
+                continue;
+            }
+            let Some(part) = rel.partition(arity) else {
+                continue;
+            };
+            if !part.is_active_row(row) {
+                continue;
+            }
+            let Some(terms) = col.interner.decode_tuple(part.tuples.get_slice(row)) else {
+                continue;
+            };
+            let data = col.decode_fact_data(part, row);
+            if let Some(extended) = unify_atom(atom, &terms, binding, &data) {
+                matches.push(extended);
+            }
+        }
+        return matches;
+    }
     let Some(rows) = state.build.facts.get(&atom.predicate) else {
         return Vec::new();
     };
