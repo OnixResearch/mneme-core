@@ -785,6 +785,14 @@ impl super::Workspace {
                 &participant,
             );
         }
+        if participant.storage_role == DATALOG_STANDING_STORAGE_ROLE {
+            return self.purge_and_audit_datalog_standing_store(
+                operation_id,
+                location_id,
+                locator,
+                &participant,
+            );
+        }
         if !matches!(
             participant.storage_role.as_str(),
             "document-keyed-files" | "document-session-files"
@@ -1068,11 +1076,8 @@ impl super::Workspace {
                 Some("participant-inventory-bound-exceeded"),
             );
         };
-        let is_purged = self.purge_stale_lexical_index_artifacts(
-            locator,
-            &registered_hashes,
-            &targeted_files,
-        )?;
+        let is_purged =
+            self.purge_stale_lexical_index_artifacts(locator, &registered_hashes, &targeted_files)?;
         let audit_result = if is_purged {
             audit_lexical_index_participant(
                 &self.root,
@@ -1244,6 +1249,159 @@ impl super::Workspace {
         for dir_path in to_remove_dirs {
             let _ = std::fs::remove_dir(&dir_path);
         }
+        Ok(is_complete)
+    }
+
+    fn purge_and_audit_datalog_standing_store(
+        &self,
+        operation_id: &str,
+        location_id: &str,
+        locator: &str,
+        participant: &crate::lifecycle::RetentionParticipant,
+    ) -> crate::error::Result<()> {
+        if parse_datalog_standing_participant_hash(&participant.name).is_none() {
+            return self.record_location_state(
+                operation_id,
+                location_id,
+                crate::lifecycle::RetentionLocationState::Unavailable,
+                Some("unverified-location-kind"),
+            );
+        }
+        let _sweep = match self.exclusive_sweep_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return self.record_location_state(
+                    operation_id,
+                    location_id,
+                    crate::lifecycle::RetentionLocationState::Unavailable,
+                    Some("participant-purge-lock-unavailable"),
+                );
+            }
+        };
+        let participants = self.retention_participants()?;
+        let current_generation = self.eligibility_generation()?;
+        let mut any_current = false;
+        for candidate in &participants {
+            if candidate.storage_role != DATALOG_STANDING_STORAGE_ROLE
+                || candidate.inventory_locator != locator
+            {
+                continue;
+            }
+            if parse_datalog_standing_participant_hash(&candidate.name).is_some()
+                && self
+                    .projection(&candidate.name)?
+                    .is_some_and(|proj| proj.eligibility_generation == current_generation)
+            {
+                any_current = true;
+            }
+        }
+        let Some(targeted_files) = self.targeted_participant_locators(operation_id)? else {
+            return self.record_location_state(
+                operation_id,
+                location_id,
+                crate::lifecycle::RetentionLocationState::Unavailable,
+                Some("participant-inventory-bound-exceeded"),
+            );
+        };
+        let is_purged =
+            self.purge_stale_datalog_standing_artifacts(locator, any_current, &targeted_files)?;
+        let audit_result = if is_purged {
+            audit_datalog_standing_participant(
+                &self.root,
+                locator,
+                &participants,
+                any_current,
+                &targeted_files,
+            )
+        } else {
+            Err("participant-inventory-incomplete")
+        };
+        let (state, detail) = match audit_result {
+            Ok(()) => (crate::lifecycle::RetentionLocationState::Purged, None),
+            Err(detail) => (
+                crate::lifecycle::RetentionLocationState::Unavailable,
+                Some(detail),
+            ),
+        };
+        self.record_location_state(operation_id, location_id, state, detail)
+    }
+
+    fn purge_stale_datalog_standing_artifacts(
+        &self,
+        locator: &str,
+        any_current: bool,
+        targeted_files: &std::collections::BTreeSet<String>,
+    ) -> crate::error::Result<bool> {
+        let Ok(relative) = crate::payload::validate_relative_path(locator) else {
+            return Ok(false);
+        };
+        let Ok(canonical_root) = self.root.canonicalize() else {
+            return Ok(false);
+        };
+        let Ok(Some(base)) = safe_inventory_directory(&canonical_root, &relative) else {
+            return Ok(true);
+        };
+        let base_str = locator.trim_end_matches('/');
+        let Ok(entries) = std::fs::read_dir(&base) else {
+            return Ok(false);
+        };
+        let mut to_purge = Vec::new();
+        let mut visited = 0_usize;
+        for entry in entries {
+            visited = visited.saturating_add(1);
+            if visited > MAX_PARTICIPANT_INVENTORY_ENTRIES {
+                return Ok(false);
+            }
+            let Ok(entry) = entry else {
+                return Ok(false);
+            };
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let rel_path = format!("{base_str}/{name}");
+            if is_datalog_standing_artifact(&name)
+                && (!any_current || targeted_files.contains(&rel_path))
+            {
+                to_purge.push(rel_path);
+            }
+        }
+        let mut is_complete = true;
+        for rel_path in to_purge {
+            crate::injectors::check(
+                self.faults.as_ref(),
+                crate::injectors::FaultPoint::BeforeRetentionPurge,
+            )?;
+            let mut guard = match crate::payload::quarantine_workspace_file(&self.root, &rel_path) {
+                Ok(guard) => guard,
+                Err(crate::error::Failure::InjectedFault(point)) => {
+                    return Err(crate::error::Failure::InjectedFault(point));
+                }
+                Err(_) => {
+                    is_complete = false;
+                    continue;
+                }
+            };
+            let decision = match participant_file_decision(&guard, None) {
+                Ok(decision) => decision,
+                Err(crate::error::Failure::InjectedFault(point)) => {
+                    return Err(crate::error::Failure::InjectedFault(point));
+                }
+                Err(_) => {
+                    drop(guard);
+                    is_complete = false;
+                    continue;
+                }
+            };
+            match self.purge_decided_working(&mut guard, decision) {
+                Ok((_, state, _)) if state.is_terminal() => {}
+                Ok(_) => is_complete = false,
+                Err(crate::error::Failure::InjectedFault(point)) => {
+                    return Err(crate::error::Failure::InjectedFault(point));
+                }
+                Err(_) => is_complete = false,
+            }
+        }
+        let _ = std::fs::remove_dir(&base);
         Ok(is_complete)
     }
 
@@ -2128,8 +2286,10 @@ const MAX_PARTICIPANT_INVENTORY_ENTRIES: usize = 100_000;
 const MAX_PARTICIPANT_INVENTORY_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_VECTOR_SHARD_INVENTORY_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_LEXICAL_INDEX_INVENTORY_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_DATALOG_STANDING_INVENTORY_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const VECTOR_SHARD_STORAGE_ROLE: &str = "vector-shard-projection";
 const LEXICAL_INDEX_STORAGE_ROLE: &str = "lexical-recall-index-projection";
+const DATALOG_STANDING_STORAGE_ROLE: &str = "datalog-standing-view-projection";
 const VECTOR_SHARD_HASH_HEX_LEN: usize = 64;
 
 struct ParticipantAuditRequest<'a> {
@@ -2618,13 +2778,86 @@ fn parse_lexical_index_participant_hash(name: &str) -> Option<&str> {
     is_lower_hex_hash(hash).then_some(hash)
 }
 
+fn parse_datalog_standing_participant_hash(name: &str) -> Option<&str> {
+    let hash = name.strip_prefix("datalog-standing:")?;
+    is_lower_hex_hash(hash).then_some(hash)
+}
+
+fn is_datalog_standing_artifact(name: &str) -> bool {
+    if let Some(stem) = name.strip_suffix(".dsv") {
+        if is_lower_hex_hash(stem) {
+            return true;
+        }
+        return stem.starts_with(".tmp-");
+    }
+    false
+}
+
+fn audit_datalog_standing_participant(
+    workspace_root: &std::path::Path,
+    locator: &str,
+    participants: &[crate::lifecycle::RetentionParticipant],
+    any_current: bool,
+    targeted_files: &std::collections::BTreeSet<String>,
+) -> std::result::Result<(), &'static str> {
+    let relative = crate::payload::validate_relative_path(locator)
+        .map_err(|_| "participant-inventory-incomplete")?;
+    let canonical_root = workspace_root
+        .canonicalize()
+        .map_err(|_| "participant-inventory-incomplete")?;
+    let parent_relative = relative
+        .parent()
+        .ok_or("participant-inventory-incomplete")?;
+    let Some(parent) = safe_inventory_directory(&canonical_root, parent_relative)? else {
+        return Ok(());
+    };
+    let mut visited = 0_usize;
+    audit_registered_participant_siblings(&parent, parent_relative, participants, &mut visited)?;
+    let Some(base) = safe_inventory_directory(&canonical_root, &relative)? else {
+        return Ok(());
+    };
+    let base_str = locator.trim_end_matches('/');
+    let mut has_stale_or_targeted_remains = false;
+    for entry in std::fs::read_dir(&base).map_err(|_| "participant-inventory-incomplete")? {
+        charge_participant_entry(&mut visited)?;
+        let entry = entry.map_err(|_| "participant-inventory-incomplete")?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "participant-inventory-incomplete")?;
+        if !is_datalog_standing_artifact(&name) || name.starts_with('.') {
+            return Err("participant-inventory-incomplete");
+        }
+        let metadata = std::fs::symlink_metadata(entry.path())
+            .map_err(|_| "participant-inventory-incomplete")?;
+        if metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || metadata.len() > MAX_DATALOG_STANDING_INVENTORY_FILE_BYTES
+        {
+            return Err("participant-inventory-incomplete");
+        }
+        std::fs::File::open(entry.path()).map_err(|_| "participant-inventory-incomplete")?;
+        let rel_path = format!("{base_str}/{name}");
+        if !any_current || targeted_files.contains(&rel_path) {
+            has_stale_or_targeted_remains = true;
+        }
+    }
+    if has_stale_or_targeted_remains {
+        return Err("participant-files-remain");
+    }
+    Ok(())
+}
+
 fn is_lexical_index_root_artifact(name: &str) -> bool {
     matches!(name, "meta.bin" | "tombstone.bin")
         || (name.starts_with('.') && name.contains(".tmp."))
 }
 
 fn is_lexical_segment_artifact(name: &str) -> bool {
-    if let Some(stem) = name.strip_prefix("seg-").and_then(|s| s.strip_suffix(".bin")) {
+    if let Some(stem) = name
+        .strip_prefix("seg-")
+        .and_then(|s| s.strip_suffix(".bin"))
+    {
         return !stem.is_empty() && stem.bytes().all(|byte| byte.is_ascii_digit());
     }
     name.starts_with('.') && name.contains(".tmp.")

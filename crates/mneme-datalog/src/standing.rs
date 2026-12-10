@@ -25,6 +25,16 @@ use crate::relation::{
 
 /// Subdirectory under `<workspace_root>` storing standing-view checkpoints.
 pub const STANDING_VIEW_DIR: &str = "indexes/datalog-standing";
+/// Storage role registered with `mneme-store` / `mneme-retention` for physical forget cleanup.
+pub const STANDING_VIEW_STORAGE_ROLE: &str = "datalog-standing-view-projection";
+
+/// Canonical retention-participant / projection name for one scope's standing-view checkpoints.
+pub fn standing_projection_name(scope: &mneme_core::ScopeId) -> String {
+    let hash = blake3::hash(scope.to_string().as_bytes())
+        .to_hex()
+        .to_string();
+    format!("datalog-standing:{hash}")
+}
 
 /// Reserved `rules_digest` marker for compiled base-extent checkpoints.
 pub const BASE_EXTENTS_RULES_DIGEST: &str = "base-extents-v1";
@@ -318,6 +328,40 @@ impl PersistentStandingStore {
             )));
         }
         Ok(final_path)
+    }
+
+    /// Persist `db` under `key` and register both the retention participant and
+    /// projection fence with `workspace` so `forget` physically purges stale
+    /// standing checkpoints and reports `physical_cleanup_complete = true`.
+    pub fn save_checkpoint_to_workspace(
+        &self,
+        workspace: &mut mneme_store::Workspace,
+        key: &StandingCheckpointKey,
+        db: &ColumnarDatabase,
+    ) -> Result<std::path::PathBuf, crate::Error> {
+        let projection_name = standing_projection_name(&key.scope);
+        workspace.register_retention_participant(mneme_store::RetentionParticipant {
+            name: projection_name.clone(),
+            storage_role: STANDING_VIEW_STORAGE_ROLE.to_owned(),
+            supports_invalidation: true,
+            supports_purge: true,
+            checks_generation: true,
+            inventory_locator: STANDING_VIEW_DIR.to_owned(),
+        })?;
+        let path = self.save_checkpoint(key, db)?;
+        if let Err(err) = workspace.register_projection(mneme_store::ProjectionRegistration {
+            name: projection_name,
+            revision: key.revision_id,
+            eligibility_generation: key.eligibility_generation,
+            schema_version: u32::try_from(key.schema_version).unwrap_or(u32::MAX),
+            rule_version: key.rules_digest.clone(),
+            index_version: format!("datalog-standing-v{FORMAT_VERSION}"),
+            scope: key.scope.to_string(),
+        }) {
+            let _ = std::fs::remove_file(&path);
+            return Err(err.into());
+        }
+        Ok(path)
     }
 
     /// Load and verify an exact checkpoint for `key`, after checking visibility and purging stale generations.
