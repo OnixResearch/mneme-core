@@ -992,6 +992,10 @@ fn overall_status(
 /// Registration already refuses a mismatch; re-deriving it here keeps the
 /// completeness answer of a build truthful even if a program were built by
 /// another path.
+pub(crate) fn declarations_match_crate(bundle: &crate::RuleBundle) -> bool {
+    declarations_match(bundle)
+}
+
 fn declarations_match(bundle: &crate::RuleBundle) -> bool {
     bundle.base_predicates.iter().all(|(predicate, arity)| {
         super::rules::canonical_arity(predicate).is_none_or(|expected| expected == *arity)
@@ -4134,6 +4138,15 @@ fn is_literal_coverage_complete(
 }
 
 /// The coverage a derived head may claim from its rules and their inputs.
+pub(crate) fn head_coverage_from_crate(
+    bundle: &crate::RuleBundle,
+    coverage: &std::collections::BTreeMap<String, crate::CoverageStatus>,
+    budget_status: crate::ExecutionStatus,
+    predicate: &str,
+) -> crate::CoverageStatus {
+    head_coverage_from(bundle, coverage, budget_status, predicate)
+}
+
 fn head_coverage_from(
     bundle: &crate::RuleBundle,
     coverage: &std::collections::BTreeMap<String, crate::CoverageStatus>,

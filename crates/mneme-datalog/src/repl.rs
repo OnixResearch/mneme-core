@@ -213,6 +213,9 @@ impl ReplSession {
             arities: program.arities.clone(),
             bundle: program.bundle.clone(),
             vault_barriers: Vec::new(),
+            columnar: None,
+            lazy_justifications: std::sync::Arc::new(std::sync::OnceLock::new()),
+            demand: None,
         };
         let total_work = base.work;
         debug_assert!(total_work <= request.limits.max_total_work);
@@ -856,6 +859,9 @@ impl ReplSession {
             arities: candidate_program.arities.clone(),
             bundle: candidate_program.bundle.clone(),
             vault_barriers: Vec::new(),
+            columnar: None,
+            lazy_justifications: std::sync::Arc::new(std::sync::OnceLock::new()),
+            demand: None,
         };
         self.program = candidate_program;
         self.build_step_summary(
@@ -909,6 +915,9 @@ impl ReplSession {
             arities: candidate_program.arities.clone(),
             bundle: candidate_program.bundle.clone(),
             vault_barriers: Vec::new(),
+            columnar: None,
+            lazy_justifications: std::sync::Arc::new(std::sync::OnceLock::new()),
+            demand: None,
         };
         self.program = candidate_program;
 
@@ -1071,6 +1080,9 @@ impl ReplSession {
             arities: candidate_program.arities.clone(),
             bundle: candidate_program.bundle.clone(),
             vault_barriers: Vec::new(),
+            columnar: None,
+            lazy_justifications: std::sync::Arc::new(std::sync::OnceLock::new()),
+            demand: None,
         };
         self.program = candidate_program;
         self.build_step_summary(
@@ -1395,6 +1407,9 @@ impl ReplSession {
             arities: self.program.arities.clone(),
             bundle: self.program.bundle.clone(),
             vault_barriers: Vec::new(),
+            columnar: None,
+            lazy_justifications: std::sync::Arc::new(std::sync::OnceLock::new()),
+            demand: None,
         };
         self.build_step_summary(
             next_context,
@@ -1548,6 +1563,9 @@ impl ReplSession {
             arities: self.program.arities.clone(),
             bundle: self.program.bundle.clone(),
             vault_barriers: Vec::new(),
+            columnar: None,
+            lazy_justifications: std::sync::Arc::new(std::sync::OnceLock::new()),
+            demand: None,
         };
 
         let rule_count = u32::try_from(self.build.bundle.rules.len())

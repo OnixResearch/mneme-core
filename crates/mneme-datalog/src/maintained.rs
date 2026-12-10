@@ -403,16 +403,8 @@ impl Evaluated {
     }
 
     fn rows(&self) -> Result<u64, crate::Error> {
-        self.view()
-            .0
-            .facts
-            .values()
-            .try_fold(0_u64, |rows, relation| {
-                let count = u64::try_from(relation.len()).map_err(|_| {
-                    crate::Error::LimitExceeded("relation row count overflow".to_owned())
-                })?;
-                Ok(rows.saturating_add(count))
-            })
+        u64::try_from(self.view().0.total_row_count())
+            .map_err(|_| crate::Error::LimitExceeded("relation row count overflow".to_owned()))
     }
 
     /// Work the evaluation charged from scratch.
@@ -730,16 +722,7 @@ enum BringForwardResult {
 fn active_tuples_in(evaluated: &Evaluated, predicate: &str) -> Vec<Vec<mneme_core::Value>> {
     match evaluated {
         Evaluated::Session(session) => session.active_relation_tuples(predicate),
-        Evaluated::Build(build) => build
-            .facts
-            .get(predicate)
-            .map(|rows| {
-                rows.iter()
-                    .filter(|(_, data)| data.is_active())
-                    .map(|(terms, _)| terms.clone())
-                    .collect()
-            })
-            .unwrap_or_default(),
+        Evaluated::Build(build) => build.active_tuples(predicate),
     }
 }
 

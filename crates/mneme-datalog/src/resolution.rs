@@ -328,11 +328,13 @@ fn value_as_record_id(value: &mneme_core::Value) -> Option<mneme_core::RecordId>
     mneme_core::RecordId::from_value(value, &mneme_core::Path::root()).ok()
 }
 
-fn base_facts_view(build: &crate::Build) -> &crate::lineage::FactMap {
-    if build.original_base_facts.is_empty() {
-        &build.facts
+fn base_facts_view(build: &crate::Build) -> std::borrow::Cow<'_, crate::lineage::FactMap> {
+    if !build.original_base_facts.is_empty() {
+        std::borrow::Cow::Borrowed(&build.original_base_facts)
+    } else if let Some(col) = &build.columnar {
+        std::borrow::Cow::Owned(col.to_fact_map())
     } else {
-        &build.original_base_facts
+        std::borrow::Cow::Borrowed(&build.facts)
     }
 }
 
@@ -403,7 +405,8 @@ pub(crate) fn resolve_entity_in_build(
         raw_members.iter().filter_map(value_as_record_id).collect();
     members.insert(entity);
 
-    let meta = entity_metadata_map(base_facts_view(build));
+    let base_facts = base_facts_view(build);
+    let meta = entity_metadata_map(&base_facts);
     let mut member_details = Vec::with_capacity(members.len());
     for &member_id in &members {
         let (entity_type, label) = meta.get(&member_id).cloned().unwrap_or((None, None));
@@ -466,11 +469,11 @@ pub(crate) fn entity_neighborhood_in_build(
         };
     }
     let base_facts = base_facts_view(build);
-    let relations = collect_relation_neighborhood(build, base_facts, &resolution, stratum);
+    let relations = collect_relation_neighborhood(build, &base_facts, &resolution, stratum);
     let assertions =
-        collect_column_neighborhood(build, base_facts, "assertion", 0, &resolution, stratum);
+        collect_column_neighborhood(build, &base_facts, "assertion", 0, &resolution, stratum);
     let documents =
-        collect_column_neighborhood(build, base_facts, "document", 1, &resolution, stratum);
+        collect_column_neighborhood(build, &base_facts, "document", 1, &resolution, stratum);
     let derived = collect_derived_neighborhood(build, &resolution, stratum);
 
     EntityNeighborhood {
@@ -617,7 +620,12 @@ fn collect_derived_neighborhood(
     resolution: &EntityResolution,
     stratum: crate::EpistemicStatus,
 ) -> Vec<NeighborhoodFact> {
-    let layered = build.lineage_facts();
+    let owned_map = build.columnar.as_ref().map(|col| col.to_fact_map());
+    let visible_facts = owned_map.as_ref().unwrap_or(&build.facts);
+    let layered = crate::lineage::Layered {
+        visible: visible_facts,
+        hidden: &build.hidden_facts,
+    };
     let mut resolver = crate::lineage::Resolver::over(&layered);
     let unbounded = crate::Limits {
         max_work: u64::MAX,
@@ -630,7 +638,7 @@ fn collect_derived_neighborhood(
     let canonical_val = resolution.canonical_id.to_value();
     let mut out = Vec::new();
 
-    for (predicate, rows) in &build.facts {
+    for (predicate, rows) in visible_facts {
         if build.bundle.base_predicates.contains_key(predicate)
             || predicate == crate::UNION_HEAD_PREDICATE
             || predicate == SAME_ENTITY_PREDICATE

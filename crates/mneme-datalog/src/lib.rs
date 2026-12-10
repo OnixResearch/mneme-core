@@ -92,11 +92,16 @@ pub mod causality;
 pub mod dualgraph;
 pub mod egraph;
 pub mod envelopes;
+pub mod interner;
 pub mod justification;
+pub mod magic;
 pub mod maintained;
 pub mod orchestra;
+pub mod provenance_arena;
+pub mod relation;
 pub mod repl;
 pub mod resolution;
+pub mod standing;
 pub mod temporal;
 pub mod watch;
 pub mod zset;
@@ -145,13 +150,19 @@ pub use envelopes::{
     RegimeOp, RegimePredicate, RegimeStatus, RegimeValue, ValidityEnvelope, ViolatedPredicate,
     cmp_scaled_decimal, evaluate_envelope, evaluate_view_envelopes, extract_world_state_from_view,
 };
+pub use interner::{InternError, SymbolTable, ValueId};
 pub use justification::{
     DEFAULT_MAX_JUSTIFICATION_NODES, FactRef, Hypergraph, Node, NodeId, NodeOrigin, PremiseEdge,
 };
+pub use magic::DemandQuery;
 pub use resolution::{
     ALIAS_OF_RELATION, ALIAS_PREDICATE, AliasEquivalencePolicy, EntityNeighborhood,
     EntityResolution, NeighborhoodFact, ResolvedEntityMember, SAME_ENTITY_PREDICATE,
     entity_resolution_bundle, entity_resolution_rules,
+};
+pub use standing::{
+    BASE_EXTENTS_RULES_DIGEST, LoadedStandingView, PersistentLoadMode, PersistentStandingStore,
+    STANDING_VIEW_DIR, StandingCheckpointKey,
 };
 pub type JustificationGraph = justification::Hypergraph;
 pub type JustificationNode = justification::Node;
@@ -813,6 +824,12 @@ pub struct Build {
     pub(crate) arities: std::collections::BTreeMap<String, usize>,
     pub(crate) bundle: RuleBundle,
     pub(crate) vault_barriers: Vec<VaultBarrier>,
+    /// Compact columnar backing when evaluated by the interned columnar engine.
+    pub(crate) columnar: Option<std::sync::Arc<relation::ColumnarDatabase>>,
+    /// Lazily materialized justification hypergraph for columnar builds.
+    pub(crate) lazy_justifications: std::sync::Arc<std::sync::OnceLock<JustificationGraph>>,
+    /// Demand filter when this build was restricted via magic-sets evaluation.
+    pub(crate) demand: Option<magic::DemandQuery>,
 }
 
 impl Build {
@@ -858,7 +875,161 @@ impl Build {
 
     /// Bounded content-addressed justification hypergraph for derived and base facts.
     pub fn justifications(&self) -> &JustificationGraph {
+        if let Some(col) = &self.columnar
+            && self.justifications.is_empty()
+        {
+            return self.lazy_justifications.get_or_init(|| {
+                col.build_justification_graph(justification::DEFAULT_MAX_JUSTIFICATION_NODES)
+            });
+        }
         &self.justifications
+    }
+
+    /// Borrow the underlying columnar interned database when this build used
+    /// the columnar engine.
+    pub fn columnar_database(&self) -> Option<&relation::ColumnarDatabase> {
+        self.columnar.as_deref()
+    }
+
+    /// Demand filter attached to this build if it was evaluated with magic-sets demand.
+    pub fn demand(&self) -> Option<&magic::DemandQuery> {
+        self.demand.as_ref()
+    }
+
+    /// Total number of materialized rows across all relations in this build.
+    #[allow(unknown_lints, usize_in_public_api)]
+    pub fn total_row_count(&self) -> usize {
+        if let Some(col) = &self.columnar {
+            col.total_row_count()
+        } else {
+            self.facts
+                .values()
+                .map(std::collections::BTreeMap::len)
+                .sum()
+        }
+    }
+
+    /// Stream every active row of `predicate` in canonical `Value` order without
+    /// materializing a `Vec<QueryRow>` in memory.
+    pub fn for_each_row<F>(&self, predicate: &str, mut f: F)
+    where
+        F: FnMut(&[mneme_core::Value], EpistemicStatus) -> std::ops::ControlFlow<()>,
+    {
+        if let Some(col) = &self.columnar {
+            let Some((pred_id, rel)) = col.relation_by_name(predicate) else {
+                return;
+            };
+            for (arity, row) in col.canonical_sorted_rows(pred_id) {
+                let Some(part) = rel.partition(arity) else {
+                    continue;
+                };
+                if !part.is_active_row(row) {
+                    continue;
+                }
+                if let Some(terms) = col.interner.decode_tuple(part.tuples.get_slice(row))
+                    && f(&terms, part.row_epistemic(row)).is_break()
+                {
+                    return;
+                }
+            }
+            return;
+        }
+        let Some(rows) = self.facts.get(predicate) else {
+            return;
+        };
+        for (terms, data) in rows {
+            if data.is_active() && f(terms, data.epistemic).is_break() {
+                return;
+            }
+        }
+    }
+
+    /// Zero-allocation streaming iteration over interned `[ValueId]` rows of `predicate`
+    /// when backed by [`relation::ColumnarDatabase`].
+    pub fn for_each_interned_row<F>(&self, predicate: &str, mut f: F) -> bool
+    where
+        F: FnMut(&[ValueId], EpistemicStatus) -> std::ops::ControlFlow<()>,
+    {
+        let Some(col) = &self.columnar else {
+            return false;
+        };
+        let Some((_, rel)) = col.relation_by_name(predicate) else {
+            return true;
+        };
+        for (_, part) in rel.partitions() {
+            for r in 0..part.len() {
+                let row = relation::RowId(r as u32);
+                if part.is_active_row(row)
+                    && f(part.tuples.get_slice(row), part.row_epistemic(row)).is_break()
+                {
+                    return true;
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn is_active_fact(&self, predicate: &str, terms: &[mneme_core::Value]) -> bool {
+        if let Some(col) = &self.columnar {
+            let Some((_, rel)) = col.relation_by_name(predicate) else {
+                return false;
+            };
+            let Some(part) = rel.partition(terms.len()) else {
+                return false;
+            };
+            let Some(ids) = col.interner.lookup_tuple(terms) else {
+                return false;
+            };
+            return part.lookup(&ids).is_some_and(|row| part.is_active_row(row));
+        }
+        self.facts
+            .get(predicate)
+            .and_then(|rows| rows.get(terms))
+            .is_some_and(FactData::is_active)
+    }
+
+    pub(crate) fn get_fact_data_owned(
+        &self,
+        predicate: &str,
+        terms: &[mneme_core::Value],
+    ) -> Option<FactData> {
+        if let Some(col) = &self.columnar {
+            return col.get_fact_data(predicate, terms);
+        }
+        self.facts
+            .get(predicate)
+            .and_then(|rows| rows.get(terms))
+            .cloned()
+    }
+
+    pub(crate) fn active_tuples(&self, predicate: &str) -> Vec<Vec<mneme_core::Value>> {
+        let mut out = Vec::new();
+        self.for_each_row(predicate, |terms, _| {
+            out.push(terms.to_vec());
+            std::ops::ControlFlow::Continue(())
+        });
+        out
+    }
+
+    pub(crate) fn resolve_supports_for_fact<M: lineage::Meter>(
+        &self,
+        predicate: &str,
+        terms: &[mneme_core::Value],
+        supports: Vec<Derivation>,
+        meter: &mut M,
+    ) -> Result<Vec<Derivation>, lineage::Exhausted> {
+        if let Some(col) = &self.columnar {
+            let row = QueryRow {
+                values: terms.to_vec(),
+                supports,
+                support_truncated: false,
+                epistemic: EpistemicStatus::Accepted,
+            };
+            let mut resolved = columnar_eval::resolved_query_rows_columnar(col, vec![row], meter)?;
+            return Ok(resolved.pop().map(|r| r.supports).unwrap_or_default());
+        }
+        let facts = self.lineage_facts();
+        lineage::FactResolver::over(&facts).resolved_supports((predicate, terms), supports, meter)
     }
 
     /// Every row provenance may read: the served rows over those `at` hid.
@@ -914,6 +1085,9 @@ impl Build {
     /// Number of materialized rows in one predicate.
     #[allow(unknown_lints, usize_in_public_api)] // row counts mirror collection lengths
     pub fn row_count(&self, predicate: &str) -> usize {
+        if let Some(col) = &self.columnar {
+            return col.row_count(predicate);
+        }
         self.facts
             .get(predicate)
             .map_or(0, std::collections::BTreeMap::len)
@@ -944,6 +1118,9 @@ impl Build {
         predicate: &str,
         terms: &[mneme_core::Value],
     ) -> Option<&FactValidity> {
+        if let Some(col) = &self.columnar {
+            return col.fact_validity(predicate, terms);
+        }
         self.facts
             .get(predicate)
             .and_then(|rows| rows.get(terms))
@@ -1233,6 +1410,10 @@ struct BuildInvocation {
     start: std::time::Instant,
     /// Evaluation configuration (temporal interval bounds, negation semantics, and WFS mode).
     config: EvaluationConfig,
+    /// Optional demand filter for magic-sets evaluation.
+    demand: Option<magic::DemandQuery>,
+    /// Force legacy `BTreeMap<FactKey, FactData>` evaluation (differential oracle).
+    force_legacy: bool,
 }
 
 /// The query cache identity.
@@ -1252,6 +1433,7 @@ struct QueryCacheKey {
     allow_stale: bool,
 }
 
+mod columnar_eval;
 mod engine;
 mod freejoin;
 mod ivm;
@@ -1297,7 +1479,7 @@ fn config_build_id(mut build_id: String, config: EvaluationConfig) -> String {
     build_id
 }
 
-/// The public build assembled from one evaluation's facts.
+/// The public build assembled from one legacy evaluation's facts.
 fn assembled_build(
     request: &BuildRequest,
     program: RuleProgram,
@@ -1327,6 +1509,42 @@ fn assembled_build(
         arities: program.arities,
         bundle: program.bundle,
         vault_barriers,
+        columnar: None,
+        lazy_justifications: std::sync::Arc::new(std::sync::OnceLock::new()),
+        demand: None,
+    }
+}
+
+/// The public build assembled from one columnar interned evaluation.
+fn assembled_columnar_build(
+    request: &BuildRequest,
+    program: RuleProgram,
+    context: BuildContext,
+    evaluated: columnar_eval::ColumnarBuildResult,
+    vault_barriers: Vec<VaultBarrier>,
+    demand: Option<magic::DemandQuery>,
+) -> Build {
+    Build {
+        context,
+        status: evaluated.status,
+        coverage: evaluated.coverage,
+        limits: request.limits.clone(),
+        work: evaluated.work,
+        support_truncated: evaluated.support_truncated,
+        limit_reached: evaluated.limit_reached,
+        declaration_valid: evaluated.declaration_valid,
+        facts: std::collections::BTreeMap::new(),
+        original_base_facts: lineage::FactMap::new(),
+        hidden_facts: lineage::FactMap::new(),
+        justifications: JustificationGraph::default(),
+        negation_semantics: evaluated.negation_semantics,
+        eclasses: egraph::EClassTable::new(),
+        arities: program.arities,
+        bundle: program.bundle,
+        vault_barriers,
+        columnar: Some(std::sync::Arc::new(evaluated.db)),
+        lazy_justifications: std::sync::Arc::new(std::sync::OnceLock::new()),
+        demand,
     }
 }
 
@@ -1387,8 +1605,52 @@ impl<'w> Service<'w> {
         request: BuildRequest,
         config: EvaluationConfig,
     ) -> Result<Build, Error> {
-        // The clock starts before the snapshot and history are read, so the
-        // wall-clock bound covers loading as well as evaluation.
+        self.build_internal(request, config, None, false)
+    }
+
+    /// Build a demand-driven projection restricted to `demand` via magic-sets
+    /// adornment and dependency-cone pruning.
+    pub fn build_with_demand(
+        &mut self,
+        request: BuildRequest,
+        demand: magic::DemandQuery,
+    ) -> Result<Build, Error> {
+        self.build_with_config_and_demand(request, EvaluationConfig::default(), Some(demand))
+    }
+
+    /// Build a projection with explicit [`EvaluationConfig`] and optional [`magic::DemandQuery`].
+    pub fn build_with_config_and_demand(
+        &mut self,
+        request: BuildRequest,
+        config: EvaluationConfig,
+        demand: Option<magic::DemandQuery>,
+    ) -> Result<Build, Error> {
+        self.build_internal(request, config, demand, false)
+    }
+
+    /// Build a demand-driven projection and answer `query` in one call.
+    pub fn build_and_query_demand(
+        &mut self,
+        request: BuildRequest,
+        query: Query,
+    ) -> Result<QueryResult, Error> {
+        let demand = magic::DemandQuery::from_query(&query);
+        let build = self.build_with_demand(request, demand)?;
+        self.query_build(&build, query)
+    }
+
+    /// Evaluate `request` (and optional `demand`) starting from a persistent
+    /// revision-stamped columnar base-extents checkpoint under
+    /// `<workspace>/indexes/datalog-standing/`.
+    ///
+    /// Automatically purges stale-generation checkpoints, advances via revision
+    /// delta when possible, and enforces `mneme-kernel` scope visibility.
+    pub fn build_from_standing_base(
+        &mut self,
+        request: BuildRequest,
+        config: EvaluationConfig,
+        demand: Option<magic::DemandQuery>,
+    ) -> Result<(Build, standing::PersistentLoadMode), Error> {
         let start = engine::evaluation_start();
         let program = if config.mode == EvaluationMode::WellFounded {
             request.bundle.validate_well_founded()
@@ -1396,7 +1658,20 @@ impl<'w> Service<'w> {
             request.bundle.validate()
         }
         .map_err(Error::InvalidBundle)?;
-        let generation = self.workspace.eligibility_generation()?;
+        if !columnar_eval::can_use_columnar(&program.bundle) {
+            let build = self.build_with_config_and_demand(request, config, demand)?;
+            return Ok((build, standing::PersistentLoadMode::Rebuilt));
+        }
+        let store = standing::PersistentStandingStore::for_workspace(self.workspace);
+        let loaded = store.load_or_build_base(
+            self.workspace,
+            &request.scope,
+            &request.access,
+            request.revision,
+            u64::from(program.bundle.schema_version),
+            &request.limits,
+        )?;
+        let generation = loaded.key.eligibility_generation;
         let head_revision = self.workspace.current_revision()?;
         let build_id = config_build_id(
             rules::build_id(rules::BuildIdContext {
@@ -1410,6 +1685,110 @@ impl<'w> Service<'w> {
             }),
             config,
         );
+        let context = BuildContext {
+            requested_revision: request.revision,
+            served_revision: request.revision,
+            scope: request.scope.clone(),
+            schema_version: program.bundle.schema_version,
+            rule_bundle_id: program.bundle.id.clone(),
+            rule_bundle_version: program.bundle.version.clone(),
+            projection_build_id: build_id,
+            eligibility_generation: generation,
+            requested_was_head: request.revision == head_revision,
+            vaults: vec![VaultRevision {
+                alias: PRIMARY_VAULT_ALIAS.to_owned(),
+                root: self.workspace.root().to_path_buf(),
+                requested_revision: request.revision,
+                served_revision: request.revision,
+            }],
+        };
+        let evaluated = columnar_eval::evaluate_rules_on_base(
+            loaded.db,
+            &request,
+            &context,
+            &program,
+            start,
+            config,
+            demand.as_ref(),
+        );
+        if self.workspace.eligibility_generation()? != generation {
+            return Err(Error::Failed(
+                "eligibility barrier advanced during projection build".to_owned(),
+            ));
+        }
+        let build =
+            assembled_columnar_build(&request, program, context, evaluated, Vec::new(), demand);
+        if request.publish {
+            self.publish(&build)?;
+        }
+        Ok((build, loaded.mode))
+    }
+
+    /// Evaluate using the legacy `Value`-tree reference evaluator (used by
+    /// differential parity tests against the columnar engine).
+    #[doc(hidden)]
+    pub fn build_legacy_reference(
+        &mut self,
+        request: BuildRequest,
+        config: EvaluationConfig,
+    ) -> Result<Build, Error> {
+        self.build_internal(request, config, None, true)
+    }
+
+    #[allow(unknown_lints)]
+    fn build_internal(
+        &mut self,
+        request: BuildRequest,
+        config: EvaluationConfig,
+        demand: Option<magic::DemandQuery>,
+        force_legacy: bool,
+    ) -> Result<Build, Error> {
+        // The clock starts before the snapshot and history are read, so the
+        // wall-clock bound covers loading as well as evaluation.
+        let start = engine::evaluation_start();
+        let program = if config.mode == EvaluationMode::WellFounded {
+            request.bundle.validate_well_founded()
+        } else {
+            request.bundle.validate()
+        }
+        .map_err(Error::InvalidBundle)?;
+        let generation = self.workspace.eligibility_generation()?;
+        let head_revision = self.workspace.current_revision()?;
+        let mut build_id = config_build_id(
+            rules::build_id(rules::BuildIdContext {
+                revision: request.revision,
+                scope: &request.scope,
+                generation,
+                bundle: &program.bundle,
+                limits: &request.limits,
+                incomplete_extents: &request.incomplete_extents,
+                at: request.at,
+            }),
+            config,
+        );
+        if let Some(d) = &demand {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"mneme.datalog.demand.v1\0");
+            hasher.update(d.predicate.as_bytes());
+            hasher.update(b"\0");
+            for c in &d.constants {
+                match c {
+                    Some(v) => {
+                        hasher.update(&[1]);
+                        let enc = mneme_core::encode(v);
+                        hasher.update(&(enc.len() as u64).to_le_bytes());
+                        hasher.update(&enc);
+                    }
+                    None => {
+                        hasher.update(&[0]);
+                    }
+                }
+            }
+            build_id.push_str(&format!(":d{}", &hasher.finalize().to_hex()[..16]));
+        }
+        if force_legacy {
+            build_id.push_str(":legacy");
+        }
         let is_cancellation_requested = request
             .cancellation
             .as_ref()
@@ -1432,7 +1811,12 @@ impl<'w> Service<'w> {
                 "Datalog build cache exceeds the 1024-entry bound".to_owned(),
             ));
         }
-        let snapshot = self.workspace.snapshot_at(request.revision, None)?;
+        let snapshot = if request.access.allows(&request.scope) {
+            self.workspace
+                .snapshot_at_for_scope(request.revision, &request.scope, None)?
+        } else {
+            self.workspace.snapshot_at(request.revision, None)?
+        };
         let build = self.build_from_snapshot(
             &request,
             program,
@@ -1442,6 +1826,8 @@ impl<'w> Service<'w> {
                 requested_was_head: request.revision == head_revision,
                 start,
                 config,
+                demand,
+                force_legacy,
             },
             snapshot,
         )?;
@@ -1580,6 +1966,8 @@ impl<'w> Service<'w> {
             requested_was_head,
             start,
             config,
+            demand,
+            force_legacy,
         } = invocation;
         debug_assert!(!build_id.is_empty());
         debug_assert!(!program.bundle.id.is_empty());
@@ -1606,6 +1994,36 @@ impl<'w> Service<'w> {
             requested_was_head,
             vaults: vec![loaded.metadata],
         };
+        if !force_legacy && columnar_eval::can_use_columnar(&program.bundle) {
+            let sources = [engine::VaultSource {
+                alias: PRIMARY_VAULT_ALIAS,
+                served_revision: context.served_revision,
+                view: &loaded.view,
+                current_sources: &loaded.current_sources,
+            }];
+            let evaluated = columnar_eval::build_columnar(columnar_eval::ColumnarBuildParams {
+                sources: &sources,
+                request,
+                context: &context,
+                program: &program,
+                start,
+                config,
+                demand: demand.as_ref(),
+            });
+            if self.workspace.eligibility_generation()? != generation {
+                return Err(Error::Failed(
+                    "eligibility barrier advanced during projection build".to_owned(),
+                ));
+            }
+            return Ok(assembled_columnar_build(
+                request,
+                program,
+                context,
+                evaluated,
+                Vec::new(),
+                demand,
+            ));
+        }
         let evaluated = engine::build(
             &loaded.view,
             request,
@@ -1848,6 +2266,13 @@ impl<'w> Service<'w> {
         query: &Query,
         requested_revision: mneme_core::WorkspaceRevisionId,
     ) -> Result<QueryResult, Error> {
+        if let Some(demand) = &build.demand
+            && !demand.subsumes(query)
+        {
+            return Err(Error::InvalidQuery(
+                "query is not subsumed by this build's demand filter",
+            ));
+        }
         let key = QueryCacheKey {
             build_id: build.context.projection_build_id.clone(),
             requested_revision,
@@ -1863,9 +2288,18 @@ impl<'w> Service<'w> {
         }
         validate_query_arity(build, query)?;
         let coverage = dependency_coverage(build, &query.predicate);
-        let rows = matching_query_rows(build, query);
-        let result = query_result(build, query, coverage, rows, requested_revision)?;
-        self.query_cache.insert(key, result.clone());
+        let limit = if query.limit == 0 {
+            build.limits.max_result_rows
+        } else {
+            query.limit.min(build.limits.max_result_rows)
+        };
+        let (rows, total) = matching_query_rows_bounded(build, query, limit);
+        let result =
+            query_result_with_total(build, query, coverage, rows, total, requested_revision)?;
+        // Avoid caching multi-million-row results in memory.
+        if result.rows.len() <= 4_096 {
+            self.query_cache.insert(key, result.clone());
+        }
         Ok(result)
     }
 }
@@ -1926,6 +2360,32 @@ pub(crate) fn build_in_view(
         requested_was_head: false,
         vaults: Vec::new(),
     };
+    if columnar_eval::can_use_columnar(&program.bundle) {
+        let current_sources = engine::AvailabilityMap::new();
+        let sources = [engine::VaultSource {
+            alias: PRIMARY_VAULT_ALIAS,
+            served_revision: context.served_revision,
+            view,
+            current_sources: &current_sources,
+        }];
+        let evaluated = columnar_eval::build_columnar(columnar_eval::ColumnarBuildParams {
+            sources: &sources,
+            request,
+            context: &context,
+            program: &program,
+            start,
+            config,
+            demand: None,
+        });
+        return Ok(assembled_columnar_build(
+            request,
+            program,
+            context,
+            evaluated,
+            Vec::new(),
+            None,
+        ));
+    }
     let evaluated = engine::build(
         view,
         request,
@@ -2215,18 +2675,141 @@ fn query_row_with_bridge_provenance(
 }
 
 pub(crate) fn matching_query_rows(build: &Build, query: &Query) -> Vec<QueryRow> {
-    let Some(facts) = build.facts.get(&query.predicate) else {
-        return Vec::new();
+    let limit = if query.limit == 0 {
+        build.limits.max_result_rows
+    } else {
+        query.limit.min(build.limits.max_result_rows)
     };
-    facts
-        .iter()
-        .filter_map(|(terms, data)| {
-            let matched = match_query_constants(build, query, terms)?;
-            Some(query_row_with_bridge_provenance(
+    matching_query_rows_bounded(build, query, limit.saturating_add(1)).0
+}
+
+fn matching_query_rows_bounded(
+    build: &Build,
+    query: &Query,
+    limit: usize,
+) -> (Vec<QueryRow>, usize) {
+    if let Some(col) = &build.columnar {
+        let Some((pred_id, rel)) = col.relation_by_name(&query.predicate) else {
+            return (Vec::new(), 0);
+        };
+        // Fast O(1) lookup when all query columns are bound and eclasses are empty.
+        if build.eclasses.is_empty()
+            && !query.constants.is_empty()
+            && query.constants.iter().all(Option::is_some)
+        {
+            let bound_vals: Vec<mneme_core::Value> =
+                query.constants.iter().filter_map(|c| c.clone()).collect();
+            if let Some(part) = rel.partition(bound_vals.len())
+                && let Some(ids) = col.interner.lookup_tuple(&bound_vals)
+                && let Some(row) = part.lookup(&ids)
+                && part.is_active_row(row)
+            {
+                let data = col.decode_fact_data(part, row);
+                let qrow = QueryRow {
+                    values: bound_vals,
+                    supports: data.supports,
+                    support_truncated: data.truncated,
+                    epistemic: data.epistemic,
+                };
+                return if limit == 0 {
+                    (Vec::new(), 1)
+                } else {
+                    (vec![qrow], 1)
+                };
+            }
+            return (Vec::new(), 0);
+        }
+
+        // Pre-intern bound query constants for zero-decode filtering when eclasses are empty.
+        let interned_filter: Option<Vec<Option<ValueId>>> = if build.eclasses.is_empty() {
+            let mut mapped = Vec::with_capacity(query.constants.len());
+            for c in &query.constants {
+                match c {
+                    None => mapped.push(None),
+                    Some(v) => match col.interner.symbols.lookup(v) {
+                        Some(id) => mapped.push(Some(id)),
+                        None => return (Vec::new(), 0),
+                    },
+                }
+            }
+            Some(mapped)
+        } else {
+            None
+        };
+
+        let mut rows = Vec::with_capacity(limit.min(rel.len()));
+        let mut total = 0_usize;
+        for (arity, row) in col.canonical_sorted_rows(pred_id) {
+            let Some(part) = rel.partition(arity) else {
+                continue;
+            };
+            if !part.is_active_row(row) {
+                continue;
+            }
+            let slice = part.tuples.get_slice(row);
+            if let Some(filter) = &interned_filter {
+                if !filter.is_empty() && filter.len() != slice.len() {
+                    continue;
+                }
+                let ok = filter
+                    .iter()
+                    .zip(slice)
+                    .all(|(expected, &actual)| expected.is_none_or(|exp| exp == actual));
+                if !ok {
+                    continue;
+                }
+                total = total.saturating_add(1);
+                if rows.len() < limit {
+                    let Some(terms) = col.interner.decode_tuple(slice) else {
+                        continue;
+                    };
+                    let data = col.decode_fact_data(part, row);
+                    rows.push(QueryRow {
+                        values: terms,
+                        supports: data.supports,
+                        support_truncated: data.truncated,
+                        epistemic: data.epistemic,
+                    });
+                }
+            } else {
+                let Some(terms) = col.interner.decode_tuple(slice) else {
+                    continue;
+                };
+                let Some(matched) = match_query_constants(build, query, &terms) else {
+                    continue;
+                };
+                total = total.saturating_add(1);
+                if rows.len() < limit {
+                    let data = col.decode_fact_data(part, row);
+                    rows.push(query_row_with_bridge_provenance(
+                        build, &terms, &data, matched,
+                    ));
+                }
+            }
+        }
+        return (rows, total);
+    }
+
+    let Some(facts) = build.facts.get(&query.predicate) else {
+        return (Vec::new(), 0);
+    };
+    let mut rows = Vec::new();
+    let mut total = 0_usize;
+    for (terms, data) in facts {
+        if !data.is_active() {
+            continue;
+        }
+        let Some(matched) = match_query_constants(build, query, terms) else {
+            continue;
+        };
+        total = total.saturating_add(1);
+        if rows.len() < limit {
+            rows.push(query_row_with_bridge_provenance(
                 build, terms, data, matched,
-            ))
-        })
-        .collect()
+            ));
+        }
+    }
+    (rows, total)
 }
 
 fn kernel_coverage(status: CoverageStatus) -> mneme_kernel::completeness::Coverage {
@@ -2243,10 +2826,21 @@ pub(crate) fn query_result(
     build: &Build,
     query: &Query,
     coverage: Vec<Coverage>,
-    mut rows: Vec<QueryRow>,
+    rows: Vec<QueryRow>,
     requested_revision: mneme_core::WorkspaceRevisionId,
 ) -> Result<QueryResult, Error> {
     let total = rows.len();
+    query_result_with_total(build, query, coverage, rows, total, requested_revision)
+}
+
+fn query_result_with_total(
+    build: &Build,
+    query: &Query,
+    coverage: Vec<Coverage>,
+    mut rows: Vec<QueryRow>,
+    total: usize,
+    requested_revision: mneme_core::WorkspaceRevisionId,
+) -> Result<QueryResult, Error> {
     let limit = if query.limit == 0 {
         build.limits.max_result_rows
     } else {
@@ -2330,6 +2924,10 @@ fn resolved_query_rows(
             .as_ref()
             .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
     });
+    if let Some(col) = &build.columnar {
+        return columnar_eval::resolved_query_rows_columnar(col, rows, &mut meter)
+            .map_err(|_| meter.exhausted());
+    }
     lineage::resolved_rows(&build.lineage_facts(), &query.predicate, rows, &mut meter)
         .map_err(|_| meter.exhausted())
 }
@@ -2643,30 +3241,55 @@ fn load_vault_context(spec: VaultLoadSpec<'_>) -> Result<LoadedVaultView, Error>
     load_vault_from_snapshot(spec, snapshot)
 }
 
+/// Whether `snapshot` contains any record kind whose Datalog loading consults
+/// historical record revisions (`Assertion`, `Evidence`, `Derivation`, `Decision`,
+/// or `Playbook` entities). Pure code-index snapshots (`Entity`, `Relation`,
+/// `Document`, `SourceRevision`) skip loading the full history table.
+pub(crate) fn snapshot_needs_memory_history(snapshot: &mneme_store::Snapshot) -> bool {
+    snapshot.records.iter().any(|record| {
+        matches!(
+            record.kind,
+            mneme_core::RecordKind::Assertion
+                | mneme_core::RecordKind::Evidence
+                | mneme_core::RecordKind::Derivation
+                | mneme_core::RecordKind::Decision
+        ) || (record.kind == mneme_core::RecordKind::Entity
+            && mneme_memory::is_playbook_record(record))
+    })
+}
+
 fn load_vault_from_snapshot(
     spec: VaultLoadSpec<'_>,
     snapshot: mneme_store::Snapshot,
 ) -> Result<LoadedVaultView, Error> {
     let served_revision = snapshot.revision;
     let snapshot = visible_snapshot(snapshot, spec.scope, spec.access);
-    // The history is bounded to one million retained revisions; the sequences
-    // cover only the revisions the view may look up, so the size of the whole
-    // ledger no longer decides whether a build can proceed.
-    let loaded =
-        mneme_memory::view_context(spec.workspace, &snapshot).map_err(view_context_error)?;
-    if loaded.history.len() > 1_000_000 {
-        return Err(Error::Failed(
-            "workspace history exceeds the 1M revision bound".to_owned(),
-        ));
-    }
-    assert!(loaded.history.len() <= 1_000_000);
+    let (history, revision_sequences) = if snapshot_needs_memory_history(&snapshot) {
+        // The history is bounded to one million retained revisions; the sequences
+        // cover only the revisions the view may look up, so the size of the whole
+        // ledger no longer decides whether a build can proceed.
+        let loaded =
+            mneme_memory::view_context(spec.workspace, &snapshot).map_err(view_context_error)?;
+        if loaded.history.len() > 1_000_000 {
+            return Err(Error::Failed(
+                "workspace history exceeds the 1M revision bound".to_owned(),
+            ));
+        }
+        assert!(loaded.history.len() <= 1_000_000);
+        (loaded.history, loaded.revision_sequences)
+    } else {
+        (
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::new(),
+        )
+    };
     let suppressions = spec.workspace.active_suppressions()?;
     let current_sources = workspace_source_availability_overlay(spec.workspace, served_revision)?;
     let view = mneme_memory::View::with_retention(
         snapshot,
         spec.workspace.root(),
-        loaded.history,
-        loaded.revision_sequences,
+        history,
+        revision_sequences,
         suppressions,
     )
     .with_access(spec.access.clone());
