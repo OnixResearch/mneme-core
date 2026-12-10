@@ -86,6 +86,7 @@ pub fn validate_vault_alias(alias: &str) -> Result<(), Error> {
     Ok(())
 }
 
+pub mod abduction;
 pub mod bounds;
 pub mod causality;
 pub mod dualgraph;
@@ -98,6 +99,14 @@ pub mod resolution;
 pub mod temporal;
 pub mod watch;
 pub mod zset;
+pub use abduction::{
+    ABDUCTION_SCORE_SCALE, AbductionBudget, AbductionError, BridgeAxiomKind, BridgeWitness,
+    DEFAULT_MAX_CLOSURE_DEPTH, DEFAULT_MAX_PROPOSALS, DEFAULT_MAX_WORK_STEPS,
+    DEFAULT_MIN_SUPPORT_PPM, DEFAULT_MIN_WITNESS_COUNT, HARD_MAX_CLOSURE_DEPTH, HARD_MAX_PROPOSALS,
+    HARD_MAX_WORK_STEPS, MAX_WITNESSES_PER_PROPOSAL, OntologyAxiom, OntologyFact,
+    ProposedBridgeAxiom, abduce_bridge_axioms, bridge_axiom_to_datalog_rule,
+    extract_ontology_facts_from_view, try_abduce_bridge_axioms,
+};
 pub use bounds::{
     BoundOp, EnvelopeOverlap, MetricBound, MetricObservation, ScaledQuantity, SynthesizedAttack,
     SynthesizedAttackKind, UnitError, check_envelopes_overlap, compare_quantities,

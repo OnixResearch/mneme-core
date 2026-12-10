@@ -10,6 +10,7 @@
 #![allow(unknown_lints)] // Octet custom lint names are unknown to rustc
 
 pub mod budget;
+pub mod catalytic;
 pub mod engine;
 pub mod expansion;
 pub mod failure;
@@ -21,10 +22,18 @@ pub mod rerank;
 pub mod semantic;
 pub mod shards;
 pub mod temporal;
+pub mod treenav;
 
 pub use budget::{
     DEFAULT_QUERY_BUDGET_BYTES, HARD_MAX_QUERY_BYTES, QUERY_BUDGET_PASS_THROUGH,
     QUERY_BUDGET_STRATEGY, QueryBudgetMetadata, SelectedQuery, select_query_budget,
+};
+pub use catalytic::{
+    CATALYTIC_RERANKER_ADAPTER_ID, CATALYTIC_RERANKER_MODEL_ID, CATALYTIC_RERANKER_MODEL_REVISION,
+    CATALYTIC_SCORE_SCALE, CatalyticConfig, CatalyticReranker, CatalyticScore,
+    DEFAULT_BASE_WEIGHT_PPM, DEFAULT_BRIDGE_WEIGHT_PPM, DEFAULT_DIRECT_EDGE_THRESHOLD_PPM,
+    DEFAULT_DUPLICATE_CLUSTER_THRESHOLD_PPM, DEFAULT_MAX_CLUSTERS, DEFAULT_MAX_CONCEPT_TERMS,
+    DEFAULT_REDUNDANCY_PENALTY_WEIGHT_PPM, HARD_MAX_CLUSTERS, HARD_MAX_CONCEPT_TERMS,
 };
 pub use engine::{FUSION_POLICY_VERSION, Service, pre_rrf_normalized_score};
 pub use failure::{QueryError, Result};
@@ -61,6 +70,13 @@ pub use temporal::{
     BitemporalIndex, DocumentTemporal, IntervalQueryResult, RelativeTemporalPolicy,
     TEMPORAL_INDEX_VERSION, TemporalAxis, TemporalConstraint, TemporalPlan, plan_temporal_query,
     temporal_proximity,
+};
+pub use treenav::{
+    ByteSpan, DEFAULT_BEAM_WIDTH, DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES_VISITED,
+    DEFAULT_MAX_RESULTS, DEFAULT_SUMMARY_TERM_LIMIT, HARD_MAX_BEAM_WIDTH, HARD_MAX_DEPTH,
+    HARD_MAX_NODES_VISITED, HARD_MAX_OUTLINE_SECTIONS, HARD_MAX_RESULTS, MAX_HEADING_DEPTH,
+    OutlineFormat, OutlineNode, OutlineTree, PathStep, TREENAV_SCORE_SCALE, TermFrequency,
+    TokenSummary, TreeNavConfig, TreeNavError, TreeNavHit, TreeNavResult, navigate_outline_tree,
 };
 
 /// Recall contract/index schema version.
