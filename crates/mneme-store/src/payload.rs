@@ -527,16 +527,29 @@ fn append_chunk_overlap(
         .saturating_add(request.chunk_len_bytes);
     let chunk_bytes = read_chunk(request.root, request.chunk_digest, request.chunk_len_bytes)?;
     let slice_start = usize::try_from(request.offset_bytes.saturating_sub(request.position_bytes))
-        .map_err(|_| crate::error::Failure::corrupt_blob(request.blob_digest, "chunk length mismatch during range read"))?;
+        .map_err(|_| {
+            crate::error::Failure::corrupt_blob(
+                request.blob_digest,
+                "chunk length mismatch during range read",
+            )
+        })?;
     let slice_end = usize::try_from(
         request
             .end_bytes
             .min(chunk_end_bytes)
             .saturating_sub(request.position_bytes),
     )
-    .map_err(|_| crate::error::Failure::corrupt_blob(request.blob_digest, "chunk length mismatch during range read"))?;
+    .map_err(|_| {
+        crate::error::Failure::corrupt_blob(
+            request.blob_digest,
+            "chunk length mismatch during range read",
+        )
+    })?;
     let Some(overlap) = chunk_bytes.get(slice_start..slice_end) else {
-        return Err(crate::error::Failure::corrupt_blob(request.blob_digest, "chunk length mismatch during range read"));
+        return Err(crate::error::Failure::corrupt_blob(
+            request.blob_digest,
+            "chunk length mismatch during range read",
+        ));
     };
     debug_assert!(slice_start <= slice_end);
     result.extend_from_slice(overlap);
@@ -1312,10 +1325,14 @@ fn parse_enc_frame<'a>(
     }
     let key_slot = <[u8; 4]>::try_from(&disk_bytes[8..12])
         .map(u32::from_le_bytes)
-        .map_err(|_| crate::error::Failure::corrupt_blob(digest, "encrypted blob key_slot is malformed"))?;
+        .map_err(|_| {
+            crate::error::Failure::corrupt_blob(digest, "encrypted blob key_slot is malformed")
+        })?;
     let uncompressed_len = <[u8; 8]>::try_from(&disk_bytes[12..20])
         .map(u64::from_le_bytes)
-        .map_err(|_| crate::error::Failure::corrupt_blob(digest, "encrypted blob length is malformed"))?;
+        .map_err(|_| {
+            crate::error::Failure::corrupt_blob(digest, "encrypted blob length is malformed")
+        })?;
     if uncompressed_len > MAX_DECOMPRESSED_BLOB_BYTES {
         return Err(crate::error::Failure::corrupt_blob(
             digest,
@@ -1325,7 +1342,9 @@ fn parse_enc_frame<'a>(
     let scope_len = <[u8; 2]>::try_from(&disk_bytes[20..22])
         .map(u16::from_le_bytes)
         .map(usize::from)
-        .map_err(|_| crate::error::Failure::corrupt_blob(digest, "encrypted blob scope length is malformed"))?;
+        .map_err(|_| {
+            crate::error::Failure::corrupt_blob(digest, "encrypted blob scope length is malformed")
+        })?;
     if scope_len == 0 || scope_len > ENC_MAX_SCOPE_BYTES {
         return Err(crate::error::Failure::corrupt_blob(
             digest,
@@ -1341,12 +1360,16 @@ fn parse_enc_frame<'a>(
         ));
     }
     let scope_bytes = &disk_bytes[ENC_FIXED_PREFIX_LEN..scope_end];
-    let scope_str = std::str::from_utf8(scope_bytes)
-        .map_err(|_| crate::error::Failure::corrupt_blob(digest, "encrypted blob scope is not valid UTF-8"))?;
-    let scope = crate::keytree::parse_scope_str(scope_str)
-        .ok_or_else(|| crate::error::Failure::corrupt_blob(digest, "encrypted blob scope identifier is invalid"))?;
-    let nonce = <[u8; ENC_NONCE_LEN]>::try_from(&disk_bytes[scope_end..nonce_end])
-        .map_err(|_| crate::error::Failure::corrupt_blob(digest, "encrypted blob nonce is malformed"))?;
+    let scope_str = std::str::from_utf8(scope_bytes).map_err(|_| {
+        crate::error::Failure::corrupt_blob(digest, "encrypted blob scope is not valid UTF-8")
+    })?;
+    let scope = crate::keytree::parse_scope_str(scope_str).ok_or_else(|| {
+        crate::error::Failure::corrupt_blob(digest, "encrypted blob scope identifier is invalid")
+    })?;
+    let nonce =
+        <[u8; ENC_NONCE_LEN]>::try_from(&disk_bytes[scope_end..nonce_end]).map_err(|_| {
+            crate::error::Failure::corrupt_blob(digest, "encrypted blob nonce is malformed")
+        })?;
     Ok(ParsedEncFrame {
         scope,
         scope_bytes,
@@ -1401,7 +1424,9 @@ pub fn decrypt_enc_frame(
                 aad: &aad,
             },
         )
-        .map_err(|_| crate::error::Failure::corrupt_blob(digest, "XChaCha20-Poly1305 authentication failed"))?;
+        .map_err(|_| {
+            crate::error::Failure::corrupt_blob(digest, "XChaCha20-Poly1305 authentication failed")
+        })?;
     let plaintext = if inner.starts_with(ZSTD_FRAME_MAGIC)
         && hash_bytes(digest.algorithm(), &inner) != *digest.as_bytes()
     {
@@ -1450,8 +1475,9 @@ pub fn encrypt_cdc_chunk(
     chunk_plaintext: &[u8],
 ) -> crate::error::Result<Vec<u8>> {
     let dek = tree.derive_chunk_dek(key_slot, chunk_index, &chunk_digest.to_hex())?;
-    let uncompressed_len = u64::try_from(chunk_plaintext.len())
-        .map_err(|_| crate::error::Failure::corrupt_blob(chunk_digest, "chunk length exceeds u64"))?;
+    let uncompressed_len = u64::try_from(chunk_plaintext.len()).map_err(|_| {
+        crate::error::Failure::corrupt_blob(chunk_digest, "chunk length exceeds u64")
+    })?;
     encode_enc_frame(&EncFrameInput {
         scope: tree.scope(),
         digest: chunk_digest,
@@ -1485,7 +1511,12 @@ pub fn decrypt_cdc_chunk(
                 aad: &aad,
             },
         )
-        .map_err(|_| crate::error::Failure::corrupt_blob(chunk_digest, "FastCDC chunk AEAD authentication failed"))?;
+        .map_err(|_| {
+            crate::error::Failure::corrupt_blob(
+                chunk_digest,
+                "FastCDC chunk AEAD authentication failed",
+            )
+        })?;
     verify_decompressed(chunk_digest, &plaintext, parsed.uncompressed_len)?;
     Ok(plaintext)
 }

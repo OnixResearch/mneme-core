@@ -2297,7 +2297,7 @@ impl ExpectedDocumentRow {
             source_revision_id: super::index::extract_reference_target(
                 record.payload.get("source-revision"),
             )
-                .map(|id| id.as_bytes().to_vec()),
+            .map(|id| id.as_bytes().to_vec()),
         });
         Self {
             revision_id,

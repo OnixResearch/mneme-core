@@ -373,6 +373,46 @@ impl View {
         self
     }
 
+    /// Construct a read-only policy view over a scope-limited snapshot
+    /// materialized for `scope` (for example from
+    /// [`mneme_store::Workspace::snapshot_for_scope`] or
+    /// [`mneme_store::Workspace::snapshot_at_for_scope`]).
+    ///
+    /// Refuses any snapshot that contains a record outside `scope`, loads
+    /// retained record history and revision sequences only for the records in
+    /// `snapshot` (never reading foreign-scope payloads), attaches active
+    /// global retention suppressions, and pins view access strictly to `scope`.
+    pub fn from_scoped_snapshot(
+        workspace: &mneme_store::Workspace,
+        snapshot: impl Into<ViewSnapshot>,
+        scope: &mneme_core::ScopeId,
+    ) -> crate::failure::Result<Self> {
+        let snapshot = snapshot.into();
+        if let Some(foreign) = snapshot
+            .as_ref()
+            .records
+            .iter()
+            .find(|record| record.scope != *scope)
+        {
+            return Err(crate::failure::EvidenceError::policy(format!(
+                "scoped snapshot for {scope} contains foreign-scope record {} in {}",
+                foreign.record_id, foreign.scope
+            )));
+        }
+        let context = crate::service::view_context(workspace, snapshot.as_ref())?;
+        let suppressions = workspace.active_suppressions()?;
+        let access =
+            crate::authorization::Access::Scopes(std::collections::BTreeSet::from([scope.clone()]));
+        Ok(Self::with_retention(
+            snapshot,
+            workspace.root(),
+            context.history,
+            context.revision_sequences,
+            suppressions,
+        )
+        .with_access(access))
+    }
+
     /// The caller's scope authorization for this view.
     pub fn access(&self) -> &crate::authorization::Access {
         &self.access

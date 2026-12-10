@@ -10,6 +10,9 @@ const DIGEST_LEN: usize = 32;
 const MAX_PROOF_BYTES: usize = 1_536;
 const FIXED_CLOCK_NANOS: i64 = 1_700_000_000_000_000_000;
 const MAX_GEN_PLUS_VERIFY_MICROS: u128 = 50_000;
+const HIGH_COMMIT_GENERATION: u64 = 70_000;
+const POST_BARRIER_GENERATION: u64 = 150_000;
+const STANDALONE_GENERATION: u64 = 100_000;
 
 fn test_config() -> mneme_store::WorkspaceConfig {
     mneme_store::WorkspaceConfig::new(
@@ -181,5 +184,84 @@ fn consistency_proof_at_100k_revisions_meets_size_and_speed_budget()
         early_bytes,
         elapsed_early.as_micros(),
     );
+    Ok(())
+}
+
+fn set_meta_generation(
+    root: &std::path::Path,
+    generation: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let conn = rusqlite::Connection::open(root.join(mneme_store::LEDGER_FILE))?;
+    let text = generation.to_string();
+    conn.execute(
+        "UPDATE meta SET value = ?1 WHERE key = 'eligibility_generation'",
+        rusqlite::params![text.as_bytes()],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn history_leaf_exposes_recorded_eligibility_generation_beyond_65536()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let scope = mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "lineage")?;
+    let mut workspace = mneme_store::Workspace::create(dir.path(), test_config())?;
+
+    let rev1 = commit_entity(&mut workspace, &scope, 1)?;
+    assert_eq!(workspace.history_leaf_eligibility_generation(0)?, 1);
+    assert_eq!(workspace.history_leaf_eligibility_generation(1)?, 1);
+    assert_eq!(workspace.history_leaf(1)?.revision, rev1);
+
+    // Simulate > 65,536 barrier-only generation advances before committing rev2.
+    drop(workspace);
+    set_meta_generation(dir.path(), HIGH_COMMIT_GENERATION)?;
+    let mut workspace = mneme_store::Workspace::open(dir.path(), test_config())?;
+    assert_eq!(workspace.eligibility_generation()?, HIGH_COMMIT_GENERATION);
+    let rev2 = commit_entity(&mut workspace, &scope, 2)?;
+
+    // Simulate another 80,000 (> 65,536) barrier-only advances after rev2 so
+    // the live eligibility generation far exceeds the tip leaf's recorded one.
+    drop(workspace);
+    set_meta_generation(dir.path(), POST_BARRIER_GENERATION)?;
+    let workspace = mneme_store::Workspace::open(dir.path(), test_config())?;
+
+    let (head, tip_leaf, tip_proof) = workspace.history_tip_leaf()?;
+    assert_eq!(head.tree_size, 3);
+    assert_eq!(head.head_revision, rev2);
+    assert_eq!(head.eligibility_generation, POST_BARRIER_GENERATION);
+    assert_eq!(tip_leaf.sequence, 2);
+    assert_eq!(tip_leaf.revision, rev2);
+    assert_eq!(tip_leaf.eligibility_generation, HIGH_COMMIT_GENERATION);
+    assert_eq!(
+        workspace.history_leaf_eligibility_generation(2)?,
+        HIGH_COMMIT_GENERATION
+    );
+    let recomputed = mneme_store::hash_history_leaf(
+        tip_leaf.sequence,
+        tip_leaf.revision,
+        tip_leaf.manifest_digest,
+        tip_leaf.eligibility_generation,
+    );
+    assert_eq!(tip_leaf.leaf_digest, recomputed);
+    assert_eq!(tip_proof.leaf_digest, tip_leaf.leaf_digest);
+    assert!(tip_proof.verify(head.root));
+
+    // Out-of-bounds sequence fails closed.
+    assert!(workspace.history_leaf(head.tree_size).is_err());
+
+    // Standalone HistoryTreeDb records generation metadata for new leaves while
+    // keeping legacy leaves without generation metadata backward-compatible.
+    let db = mneme_store::HistoryTreeDb::open_in_memory()?;
+    let legacy_digest = *blake3::hash(b"legacy-leaf-0").as_bytes();
+    let modern_digest = *blake3::hash(b"modern-leaf-1").as_bytes();
+    db.append(0, legacy_digest)?;
+    db.append_with_generation(1, modern_digest, STANDALONE_GENERATION)?;
+    assert_eq!(db.leaf_eligibility_generation(0)?, None);
+    assert_eq!(
+        db.leaf_eligibility_generation(1)?,
+        Some(STANDALONE_GENERATION)
+    );
+    let proof = db.inclusion_proof(1, 2)?;
+    assert!(proof.verify(db.root_at(2)?));
     Ok(())
 }

@@ -112,5 +112,6 @@ pub use service::{
     build_evidence, build_explicit_defeat, build_predicate_trait, build_proposed_assertion,
     build_recognition_run, build_recognition_segment, build_recognized_source, build_source,
     build_source_with_provenance, build_unavailable_source, build_unavailable_source_preserving,
-    build_unavailable_source_with_digest, view_context,
+    build_unavailable_source_with_digest, scoped_view_at_for_scope, scoped_view_for_scope,
+    view_context,
 };

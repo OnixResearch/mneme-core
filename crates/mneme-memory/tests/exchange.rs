@@ -468,3 +468,121 @@ fn signed_import_turns_open_comment_into_proposed() {
         .expect("imported comment");
     assert_eq!(imported.status, "proposed");
 }
+
+#[test]
+fn exported_bundle_commits_to_workspace_head_and_verifies_binding_and_proof() {
+    use ed25519_dalek::Signer as _;
+
+    let (_origin_temp, mut origin) = common::setup();
+    proposal(&mut origin);
+    let secret = [0x94; 32];
+    let export = mneme_memory::exchange::export_workspace(&origin, "device-a", &secret, &shared())
+        .expect("signed export");
+    let (tree_head, tip_leaf, tip_proof) = origin.history_tip_leaf().expect("history tip leaf");
+    assert_eq!(export.head.workspace_revision, tree_head.head_revision);
+    assert_eq!(export.head.sequence, tip_leaf.sequence);
+    assert_eq!(export.head.manifest_digest, tip_leaf.manifest_digest);
+    assert_eq!(export.head.history_tree_root, tree_head.root);
+    assert_eq!(
+        export.head.eligibility_generation,
+        tree_head.eligibility_generation
+    );
+
+    let policy = trusted_policy("device-a", &secret);
+    let authenticated =
+        mneme_memory::exchange::authenticate_json(export.bundle.as_bytes(), &policy)
+            .expect("authenticated bundle");
+    assert_eq!(authenticated.head(), Some(export.head));
+    mneme_memory::exchange::verify_bundle_head_binding(&authenticated, &export.head)
+        .expect("matching head binding verifies");
+    mneme_memory::exchange::verify_bundle_head_with_proof(
+        &authenticated,
+        &export.head,
+        tip_leaf.eligibility_generation,
+        &tip_proof,
+    )
+    .expect("matching head + inclusion proof verifies");
+
+    // Mismatched head fields fail closed.
+    let mut wrong_root = export.head;
+    wrong_root.history_tree_root[0] ^= 0xff;
+    assert!(matches!(
+        mneme_memory::exchange::verify_bundle_head_binding(&authenticated, &wrong_root),
+        Err(mneme_memory::exchange::Error::HeadCommitmentMismatch)
+    ));
+    let mut wrong_generation = export.head;
+    wrong_generation.eligibility_generation =
+        wrong_generation.eligibility_generation.saturating_add(1);
+    assert!(matches!(
+        mneme_memory::exchange::verify_bundle_head_binding(&authenticated, &wrong_generation),
+        Err(mneme_memory::exchange::Error::HeadCommitmentMismatch)
+    ));
+    let mut forged_proof = tip_proof.clone();
+    forged_proof.leaf_digest[0] ^= 0x01;
+    assert!(matches!(
+        mneme_memory::exchange::verify_bundle_head_with_proof(
+            &authenticated,
+            &export.head,
+            tip_leaf.eligibility_generation,
+            &forged_proof,
+        ),
+        Err(mneme_memory::exchange::Error::HeadCommitmentMismatch)
+    ));
+    assert!(matches!(
+        mneme_memory::exchange::verify_bundle_head_with_proof(
+            &authenticated,
+            &export.head,
+            export.head.eligibility_generation.saturating_add(1),
+            &tip_proof,
+        ),
+        Err(mneme_memory::exchange::Error::HeadCommitmentMismatch)
+    ));
+
+    // Tampering with the committed head inside the JSON breaks the signature.
+    let value = mneme_core::decode_document(&export.bundle).expect("decode bundle");
+    let outer = value.as_record().expect("outer record");
+    let signed = outer.fields()[0].as_record().expect("signed record");
+    let mut tampered_fields = signed.fields().to_vec();
+    let head_rec = tampered_fields[8].as_record().expect("head record");
+    let mut head_fields = head_rec.fields().to_vec();
+    head_fields[1] = mneme_core::Value::integer(export.head.sequence.saturating_add(1));
+    tampered_fields[8] = mneme_core::Value::record_named("exchange-head", head_fields);
+    let tampered_signed =
+        mneme_core::Value::record_named("mneme-record-exchange-signed-v1", tampered_fields);
+    let tampered_doc = mneme_core::encode_document_string(&mneme_core::Value::record_named(
+        "mneme-record-exchange-v1",
+        vec![tampered_signed, outer.fields()[1].clone()],
+    ));
+    assert!(matches!(
+        mneme_memory::exchange::authenticate_json(tampered_doc.as_bytes(), &policy),
+        Err(mneme_memory::exchange::Error::InvalidSignature)
+    ));
+
+    // Legacy v1 bundle (8 fields, no `exchange-head`) remains backward-compatible
+    // for authentication and import, while failing head-binding verification closed.
+    let legacy_fields = signed.fields()[..8].to_vec();
+    let legacy_signed =
+        mneme_core::Value::record_named("mneme-record-exchange-signed-v1", legacy_fields);
+    let mut message = b"mneme.record-exchange.v1\0".to_vec();
+    message.extend_from_slice(&mneme_core::encode(&legacy_signed));
+    let signature = ed25519_dalek::SigningKey::from_bytes(&secret).sign(&message);
+    let legacy_doc = mneme_core::encode_document_string(&mneme_core::Value::record_named(
+        "mneme-record-exchange-v1",
+        vec![
+            legacy_signed,
+            mneme_core::Value::bytes(signature.to_bytes().to_vec()),
+        ],
+    ));
+    let legacy_auth = mneme_memory::exchange::authenticate_json(legacy_doc.as_bytes(), &policy)
+        .expect("legacy bundle still authenticates");
+    assert_eq!(legacy_auth.head(), None);
+    assert!(matches!(
+        mneme_memory::exchange::verify_bundle_head_binding(&legacy_auth, &export.head),
+        Err(mneme_memory::exchange::Error::MissingHeadCommitment)
+    ));
+    let (_receiver_temp, mut receiver) = receiver();
+    let outcome =
+        mneme_memory::exchange::import_records(&mut receiver, legacy_auth, "local-reviewer")
+            .expect("legacy bundle still imports");
+    assert!(!outcome.imported.is_empty());
+}
