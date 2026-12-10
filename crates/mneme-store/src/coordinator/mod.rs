@@ -127,6 +127,10 @@ const META_MEMBERSHIP_FORMAT: &str = "membership_format";
 /// `relations`, `documents`).
 const META_METADATA_PROJECTION_FORMAT: &str = "metadata_projection_format";
 
+/// Durable marker for the additive document path, binding, and anchor
+/// projection tables (`document_bindings`, `document_anchors`, `documents_path`).
+const META_DOCUMENT_REF_PROJECTION_FORMAT: &str = "document_ref_projection_format";
+
 /// Durable marker written by [`Workspace::open_restored`].
 ///
 /// It lives in the ledger rather than in a handle, so a process that restarts
@@ -898,6 +902,9 @@ struct PreparedCommit {
     revision_id: mneme_core::WorkspaceRevisionId,
     plan: planning::CommitPlan,
     manifest_digest: mneme_core::ContentDigest,
+    /// Temporary marker created inside `staging/` before staging blobs and
+    /// removed once the commit transaction commits.
+    in_flight_marker: Option<std::path::PathBuf>,
 }
 
 enum CommitWrite {
@@ -1613,9 +1620,11 @@ impl Workspace {
         transaction.execute_batch(MEMBERSHIP_DDL)?;
         transaction.execute_batch(RETENTION_DDL)?;
         transaction.execute_batch(index::METADATA_PROJECTION_DDL)?;
+        transaction.execute_batch(index::DOCUMENT_REF_PROJECTION_DDL)?;
         transaction.execute_batch(merkle::HISTORY_TREE_DDL)?;
         transaction.execute_batch(searchtree::MANIFEST_MAP_DDL)?;
         transaction.execute_batch(planning::BASE_PUBLICATIONS_DDL)?;
+        transaction.execute_batch(publishing::RECOVERY_DDL)?;
         transaction.execute_batch(branch::BRANCH_DDL)?;
         let revision = mneme_core::WorkspaceRevisionId::from_bytes(crate::payload::random_bytes()?);
         let manifest = crate::catalog::Manifest::genesis(revision);
@@ -1645,6 +1654,8 @@ impl Workspace {
         set_meta(&transaction, META_RETENTION_FORMAT, b"1")?;
         set_meta(&transaction, META_MEMBERSHIP_FORMAT, b"2")?;
         set_meta(&transaction, META_METADATA_PROJECTION_FORMAT, b"1")?;
+        set_meta(&transaction, META_DOCUMENT_REF_PROJECTION_FORMAT, b"1")?;
+        publishing::refresh_blob_shard_stamps(&transaction, root)?;
         set_meta(&transaction, META_CURRENT_REVISION, revision.as_bytes())?;
         set_meta_u64(&transaction, META_CURRENT_SEQUENCE, 0)?;
         set_meta_u64(&transaction, META_GENERATION, 1)?;
@@ -1720,9 +1731,11 @@ impl Workspace {
         history::migrate_membership_format(&mut connection)?;
         connection.execute_batch(MEMBERSHIP_INDEX_DDL)?;
         index::migrate_metadata_projection(&root, &mut connection)?;
+        index::migrate_document_ref_projection(&root, &mut connection)?;
         merkle::ensure_history_tree(&mut connection)?;
         connection.execute_batch(searchtree::MANIFEST_MAP_DDL)?;
         connection.execute_batch(planning::BASE_PUBLICATIONS_DDL)?;
+        connection.execute_batch(publishing::RECOVERY_DDL)?;
         connection.execute_batch(branch::BRANCH_DDL)?;
         branch::migrate_branch_schema(&mut connection)?;
         custody::ensure_encrypted_scopes(&connection, &root)?;

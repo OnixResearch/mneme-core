@@ -168,6 +168,9 @@ impl super::Workspace {
         )?;
         let written =
             self.write_prepared_commit_with_branch(&command, &prepared, Some(merge_guard))?;
+        if let Some(marker) = &prepared.in_flight_marker {
+            super::publishing::remove_in_flight_marker(marker);
+        }
         match written {
             super::CommitWrite::Existing(outcome) => Ok(BranchMergeCommitResult::Replayed(outcome)),
             super::CommitWrite::New(intent_ids) => {
@@ -211,11 +214,17 @@ impl super::Workspace {
             let _guard = self.exclusive_sweep_lock()?;
             let prepared = self.prepare_commit(&command, request_digest, fingerprint, mode)?;
             let written = self.write_prepared_commit(&command, &prepared)?;
+            if let Some(marker) = &prepared.in_flight_marker {
+                super::publishing::remove_in_flight_marker(marker);
+            }
             (prepared, written)
         } else {
             let _guard = self.shared_commit_lock()?;
             let prepared = self.prepare_commit(&command, request_digest, fingerprint, mode)?;
             let written = self.write_prepared_commit(&command, &prepared)?;
+            if let Some(marker) = &prepared.in_flight_marker {
+                super::publishing::remove_in_flight_marker(marker);
+            }
             (prepared, written)
         };
         match written {
@@ -411,6 +420,15 @@ impl super::Workspace {
         let validation = self.validation_base(command, &plan_base, generation)?;
         let new_records = self.validate_commit_records(command, recorded, &validation, mode)?;
         drop(validation);
+        let in_flight_marker = if !new_records.is_empty()
+            || !command.source_blobs.is_empty()
+            || !command.import_candidates.is_empty()
+            || !command.publications.is_empty()
+        {
+            Some(super::publishing::create_in_flight_marker(&self.root)?)
+        } else {
+            None
+        };
         let (staged, record_files) = self.stage_commit_blobs(command, &new_records)?;
         crate::injectors::check(
             self.faults.as_ref(),
@@ -439,6 +457,7 @@ impl super::Workspace {
             revision_id,
             plan,
             manifest_digest,
+            in_flight_marker,
         })
     }
 
@@ -1054,7 +1073,8 @@ impl super::Workspace {
         }
         debug_assert_eq!(current_now.as_slice(), prepared.base.as_bytes());
         Self::ensure_commit_blobs_present(&self.root, &transaction, command, prepared, policy)?;
-        let intent_ids = Self::insert_prepared_commit(&self.root, &transaction, command, prepared)?;
+        let intent_ids =
+            Self::insert_prepared_commit(&self.root, &transaction, command, prepared, policy)?;
         if let Some(guard) = merge_guard {
             mark_branch_merged_in(&transaction, guard, prepared)?;
         }
@@ -1104,9 +1124,11 @@ impl super::Workspace {
         transaction: &rusqlite::Transaction<'_>,
         command: &crate::requests::CommitCommand,
         prepared: &super::PreparedCommit,
+        policy: crate::payload::StoragePolicy,
     ) -> crate::error::Result<Vec<String>> {
         Self::insert_revision_row(transaction, command, prepared)?;
         Self::insert_blob_rows(transaction, &prepared.staged)?;
+        super::publishing::record_staged_shard_stamps(root, transaction, &prepared.staged, policy)?;
         Self::insert_record_rows(transaction, &prepared.new_records)?;
         super::searchtree::write_nodes(transaction, &prepared.plan.nodes)?;
         Self::insert_membership(transaction, prepared)?;

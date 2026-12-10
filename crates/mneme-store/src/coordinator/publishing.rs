@@ -6,6 +6,108 @@
 
 use rusqlite::OptionalExtension;
 
+/// Additive SQLite DDL for O(1) clean-head startup recovery and pending
+/// publication checks.
+pub(super) const RECOVERY_DDL: &str = r#"
+CREATE INDEX IF NOT EXISTS publication_intents_pending
+    ON publication_intents(intent_id)
+    WHERE state NOT IN ('published', 'diverged', 'suppressed');
+CREATE TABLE IF NOT EXISTS blob_shard_stamps (
+    shard_path TEXT PRIMARY KEY,
+    dev INTEGER NOT NULL,
+    ino INTEGER NOT NULL,
+    byte_length INTEGER NOT NULL,
+    mtime_sec INTEGER NOT NULL,
+    mtime_nsec INTEGER NOT NULL,
+    ctime_sec INTEGER NOT NULL,
+    ctime_nsec INTEGER NOT NULL
+);
+"#;
+
+/// Durable marker indicating `blob_shard_stamps` mirrors every directory under
+/// `blobs/` after a clean commit or full orphan sweep.
+pub(super) const META_SHARD_STAMPS_READY: &str = "blob_shard_stamps_ready";
+
+/// Maximum `wanted` set size for indexed primary-key blob lookups before
+/// switching to a single sorted table scan.
+const BLOB_POINT_LOOKUP_LIMIT: usize = 64;
+
+/// Maximum directories `blob_directory_skeleton` inspects under `blobs/`.
+///
+/// Two algorithms (`sha256`, `blake3`) plus `chunks` and `dicts` with 256
+/// two-hex shards each total at most ~1,550 directories independent of vault
+/// size; exceeding this bound falls back to a full orphan sweep.
+const MAX_SHARD_DIRECTORIES: usize = 4_096;
+
+/// On-disk identity of one directory under `blobs/`, stored in
+/// `blob_shard_stamps` so recovery can prove no shard changed without reading
+/// any shard's file list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirStamp {
+    dev: i64,
+    ino: i64,
+    byte_length: i64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+impl DirStamp {
+    fn of(path: &std::path::Path) -> Option<Self> {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        if !metadata.file_type().is_dir() {
+            return None;
+        }
+        let identity = super::metadata_identity(&metadata)?;
+        let modified = identity
+            .modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some(DirStamp {
+            dev: i64::try_from(identity.device).ok()?,
+            ino: i64::try_from(identity.inode).ok()?,
+            byte_length: i64::try_from(identity.byte_length).ok()?,
+            mtime_sec: i64::try_from(modified.as_secs()).ok()?,
+            mtime_nsec: i64::from(modified.subsec_nanos()),
+            ctime_sec: identity.changed.0,
+            ctime_nsec: identity.changed.1,
+        })
+    }
+}
+
+/// Prefix for in-flight commit staging markers placed inside `staging/`.
+const IN_FLIGHT_PREFIX: &str = ".in-flight-";
+
+/// Create an in-flight commit marker inside `staging/` before staging blobs.
+///
+/// Removed immediately after the commit transaction succeeds (while the commit
+/// lock is still held). If a commit crashes after staging blobs and before the
+/// ledger transaction commits, this marker stays in `staging/` so the next
+/// recovery runs a full orphan sweep.
+pub(super) fn create_in_flight_marker(
+    root: &std::path::Path,
+) -> crate::error::Result<std::path::PathBuf> {
+    let staging = root.join(crate::payload::STAGING_DIRECTORY);
+    std::fs::create_dir_all(&staging)
+        .map_err(|error| crate::error::Failure::io(&staging, error))?;
+    let bytes: [u8; 16] = crate::payload::random_bytes()?;
+    let mut name = String::with_capacity(IN_FLIGHT_PREFIX.len() + 32);
+    name.push_str(IN_FLIGHT_PREFIX);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut name, "{byte:02x}");
+    }
+    let path = staging.join(name);
+    std::fs::write(&path, b"").map_err(|error| crate::error::Failure::io(&path, error))?;
+    Ok(path)
+}
+
+/// Remove a commit's in-flight staging marker after its transaction commits.
+pub(super) fn remove_in_flight_marker(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+}
+
 impl super::Workspace {
     /// Publish every working-file intent that still needs an attempt.
     ///
@@ -16,8 +118,11 @@ impl super::Workspace {
     pub fn publish_pending(&mut self) -> crate::error::Result<Vec<super::PublicationOutcome>> {
         self.require_restore_suppression()?;
         let db = self.ledger()?;
-        let mut statement =
-            db.prepare("SELECT intent_id, state FROM publication_intents ORDER BY rowid")?;
+        let mut statement = db.prepare(
+            "SELECT intent_id, state FROM publication_intents
+             WHERE state NOT IN ('published', 'diverged', 'suppressed')
+             ORDER BY rowid",
+        )?;
         let rows = statement
             .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -56,41 +161,59 @@ impl super::Workspace {
     /// Startup recovery: remove orphans and working temporaries, check the
     /// head's identity and manifest, and resume pending publication intents.
     ///
-    /// The orphan sweep reads the ledger's blob set and deletes files inside one
-    /// immediate transaction, so it cannot interleave with a commit between that
-    /// commit's blob staging and its own ledger write.
+    /// On a clean v2 head (empty `staging/`, unchanged shard directory stamps
+    /// under `blobs/`, current `manifest_map_head`, and no pending/failed
+    /// publication intents), recovery runs in O(1) bounded work: it checks
+    /// the head revision row and sequence, verifies the v2 manifest digest and
+    /// both Merkle map root nodes, and checks the restore fence without
+    /// scanning the blob inventory, working tree, or full Merkle maps.
     ///
-    /// No record payload is read. Before any publication resumes, the head is
-    /// checked against its ledger rows, reading in proportion to the head's
-    /// record set, so a corrupted head never publishes: a v1 head rebuilds its flat manifest
-    /// from membership and the blob journal and requires its committed digest;
-    /// a v2 head requires its row's manifest digest to commit to its two map
-    /// roots, verifies every node of both maps, and requires them to name
-    /// exactly that membership, the journal-folded blob set and the reference
-    /// counts the record map implies. Each payload is still hashed on its
-    /// first read in the process and refused there when it fails, and
-    /// [`super::Workspace::scrub_workspace`] checks every payload in the
-    /// background, reports damaged digests and the records that need them, and
-    /// repairs the derived metadata projection and source facts.
+    /// Whenever an interrupted commit, external orphan file, pending
+    /// publication intent, stale map marker, or legacy v1 head is observed,
+    /// recovery runs the full orphan sweep, cleans working temporaries, and
+    /// verifies the complete head manifest before resuming any publication.
+    /// Each payload is still hashed on its first read in the process and
+    /// refused there when it fails, and [`super::Workspace::scrub_workspace`]
+    /// checks every payload in the background, reports damaged digests and the
+    /// records that need them, and repairs the derived metadata projection and
+    /// source facts.
     pub fn recover(&mut self) -> crate::error::Result<super::RecoveryReport> {
-        let (staged, orphan_blobs) = {
-            // The exclusive lock is held across the sweep, so no commit is
-            // between blob staging and its transaction while orphans are
-            // removed, and two recoveries never sweep at once.
+        let (staged, orphan_blobs, did_full_sweep) = {
+            // The exclusive lock is held across the check/sweep, so no commit
+            // is between blob staging and its transaction while orphans are
+            // checked or removed, and two recoveries never sweep at once.
             let _guard = self.exclusive_sweep_lock()?;
             let transaction = self
                 .connection
                 .get_mut()
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let known = known_blob_digests(&transaction)?;
-            let removed = crate::payload::cleanup_orphans(&self.root, &known)?;
-            transaction.commit()?;
-            removed
+            let is_clean_blobs = !has_staging_entries(&self.root)?
+                && blob_tree_stamps_match(&transaction, &self.root)?;
+            if is_clean_blobs {
+                transaction.commit()?;
+                (0, 0, false)
+            } else {
+                let known = known_blob_digests(&transaction)?;
+                let (staged, orphans) = crate::payload::cleanup_orphans(&self.root, &known)?;
+                refresh_blob_shard_stamps(&transaction, &self.root)?;
+                transaction.commit()?;
+                (staged, orphans, true)
+            }
         };
-        let temporaries = crate::payload::cleanup_working_temporaries(&self.root)?;
+        let has_pending = has_attemptable_publications(&*self.ledger()?)?;
+        let temporaries = if has_pending || did_full_sweep {
+            crate::payload::cleanup_working_temporaries(&self.root)?
+        } else {
+            0
+        };
         let revision = self.require_head_identity()?;
-        self.require_head_manifest(revision)?;
-        let publications = self.publish_pending()?;
+        self.verify_head_for_recovery(revision, has_pending)?;
+        let publications = if has_pending {
+            self.publish_pending()?
+        } else {
+            self.require_restore_suppression()?;
+            Vec::new()
+        };
         #[cfg(feature = "trace-spec")]
         if let Ok(orphans_removed) = u64::try_from(orphan_blobs) {
             crate::trace::emit(crate::trace::Event::Recover { orphans_removed });
@@ -128,17 +251,33 @@ impl super::Workspace {
         Ok(revision)
     }
 
-    /// Require the head revision's manifest, rebuilt from its membership and
-    /// blob-journal rows, to match the digest its revision row committed.
+    /// Verify the head manifest for recovery.
     ///
-    /// Only ledger rows are read; payloads stay with the scrub.
-    fn require_head_manifest(
+    /// For a clean v2 head with no pending publications and a current map head
+    /// marker, verify the committed v2 manifest digest and both Merkle map
+    /// root nodes in O(1). For a v1 head, a stale map marker, or any head with
+    /// pending publications, reconstruct and verify the complete manifest
+    /// before anything publishes.
+    fn verify_head_for_recovery(
         &self,
         revision: mneme_core::WorkspaceRevisionId,
+        has_pending_publications: bool,
     ) -> crate::error::Result<()> {
         let db = self.ledger()?;
         let transaction = db.unchecked_transaction()?;
         let checked = super::require_revision_row(&transaction, revision).and_then(|row| {
+            let roots = super::manifestv2::verified_roots(&row)?;
+            if let Some(roots) = roots {
+                super::manifestv2::record_tree(&transaction, revision)
+                    .verify_root(roots.record_map_root)?;
+                super::manifestv2::blob_tree(&transaction, revision)
+                    .verify_root(roots.blob_map_root)?;
+                if !has_pending_publications
+                    && super::planning::is_source_index_current(&transaction)?
+                {
+                    return Ok(());
+                }
+            }
             let records = super::manifest_record_set(&transaction, row.sequence, revision)?;
             super::reconstructed_manifest(&transaction, &row, records)
         });
@@ -688,6 +827,249 @@ pub(super) fn lookup_stored_command(
     }))
 }
 
+/// Whether `staging/` currently holds any entries (staged files or in-flight
+/// commit markers).
+fn has_staging_entries(root: &std::path::Path) -> crate::error::Result<bool> {
+    let staging = root.join(crate::payload::STAGING_DIRECTORY);
+    if !staging.is_dir() {
+        return Ok(false);
+    }
+    let mut entries =
+        std::fs::read_dir(&staging).map_err(|error| crate::error::Failure::io(&staging, error))?;
+    Ok(entries
+        .next()
+        .transpose()
+        .map_err(|error| crate::error::Failure::io(&staging, error))?
+        .is_some())
+}
+
+/// Whether the ledger holds any publication intent that `publish_pending`
+/// should attempt (pending, failed, or unknown non-terminal state).
+fn has_attemptable_publications(connection: &rusqlite::Connection) -> crate::error::Result<bool> {
+    let exists: Option<i64> = connection
+        .query_row(
+            "SELECT 1 FROM publication_intents
+             WHERE state NOT IN ('published', 'diverged', 'suppressed')
+             LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+/// Collect the fixed-depth directory skeleton under `blobs/` (without reading
+/// the files inside shard directories).
+///
+/// Returns `None` if any directory cannot be stamped cleanly or the directory
+/// count exceeds [`MAX_SHARD_DIRECTORIES`], in which case the caller falls
+/// back to a full orphan sweep.
+fn blob_directory_skeleton(
+    root: &std::path::Path,
+) -> crate::error::Result<Option<std::collections::BTreeMap<String, DirStamp>>> {
+    let blob_root = root.join(crate::payload::BLOB_DIRECTORY);
+    if !blob_root.exists() {
+        return Ok(Some(std::collections::BTreeMap::new()));
+    }
+    let Some(root_stamp) = DirStamp::of(&blob_root) else {
+        return Ok(None);
+    };
+    let mut dirs = std::collections::BTreeMap::new();
+    dirs.insert(crate::payload::BLOB_DIRECTORY.to_owned(), root_stamp);
+    let mut stack: Vec<(std::path::PathBuf, String, u8)> =
+        vec![(blob_root, crate::payload::BLOB_DIRECTORY.to_owned(), 0)];
+    while let Some((dir_path, rel_path, depth)) = stack.pop() {
+        let entries = std::fs::read_dir(&dir_path)
+            .map_err(|error| crate::error::Failure::io(&dir_path, error))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| crate::error::Failure::io(&dir_path, error))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|error| crate::error::Failure::io(entry.path(), error))?;
+            if !file_type.is_dir() {
+                // Any stray file above the shard level falls back to full sweep.
+                return Ok(None);
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                return Ok(None);
+            };
+            let child_path = entry.path();
+            let Some(stamp) = DirStamp::of(&child_path) else {
+                return Ok(None);
+            };
+            let child_rel = format!("{rel_path}/{name}");
+            if dirs.len() >= MAX_SHARD_DIRECTORIES {
+                return Ok(None);
+            }
+            dirs.insert(child_rel.clone(), stamp);
+            let max_depth = if depth == 0
+                && (name == crate::dedup::CHUNK_DIRECTORY
+                    || name == crate::dedup::DICTIONARY_DIRECTORY)
+            {
+                2_u8
+            } else {
+                1_u8
+            };
+            if depth < max_depth {
+                stack.push((child_path, child_rel, depth.saturating_add(1)));
+            }
+        }
+    }
+    Ok(Some(dirs))
+}
+
+/// Whether `blob_shard_stamps` is initialized and matches every directory
+/// currently under `blobs/`.
+fn blob_tree_stamps_match(
+    connection: &rusqlite::Connection,
+    root: &std::path::Path,
+) -> crate::error::Result<bool> {
+    if !super::table_exists(connection, "blob_shard_stamps")? {
+        return Ok(false);
+    }
+    let ready = super::meta_blob_optional(connection, META_SHARD_STAMPS_READY)?;
+    if ready.as_deref() != Some(b"1".as_slice()) {
+        return Ok(false);
+    }
+    let Some(live) = blob_directory_skeleton(root)? else {
+        return Ok(false);
+    };
+    let mut statement = connection.prepare_cached(
+        "SELECT shard_path, dev, ino, byte_length, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec
+         FROM blob_shard_stamps",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut matched = 0_usize;
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        let stored = DirStamp {
+            dev: row.get(1)?,
+            ino: row.get(2)?,
+            byte_length: row.get(3)?,
+            mtime_sec: row.get(4)?,
+            mtime_nsec: row.get(5)?,
+            ctime_sec: row.get(6)?,
+            ctime_nsec: row.get(7)?,
+        };
+        if live.get(&path) != Some(&stored) {
+            return Ok(false);
+        }
+        matched = matched.saturating_add(1);
+    }
+    Ok(matched == live.len())
+}
+
+/// Replace `blob_shard_stamps` with the live `blobs/` directory skeleton and
+/// mark it ready inside the caller's write transaction.
+pub(super) fn refresh_blob_shard_stamps(
+    transaction: &rusqlite::Transaction<'_>,
+    root: &std::path::Path,
+) -> crate::error::Result<()> {
+    if !super::table_exists(transaction, "blob_shard_stamps")? {
+        return Ok(());
+    }
+    transaction.execute("DELETE FROM blob_shard_stamps", [])?;
+    let Some(live) = blob_directory_skeleton(root)? else {
+        transaction.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            rusqlite::params![META_SHARD_STAMPS_READY],
+        )?;
+        return Ok(());
+    };
+    let mut insert = transaction.prepare_cached(
+        "INSERT OR REPLACE INTO blob_shard_stamps
+         (shard_path, dev, ino, byte_length, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?;
+    for (path, stamp) in &live {
+        insert.execute(rusqlite::params![
+            path,
+            stamp.dev,
+            stamp.ino,
+            stamp.byte_length,
+            stamp.mtime_sec,
+            stamp.mtime_nsec,
+            stamp.ctime_sec,
+            stamp.ctime_nsec,
+        ])?;
+    }
+    drop(insert);
+    super::set_meta(transaction, META_SHARD_STAMPS_READY, b"1")?;
+    Ok(())
+}
+
+/// Update `blob_shard_stamps` for only the `O(Δ)` directories touched by a
+/// clean commit's staged blobs, inside the commit transaction.
+pub(super) fn record_staged_shard_stamps(
+    root: &std::path::Path,
+    transaction: &rusqlite::Transaction<'_>,
+    staged: &super::BlobIndex,
+    policy: crate::payload::StoragePolicy,
+) -> crate::error::Result<()> {
+    if staged.is_empty() || !super::table_exists(transaction, "blob_shard_stamps")? {
+        return Ok(());
+    }
+    let ready = super::meta_blob_optional(transaction, META_SHARD_STAMPS_READY)?;
+    if ready.as_deref() != Some(b"1".as_slice()) {
+        return Ok(());
+    }
+    if matches!(policy.chunking, crate::dedup::BlobChunking::FastCdc(_))
+        || matches!(
+            policy.compression,
+            crate::payload::BlobCompression::ZstdDictionary { .. }
+        )
+    {
+        transaction.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            rusqlite::params![META_SHARD_STAMPS_READY],
+        )?;
+        return Ok(());
+    }
+    let blob_root = root.join(crate::payload::BLOB_DIRECTORY);
+    let mut touched: std::collections::BTreeMap<String, std::path::PathBuf> =
+        std::collections::BTreeMap::new();
+    touched.insert(crate::payload::BLOB_DIRECTORY.to_owned(), blob_root.clone());
+    for (digest, _, _, _) in staged.values() {
+        let algo = digest.algorithm().symbol();
+        let hex = digest.to_hex();
+        let shard = &hex[0..2];
+        let algo_rel = format!("{}/{algo}", crate::payload::BLOB_DIRECTORY);
+        let shard_rel = format!("{algo_rel}/{shard}");
+        touched
+            .entry(algo_rel)
+            .or_insert_with(|| blob_root.join(algo));
+        touched
+            .entry(shard_rel)
+            .or_insert_with(|| blob_root.join(algo).join(shard));
+    }
+    let mut upsert = transaction.prepare_cached(
+        "INSERT OR REPLACE INTO blob_shard_stamps
+         (shard_path, dev, ino, byte_length, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?;
+    for (rel, path) in &touched {
+        let Some(stamp) = DirStamp::of(path) else {
+            drop(upsert);
+            transaction.execute(
+                "DELETE FROM meta WHERE key = ?1",
+                rusqlite::params![META_SHARD_STAMPS_READY],
+            )?;
+            return Ok(());
+        };
+        upsert.execute(rusqlite::params![
+            rel,
+            stamp.dev,
+            stamp.ino,
+            stamp.byte_length,
+            stamp.mtime_sec,
+            stamp.mtime_nsec,
+            stamp.ctime_sec,
+            stamp.ctime_nsec,
+        ])?;
+    }
+    Ok(())
+}
+
 /// The digests the ledger currently registers as blobs.
 fn known_blob_digests(
     connection: &rusqlite::Connection,
@@ -705,14 +1087,20 @@ fn known_blob_digests(
 
 /// The ledger facts of the blobs a load names.
 ///
-/// One statement reads the blob table in digest order and stops at the last
-/// wanted digest, so the work follows the wanted set instead of the whole blob
-/// inventory; a digest with no ledger row is simply absent from the result. The
-/// keys are the raw digest bytes, exactly as the ledger stores them.
+/// Small sets use primary-key point lookups in `O(k log N)`; larger sets scan
+/// the blob table once in digest order up to the last wanted digest. A digest
+/// with no ledger row is simply absent from the result. The keys are the raw
+/// digest bytes, exactly as the ledger stores them.
 pub(super) fn blob_lengths_for(
     connection: &rusqlite::Connection,
     wanted: &std::collections::BTreeSet<[u8; 32]>,
 ) -> crate::error::Result<super::BlobIndex> {
+    if wanted.is_empty() {
+        return Ok(super::BlobIndex::new());
+    }
+    if wanted.len() <= BLOB_POINT_LOOKUP_LIMIT {
+        return blob_lengths_point_lookup(connection, wanted);
+    }
     let Some(last) = wanted.iter().next_back().copied() else {
         return Ok(super::BlobIndex::new());
     };
@@ -744,6 +1132,30 @@ pub(super) fn blob_lengths_for(
             blob_record(key, &algorithm, &profile, &boundary, length).map(|record| (key, record))
         })
         .collect::<crate::error::Result<super::BlobIndex>>()?;
+    Ok(output)
+}
+
+fn blob_lengths_point_lookup(
+    connection: &rusqlite::Connection,
+    wanted: &std::collections::BTreeSet<[u8; 32]>,
+) -> crate::error::Result<super::BlobIndex> {
+    let mut statement = connection.prepare_cached(
+        "SELECT algorithm, profile, boundary, byte_length FROM blobs WHERE digest = ?1",
+    )?;
+    let mut output = super::BlobIndex::new();
+    for key in wanted {
+        let row: Option<(String, String, String, i64)> = statement
+            .query_row(rusqlite::params![key.as_slice()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .optional()?;
+        if let Some((algorithm, profile, boundary, length)) = row {
+            output.insert(
+                *key,
+                blob_record(*key, &algorithm, &profile, &boundary, length)?,
+            );
+        }
+    }
     Ok(output)
 }
 

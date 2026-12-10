@@ -54,8 +54,31 @@ CREATE TABLE IF NOT EXISTS documents (
 );
 CREATE INDEX IF NOT EXISTS documents_scope_path
     ON documents(scope, path, record_id);
+CREATE INDEX IF NOT EXISTS documents_path
+    ON documents(path, record_id) WHERE path IS NOT NULL;
 CREATE INDEX IF NOT EXISTS documents_source
     ON documents(source_revision_id, record_id) WHERE source_revision_id IS NOT NULL;
+"#;
+
+/// Additive SQLite DDL for document path, binding, and anchor head lookups.
+pub(super) const DOCUMENT_REF_PROJECTION_DDL: &str = r#"
+CREATE INDEX IF NOT EXISTS documents_path
+    ON documents(path, record_id) WHERE path IS NOT NULL;
+CREATE TABLE IF NOT EXISTS document_bindings (
+    record_id BLOB PRIMARY KEY,
+    revision_id BLOB NOT NULL,
+    document_id BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS document_bindings_document
+    ON document_bindings(document_id, record_id);
+CREATE TABLE IF NOT EXISTS document_anchors (
+    record_id BLOB PRIMARY KEY,
+    revision_id BLOB NOT NULL,
+    document_id BLOB NOT NULL,
+    anchor TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS document_anchors_document
+    ON document_anchors(document_id, anchor, record_id);
 "#;
 
 /// Indexed metadata row for one active entity record.
@@ -154,6 +177,69 @@ pub(super) fn migrate_metadata_projection(
         return check_projection_marker(&marker);
     }
     migrate_projection_in_transaction(root, connection)
+}
+
+/// Upgrade an existing ledger in place with the `documents_path` index and the
+/// `document_bindings` / `document_anchors` projection tables.
+pub(super) fn migrate_document_ref_projection(
+    root: &std::path::Path,
+    connection: &mut rusqlite::Connection,
+) -> crate::error::Result<()> {
+    if let Some(marker) =
+        super::meta_blob_optional(connection, super::META_DOCUMENT_REF_PROJECTION_FORMAT)?
+    {
+        return check_projection_marker(&marker);
+    }
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(marker) =
+        super::meta_blob_optional(&transaction, super::META_DOCUMENT_REF_PROJECTION_FORMAT)?
+    {
+        check_projection_marker(&marker)?;
+        transaction.commit()?;
+        return Ok(());
+    }
+    transaction.execute_batch(DOCUMENT_REF_PROJECTION_DDL)?;
+    rebuild_document_refs_in(&transaction, root)?;
+    super::set_meta(
+        &transaction,
+        super::META_DOCUMENT_REF_PROJECTION_FORMAT,
+        b"1",
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn rebuild_document_refs_in(
+    transaction: &rusqlite::Transaction<'_>,
+    root: &std::path::Path,
+) -> crate::error::Result<()> {
+    transaction.execute_batch("DELETE FROM document_bindings; DELETE FROM document_anchors;")?;
+    let stored = super::meta_blob(transaction, super::META_CURRENT_REVISION)?;
+    let context = super::revision_from_blob(&stored)?;
+    let forgotten = super::sweep::forgotten_suppressions_in(transaction)?;
+    let rows = select_active_document_ref_rows(transaction)?;
+    for entry in rows {
+        verify_and_upsert_active_row(transaction, root, entry, context, &forgotten)?;
+    }
+    Ok(())
+}
+
+fn select_active_document_ref_rows(
+    transaction: &rusqlite::Transaction<'_>,
+) -> crate::error::Result<Vec<ActiveMetadataRow>> {
+    let mut statement = transaction.prepare(
+        "SELECT r.record_id, r.revision_id, r.kind, r.envelope_digest, r.payload_digest,
+                r.full_digest
+         FROM record_membership m
+         JOIN records r ON r.record_id = m.record_id AND r.revision_id = m.revision_id
+         WHERE m.last_sequence IS NULL AND r.kind IN ('document-binding', 'document-anchor')
+         ORDER BY r.record_id, r.revision_id",
+    )?;
+    statement
+        .query_map([], map_active_metadata_row)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
 }
 
 fn migrate_projection_in_transaction(
@@ -323,6 +409,11 @@ pub(super) fn rebuild_from_ledger_in(
     for entry in rows {
         verify_and_upsert_active_row(transaction, root, entry, context, &forgotten)?;
     }
+    if super::table_exists(transaction, "document_bindings")?
+        && super::table_exists(transaction, "document_anchors")?
+    {
+        rebuild_document_refs_in(transaction, root)?;
+    }
     Ok(())
 }
 
@@ -385,6 +476,38 @@ impl super::Workspace {
         let page = query_documents_in(&transaction, query, max_rows, context)?;
         transaction.commit()?;
         Ok(page)
+    }
+
+    /// Projected current `DocumentBinding` record IDs for one document at the
+    /// head revision, or `None` when the document-ref projection is absent.
+    pub fn document_binding_ids(
+        &self,
+        document_id: mneme_core::RecordId,
+    ) -> crate::error::Result<Option<Vec<mneme_core::RecordId>>> {
+        let _fence = self.begin_read()?;
+        let context = self.current_revision()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
+        let ids = query_document_binding_ids_in(&transaction, document_id, context)?;
+        transaction.commit()?;
+        Ok(ids)
+    }
+
+    /// Projected current `DocumentAnchor` record IDs for one document (and
+    /// optional anchor name) at the head revision, or `None` when the
+    /// document-ref projection is absent.
+    pub fn document_anchor_ids(
+        &self,
+        document_id: mneme_core::RecordId,
+        anchor: Option<&str>,
+    ) -> crate::error::Result<Option<Vec<mneme_core::RecordId>>> {
+        let _fence = self.begin_read()?;
+        let context = self.current_revision()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
+        let ids = query_document_anchor_ids_in(&transaction, document_id, anchor, context)?;
+        transaction.commit()?;
+        Ok(ids)
     }
 
     /// Load and verify the current non-forgotten revision of one record by its
@@ -530,6 +653,12 @@ fn max_rows_usize(row_count: u32) -> crate::error::Result<usize> {
 fn clear_tables(transaction: &rusqlite::Transaction<'_>) -> crate::error::Result<()> {
     transaction
         .execute_batch("DELETE FROM entities; DELETE FROM relations; DELETE FROM documents;")?;
+    if super::table_exists(transaction, "document_bindings")? {
+        transaction.execute("DELETE FROM document_bindings", [])?;
+    }
+    if super::table_exists(transaction, "document_anchors")? {
+        transaction.execute("DELETE FROM document_anchors", [])?;
+    }
     Ok(())
 }
 
@@ -550,6 +679,18 @@ fn delete_record_id(
         "DELETE FROM documents WHERE record_id = ?1",
         rusqlite::params![bytes],
     )?;
+    if super::table_exists(transaction, "document_bindings")? {
+        transaction.execute(
+            "DELETE FROM document_bindings WHERE record_id = ?1",
+            rusqlite::params![bytes],
+        )?;
+    }
+    if super::table_exists(transaction, "document_anchors")? {
+        transaction.execute(
+            "DELETE FROM document_anchors WHERE record_id = ?1",
+            rusqlite::params![bytes],
+        )?;
+    }
     Ok(())
 }
 
@@ -572,6 +713,18 @@ fn delete_record_revision(
         "DELETE FROM documents WHERE record_id = ?1 AND revision_id = ?2",
         rusqlite::params![rid, rev],
     )?;
+    if super::table_exists(transaction, "document_bindings")? {
+        transaction.execute(
+            "DELETE FROM document_bindings WHERE record_id = ?1 AND revision_id = ?2",
+            rusqlite::params![rid, rev],
+        )?;
+    }
+    if super::table_exists(transaction, "document_anchors")? {
+        transaction.execute(
+            "DELETE FROM document_anchors WHERE record_id = ?1 AND revision_id = ?2",
+            rusqlite::params![rid, rev],
+        )?;
+    }
     Ok(())
 }
 
@@ -583,6 +736,8 @@ fn upsert_record(
         mneme_core::RecordKind::Entity => upsert_entity(transaction, record),
         mneme_core::RecordKind::Relation => upsert_relation(transaction, record),
         mneme_core::RecordKind::Document => upsert_document(transaction, record),
+        mneme_core::RecordKind::DocumentBinding => upsert_document_binding(transaction, record),
+        mneme_core::RecordKind::DocumentAnchor => upsert_document_anchor(transaction, record),
         mneme_core::RecordKind::SourceRevision
         | mneme_core::RecordKind::Episode
         | mneme_core::RecordKind::Assertion
@@ -592,12 +747,132 @@ fn upsert_record(
         | mneme_core::RecordKind::Proposal
         | mneme_core::RecordKind::Decision
         | mneme_core::RecordKind::RetentionDirective
-        | mneme_core::RecordKind::DocumentBinding
-        | mneme_core::RecordKind::DocumentAnchor
         | mneme_core::RecordKind::Comment
         | mneme_core::RecordKind::RecognitionRun
         | mneme_core::RecordKind::RecognitionSegment => Ok(()),
     }
+}
+
+fn upsert_document_binding(
+    transaction: &rusqlite::Transaction<'_>,
+    record: &mneme_core::RecordEnvelope,
+) -> crate::error::Result<()> {
+    if !super::table_exists(transaction, "document_bindings")? {
+        return Ok(());
+    }
+    let Some(document_id) = record.reference_target("document") else {
+        return Ok(());
+    };
+    transaction.execute(
+        "INSERT OR REPLACE INTO document_bindings (record_id, revision_id, document_id)
+         VALUES (?1, ?2, ?3)",
+        rusqlite::params![
+            record.record_id.as_bytes().as_slice(),
+            record.revision_id.as_bytes().as_slice(),
+            document_id.as_bytes().as_slice(),
+        ],
+    )?;
+    Ok(())
+}
+
+fn upsert_document_anchor(
+    transaction: &rusqlite::Transaction<'_>,
+    record: &mneme_core::RecordEnvelope,
+) -> crate::error::Result<()> {
+    if !super::table_exists(transaction, "document_anchors")? {
+        return Ok(());
+    }
+    let Some(document_id) = record.reference_target("document") else {
+        return Ok(());
+    };
+    let anchor = payload_text(&record.payload, "anchor").unwrap_or("");
+    transaction.execute(
+        "INSERT OR REPLACE INTO document_anchors (record_id, revision_id, document_id, anchor)
+         VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![
+            record.record_id.as_bytes().as_slice(),
+            record.revision_id.as_bytes().as_slice(),
+            document_id.as_bytes().as_slice(),
+            anchor,
+        ],
+    )?;
+    Ok(())
+}
+
+fn has_document_ref_projection(connection: &rusqlite::Connection) -> crate::error::Result<bool> {
+    if !super::table_exists(connection, "document_bindings")?
+        || !super::table_exists(connection, "document_anchors")?
+    {
+        return Ok(false);
+    }
+    let marker = super::meta_blob_optional(connection, super::META_DOCUMENT_REF_PROJECTION_FORMAT)?;
+    Ok(marker.as_deref() == Some(b"1".as_slice()))
+}
+
+fn query_document_binding_ids_in(
+    connection: &rusqlite::Connection,
+    document_id: mneme_core::RecordId,
+    context: mneme_core::WorkspaceRevisionId,
+) -> crate::error::Result<Option<Vec<mneme_core::RecordId>>> {
+    if !has_document_ref_projection(connection)? {
+        return Ok(None);
+    }
+    let mut statement = connection.prepare_cached(
+        "SELECT record_id FROM document_bindings WHERE document_id = ?1 ORDER BY record_id",
+    )?;
+    let rows = statement
+        .query_map(
+            rusqlite::params![document_id.as_bytes().as_slice()],
+            |row| row.get::<_, Vec<u8>>(0),
+        )?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    rows.iter()
+        .map(|bytes| super::record_id_from_blob(bytes, context))
+        .collect::<crate::error::Result<Vec<_>>>()
+        .map(Some)
+}
+
+fn query_document_anchor_ids_in(
+    connection: &rusqlite::Connection,
+    document_id: mneme_core::RecordId,
+    anchor: Option<&str>,
+    context: mneme_core::WorkspaceRevisionId,
+) -> crate::error::Result<Option<Vec<mneme_core::RecordId>>> {
+    if !has_document_ref_projection(connection)? {
+        return Ok(None);
+    }
+    let rows: Vec<Vec<u8>> = match anchor {
+        Some(name) => {
+            let mut statement = connection.prepare_cached(
+                "SELECT record_id FROM document_anchors
+                 WHERE document_id = ?1 AND anchor = ?2
+                 ORDER BY record_id",
+            )?;
+            statement
+                .query_map(
+                    rusqlite::params![document_id.as_bytes().as_slice(), name],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        }
+        None => {
+            let mut statement = connection.prepare_cached(
+                "SELECT record_id FROM document_anchors
+                 WHERE document_id = ?1
+                 ORDER BY record_id",
+            )?;
+            statement
+                .query_map(
+                    rusqlite::params![document_id.as_bytes().as_slice()],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        }
+    };
+    rows.iter()
+        .map(|bytes| super::record_id_from_blob(bytes, context))
+        .collect::<crate::error::Result<Vec<_>>>()
+        .map(Some)
 }
 
 pub(super) fn payload_symbol(payload: &mneme_core::Payload, field: &str) -> String {
