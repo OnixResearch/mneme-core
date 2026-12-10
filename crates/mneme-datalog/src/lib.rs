@@ -94,6 +94,7 @@ pub mod egraph;
 pub mod envelopes;
 pub mod justification;
 pub mod maintained;
+pub mod orchestra;
 pub mod repl;
 pub mod resolution;
 pub mod temporal;
@@ -158,6 +159,12 @@ pub type JustificationId = justification::NodeId;
 pub use maintained::{
     StandingQuery, StandingViewLimits, StandingViewOutcome, StandingViewRefresh,
     StandingViewRequest, StandingViews,
+};
+pub use orchestra::{
+    ClaimSnapshot, DEFAULT_MAX_ADMITTED_STEPS, DEFAULT_MAX_TOTAL_COST_UNITS, DEFAULT_MIN_VOI_PPM,
+    HARD_MAX_ADMITTED_STEPS, HARD_MAX_TOTAL_COST_UNITS, MAX_WORKFLOW_STEPS, OrchestraBudget,
+    OrchestraContext, OrchestraError, OrchestraFact, OrchestraPlan, PlannedStep, StepDecision,
+    StepGuard, VOI_PPM_SCALE, WorkflowSpec, WorkflowStep, plan_workflow, plan_workflow_in_build,
 };
 pub use repl::{ReplLimits, ReplSession, ReplSessionRequest, ReplStepSummary};
 pub use temporal::{DEFAULT_MAX_INTERVALS_PER_FACT, FactValidity, IntervalSet};
