@@ -10,6 +10,7 @@
 pub mod command;
 pub mod error;
 pub mod federation;
+pub mod molten;
 mod recall;
 pub mod service;
 
