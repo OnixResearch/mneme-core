@@ -855,9 +855,52 @@ impl<'w> TargetedContext<'w> {
     }
 
     fn document_id_by_path(&self, path: &str) -> Result<Option<mneme_core::RecordId>> {
-        Ok(self
-            .document_by_path(path)?
-            .map(|document| document.record.record_id))
+        self.document_id_by_path_expecting(path, None)
+    }
+
+    /// Resolve `path` to its committed document id, reusing `verified` without
+    /// a second Merkle map walk when the live head projection already names
+    /// that exact document and path.
+    fn document_id_by_path_expecting(
+        &self,
+        path: &str,
+        verified: Option<&DocumentView>,
+    ) -> Result<Option<mneme_core::RecordId>> {
+        if self.is_live_head()? {
+            let page = self
+                .workspace
+                .query_documents(&mneme_store::DocumentQuery {
+                    scope: None,
+                    path: Some(path.to_owned()),
+                    after: None,
+                    limit: Some(2),
+                })?;
+            if self.is_live_head()? {
+                if page.items.len() > 1 {
+                    return Err(DocumentError::Conflict(
+                        "two committed documents share one logical path",
+                    ));
+                }
+                if let Some(meta) = page.items.first() {
+                    if let Some(doc) = verified
+                        && doc.record.record_id == meta.record_id
+                        && doc.path.as_deref() == Some(path)
+                    {
+                        return Ok(Some(meta.record_id));
+                    }
+                    if let Some(doc) = self.document(meta.record_id)?
+                        && doc.path.as_deref() == Some(path)
+                    {
+                        return Ok(Some(doc.record.record_id));
+                    }
+                    let fallback = self.fallback()?;
+                    return Ok(fallback.paths.get(path).copied());
+                }
+                return Ok(None);
+            }
+        }
+        let fallback = self.fallback()?;
+        Ok(fallback.paths.get(path).copied())
     }
 
     fn document_by_path(&self, path: &str) -> Result<Option<DocumentView>> {
@@ -2047,24 +2090,33 @@ impl<'w> Documents<'w> {
             })
             .collect::<Result<Vec<_>>>()?;
         let fingerprint = batch_fingerprint(&request, &files)?;
-        let outcome = match self.workspace.replay_outcome(
+        let (outcome, committed_ids) = match self.workspace.replay_outcome(
             &request.actor,
             &request.scope,
             &request.idempotency_key,
             &fingerprint,
         )? {
-            Some(outcome) => outcome,
-            None => self.commit_batch(&request, &files, fingerprint)?,
+            Some(outcome) => (outcome, None),
+            None => {
+                let (outcome, ids) = self.commit_batch(&request, &files, fingerprint)?;
+                (outcome, Some(ids))
+            }
         };
         let context = TargetedContext::open(self.workspace, Some(outcome.revision))?;
         request
             .documents
             .iter()
-            .map(|document| {
+            .enumerate()
+            .map(|(index, document)| {
+                let document_id = document.document_id.or_else(|| {
+                    committed_ids
+                        .as_ref()
+                        .and_then(|ids| ids.get(index).copied())
+                });
                 revision_from_context(
                     &context,
                     &request.scope,
-                    document.document_id,
+                    document_id,
                     &document.path,
                     &outcome,
                 )
@@ -2078,12 +2130,13 @@ impl<'w> Documents<'w> {
         request: &BatchImportRequest,
         files: &[Vec<u8>],
         fingerprint: mneme_core::ContentDigest,
-    ) -> Result<mneme_store::CommitOutcome> {
+    ) -> Result<(mneme_store::CommitOutcome, Vec<mneme_core::RecordId>)> {
         // A member commits its source, document and anchor records; reserve for
         // the first two and let anchors extend past the reservation.
         let mut records = Vec::with_capacity(files.len().saturating_mul(2));
         let mut source_blobs = Vec::with_capacity(files.len());
         let mut import_candidates = Vec::with_capacity(files.len());
+        let mut document_ids = Vec::with_capacity(files.len());
         let pinned_generation = {
             let context = TargetedContext::open(self.workspace, Some(request.base_revision))?;
             let generation = context.eligibility_generation();
@@ -2091,6 +2144,7 @@ impl<'w> Documents<'w> {
                 let prepared =
                     self.prepare_source_with(&context, &request.member(document), bytes)?;
                 self.require_valid(&prepared)?;
+                document_ids.push(prepared.document_id);
                 records.extend(prepared.records);
                 source_blobs.push(prepared.source_blob);
                 import_candidates.push(mneme_store::ImportCandidateDraft {
@@ -2101,7 +2155,7 @@ impl<'w> Documents<'w> {
             generation
         };
         self.workspace.recheck_generation(pinned_generation)?;
-        Ok(self.workspace.commit_bound(
+        let outcome = self.workspace.commit_bound(
             mneme_store::CommitCommand {
                 base: request.base_revision,
                 actor: request.actor.clone(),
@@ -2114,7 +2168,8 @@ impl<'w> Documents<'w> {
                 retention: None,
             },
             fingerprint,
-        )?)
+        )?;
+        Ok((outcome, document_ids))
     }
 
     /// Create a document from exact supplied bytes, without updating a document
@@ -2994,7 +3049,8 @@ fn load_existing_document(
         }
     }
     if let Some(document_id) = request.document_id
-        && let Some(existing_id) = context.document_id_by_path(&request.path)?
+        && let Some(existing_id) =
+            context.document_id_by_path_expecting(&request.path, existing.as_ref())?
         && document_id != existing_id
     {
         return Err(DocumentError::Conflict("document path is already in use"));

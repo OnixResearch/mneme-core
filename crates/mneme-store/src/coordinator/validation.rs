@@ -342,31 +342,25 @@ pub(super) fn validate_snapshot_sources(
     Ok(())
 }
 
-pub(super) fn candidate_matches(
-    candidate: &crate::requests::ImportCandidateDraft,
+pub(super) fn candidate_key(
     record: &mneme_core::RecordEnvelope,
-) -> bool {
+) -> Option<(&str, mneme_core::ContentDigest, u64)> {
     if record.kind != mneme_core::RecordKind::SourceRevision {
-        return false;
+        return None;
     }
     let path = record
         .payload
         .get("path-hint")
-        .and_then(mneme_core::Value::as_string);
+        .and_then(mneme_core::Value::as_string)?;
     let content = record.payload.get("content").and_then(|value| {
         mneme_core::SourceContent::from_value(value, &mneme_core::Path::root()).ok()
     });
-    let retained = match content {
-        Some(mneme_core::SourceContent::Retained(retained)) => Some(retained),
+    match content {
+        Some(mneme_core::SourceContent::Retained(retained)) => {
+            Some((path, retained.digest(), retained.byte_length()))
+        }
         _ => None,
-    };
-    path == Some(candidate.path.as_str())
-        && retained
-            .map(|retained| {
-                retained.digest() == candidate.digest()
-                    && retained.byte_length() == candidate.bytes.len() as u64
-            })
-            .unwrap_or(false)
+    }
 }
 
 pub(super) fn source_binding(

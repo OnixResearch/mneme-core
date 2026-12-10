@@ -1583,7 +1583,7 @@ impl From<Vec<crate::lifecycle::RetentionSuppression>> for ForgottenSuppressions
 pub(super) fn all_suppressions(
     connection: &rusqlite::Connection,
 ) -> crate::error::Result<Vec<crate::lifecycle::RetentionSuppression>> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT operation_id, target_id, target_revision, target_kind, mode, content_digest,
                 generation
          FROM retention_suppressions ORDER BY operation_id, target_id, target_revision",

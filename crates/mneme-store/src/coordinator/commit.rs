@@ -812,15 +812,30 @@ impl super::Workspace {
         records: &[mneme_core::RecordEnvelope],
         staged: &mut super::BlobIndex,
     ) -> crate::error::Result<()> {
+        if candidates.is_empty() {
+            return Ok(());
+        }
         let policy = self.storage_policy();
         let is_encrypted = self.prepare_scope_encryption(scope)?;
         debug_assert!(!self.root.as_os_str().is_empty());
+        let mut by_key: std::collections::BTreeMap<
+            (&str, mneme_core::ContentDigest, u64),
+            &mneme_core::RecordEnvelope,
+        > = std::collections::BTreeMap::new();
+        for record in records {
+            if let Some(key) = super::validation::candidate_key(record) {
+                by_key.entry(key).or_insert(record);
+            }
+        }
         for candidate in candidates {
             crate::payload::validate_relative_path(&candidate.path)?;
             let current = crate::payload::read_working_file(&self.root, &candidate.path)?;
-            let matching_record = records
-                .iter()
-                .find(|record| super::validation::candidate_matches(candidate, record));
+            let digest = candidate.digest();
+            let byte_length = u64::try_from(candidate.bytes.len())
+                .map_err(|_| crate::error::Failure::ValueOutOfRange("candidate length"))?;
+            let matching_record = by_key
+                .get(&(candidate.path.as_str(), digest, byte_length))
+                .copied();
             if current.as_deref() != Some(candidate.bytes.as_slice()) || matching_record.is_none() {
                 return Err(crate::error::Failure::InvalidCandidate {
                     path: candidate.path.clone(),
@@ -829,7 +844,6 @@ impl super::Workspace {
             let media_type = matching_record
                 .and_then(super::validation::retained_source_media_type)
                 .map(|(_, media_type)| media_type);
-            let digest = candidate.digest();
             let staged_blob = if is_encrypted {
                 let (blob, _slot) = crate::payload::stage_encrypted_with_policy(
                     &self.root,
@@ -1218,19 +1232,21 @@ impl super::Workspace {
         transaction: &rusqlite::Transaction<'_>,
         staged: &super::BlobIndex,
     ) -> crate::error::Result<()> {
+        let mut lookup = transaction
+            .prepare_cached("SELECT profile, boundary, byte_length FROM blobs WHERE digest = ?1")?;
+        let mut insert = transaction.prepare_cached(
+            "INSERT INTO blobs (digest, algorithm, profile, boundary, byte_length)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
         for (key, (digest, length, profile, boundary)) in staged {
-            let existing = transaction
-                .query_row(
-                    "SELECT profile, boundary, byte_length FROM blobs WHERE digest = ?1",
-                    rusqlite::params![key.as_slice()],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, i64>(2)?,
-                        ))
-                    },
-                )
+            let existing = lookup
+                .query_row(rusqlite::params![key.as_slice()], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })
                 .optional()?;
             if let Some((existing_profile, existing_boundary, existing_length)) = existing {
                 if existing_profile != profile.symbol()
@@ -1243,17 +1259,13 @@ impl super::Workspace {
                     });
                 }
             } else {
-                transaction.execute(
-                    "INSERT INTO blobs (digest, algorithm, profile, boundary, byte_length)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    rusqlite::params![
-                        key.as_slice(),
-                        digest.algorithm().symbol(),
-                        profile.symbol(),
-                        boundary.symbol(),
-                        super::db_i64(*length, "blob length")?,
-                    ],
-                )?;
+                insert.execute(rusqlite::params![
+                    key.as_slice(),
+                    digest.algorithm().symbol(),
+                    profile.symbol(),
+                    boundary.symbol(),
+                    super::db_i64(*length, "blob length")?,
+                ])?;
             }
         }
         Ok(())
@@ -1263,25 +1275,25 @@ impl super::Workspace {
         transaction: &rusqlite::Transaction<'_>,
         records: &[mneme_core::RecordEnvelope],
     ) -> crate::error::Result<()> {
+        let mut insert = transaction.prepare_cached(
+            "INSERT INTO records (record_id, revision_id, kind, schema_version, scope,
+                 recorded_at_ns, recorded_order, envelope_digest, payload_digest, full_digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
         for record in records {
             let full = record.full_digest();
-            transaction.execute(
-                "INSERT INTO records (record_id, revision_id, kind, schema_version, scope,
-                     recorded_at_ns, recorded_order, envelope_digest, payload_digest, full_digest)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                rusqlite::params![
-                    record.record_id.as_bytes().as_slice(),
-                    record.revision_id.as_bytes().as_slice(),
-                    record.kind.symbol(),
-                    i64::from(record.schema_version),
-                    record.scope.to_string(),
-                    record.recorded.at().nanos(),
-                    super::db_i64(record.recorded.revision_order(), "revision order")?,
-                    full.as_bytes().as_slice(),
-                    record.payload_digest().as_bytes().as_slice(),
-                    full.as_bytes().as_slice(),
-                ],
-            )?;
+            insert.execute(rusqlite::params![
+                record.record_id.as_bytes().as_slice(),
+                record.revision_id.as_bytes().as_slice(),
+                record.kind.symbol(),
+                i64::from(record.schema_version),
+                record.scope.to_string(),
+                record.recorded.at().nanos(),
+                super::db_i64(record.recorded.revision_order(), "revision order")?,
+                full.as_bytes().as_slice(),
+                record.payload_digest().as_bytes().as_slice(),
+                full.as_bytes().as_slice(),
+            ])?;
         }
         Ok(())
     }
@@ -1298,16 +1310,16 @@ impl super::Workspace {
     ) -> crate::error::Result<()> {
         let closing = super::db_i64(prepared.next_sequence.saturating_sub(1), "sequence")?;
         let membership = &prepared.plan.membership;
+        let mut close_stmt = transaction.prepare_cached(
+            "UPDATE record_membership SET last_sequence = ?1
+             WHERE record_id = ?2 AND revision_id = ?3 AND last_sequence IS NULL",
+        )?;
         for (record_id, revision_id) in &membership.closed {
-            let closed = transaction.execute(
-                "UPDATE record_membership SET last_sequence = ?1
-                 WHERE record_id = ?2 AND revision_id = ?3 AND last_sequence IS NULL",
-                rusqlite::params![
-                    closing,
-                    record_id.as_bytes().as_slice(),
-                    revision_id.as_bytes().as_slice(),
-                ],
-            )?;
+            let closed = close_stmt.execute(rusqlite::params![
+                closing,
+                record_id.as_bytes().as_slice(),
+                revision_id.as_bytes().as_slice(),
+            ])?;
             if closed != 1 {
                 return Err(crate::error::Failure::Integrity {
                     revision: prepared.base,
@@ -1316,17 +1328,18 @@ impl super::Workspace {
                 });
             }
         }
+        let next_seq = super::db_i64(prepared.next_sequence, "sequence")?;
+        let mut open_stmt = transaction.prepare_cached(
+            "INSERT INTO record_membership
+                 (record_id, revision_id, first_sequence, last_sequence)
+             VALUES (?1, ?2, ?3, NULL)",
+        )?;
         for (record_id, revision_id) in &membership.opened {
-            transaction.execute(
-                "INSERT INTO record_membership
-                     (record_id, revision_id, first_sequence, last_sequence)
-                 VALUES (?1, ?2, ?3, NULL)",
-                rusqlite::params![
-                    record_id.as_bytes().as_slice(),
-                    revision_id.as_bytes().as_slice(),
-                    super::db_i64(prepared.next_sequence, "sequence")?,
-                ],
-            )?;
+            open_stmt.execute(rusqlite::params![
+                record_id.as_bytes().as_slice(),
+                revision_id.as_bytes().as_slice(),
+                next_seq,
+            ])?;
         }
         Ok(())
     }
@@ -1337,19 +1350,19 @@ impl super::Workspace {
         prepared: &super::PreparedCommit,
     ) -> crate::error::Result<()> {
         let sequence = super::db_i64(prepared.next_sequence, "sequence")?;
+        let mut add_stmt = transaction.prepare_cached(
+            "INSERT INTO revision_blob_changes (revision_sequence, digest, change)
+             VALUES (?1, ?2, 'add')",
+        )?;
         for digest in &prepared.plan.blobs_added {
-            transaction.execute(
-                "INSERT INTO revision_blob_changes (revision_sequence, digest, change)
-                 VALUES (?1, ?2, 'add')",
-                rusqlite::params![sequence, digest.as_bytes().as_slice()],
-            )?;
+            add_stmt.execute(rusqlite::params![sequence, digest.as_bytes().as_slice()])?;
         }
+        let mut remove_stmt = transaction.prepare_cached(
+            "INSERT INTO revision_blob_changes (revision_sequence, digest, change)
+             VALUES (?1, ?2, 'remove')",
+        )?;
         for digest in &prepared.plan.blobs_removed {
-            transaction.execute(
-                "INSERT INTO revision_blob_changes (revision_sequence, digest, change)
-                 VALUES (?1, ?2, 'remove')",
-                rusqlite::params![sequence, digest.as_bytes().as_slice()],
-            )?;
+            remove_stmt.execute(rusqlite::params![sequence, digest.as_bytes().as_slice()])?;
         }
         Ok(())
     }
@@ -1598,11 +1611,14 @@ impl super::Workspace {
         &self,
         records: &[mneme_core::RecordEnvelope],
     ) -> crate::error::Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let db = self.ledger()?;
+        let mut statement = db.prepare_cached("SELECT 1 FROM records WHERE revision_id = ?1")?;
         for record in records {
-            let exists: Option<i64> = self
-                .ledger()?
+            let exists: Option<i64> = statement
                 .query_row(
-                    "SELECT 1 FROM records WHERE revision_id = ?1",
                     rusqlite::params![record.revision_id.as_bytes().as_slice()],
                     |row| row.get(0),
                 )

@@ -30,7 +30,7 @@ pub(super) const META_SHARD_STAMPS_READY: &str = "blob_shard_stamps_ready";
 
 /// Maximum `wanted` set size for indexed primary-key blob lookups before
 /// switching to a single sorted table scan.
-const BLOB_POINT_LOOKUP_LIMIT: usize = 64;
+const BLOB_POINT_LOOKUP_LIMIT: usize = 4_096;
 
 /// Maximum directories `blob_directory_skeleton` inspects under `blobs/`.
 ///
