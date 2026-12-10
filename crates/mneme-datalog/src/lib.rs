@@ -87,6 +87,7 @@ pub fn validate_vault_alias(alias: &str) -> Result<(), Error> {
 }
 
 pub mod bounds;
+pub mod causality;
 pub mod dualgraph;
 pub mod egraph;
 pub mod envelopes;
@@ -102,6 +103,13 @@ pub use bounds::{
     SynthesizedAttackKind, UnitError, check_envelopes_overlap, compare_quantities,
     extract_and_check_view_bounds, normalize_compatible_units, synthesize_quantitative_attacks,
     synthesize_stale_regime_attacks,
+};
+pub use causality::{
+    ADJUSTED_FOR_RELATION, ADJUSTED_FOR_RELATION_ALT, CAUSES_RELATION, CONFOUNDS_RELATION,
+    CausalAssessment, CausalError, CausalGraph, CausalPath, CausalStep,
+    DEFAULT_MAX_ADJUSTMENT_SETS, DEFAULT_MAX_BACKDOOR_PATHS, EdgeDirection, EvidenceRegime,
+    INTERVENES_ON_RELATION, INTERVENES_ON_RELATION_ALT, IdentifiabilityStatus,
+    UNOBSERVED_CONFOUNDER_RELATION, UNOBSERVED_CONFOUNDER_RELATION_ALT,
 };
 pub use dualgraph::{
     ANCHORED_TO_PREDICATE, ANCHORED_TO_RELATION, ASSET_ENTITY_TYPES, ASSET_PREDICATE, AssetKind,
