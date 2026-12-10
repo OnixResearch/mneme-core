@@ -7,9 +7,11 @@
 
 pub mod antichain;
 pub mod aspic;
+pub mod aumann;
 pub mod calculus;
 pub mod captures;
 pub mod traits;
+pub mod voi;
 
 /// The policy predicate used for action-completion claims.
 pub const ACTION_COMPLETED_PREDICATE: &str = "action-completed";
