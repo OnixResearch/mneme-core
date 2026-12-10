@@ -1061,15 +1061,15 @@ fn format_bound_expr(op: &BoundOp, threshold: &ScaledQuantity) -> String {
     }
 }
 
-/// Extract structured [`MetricBound`]s and [`MetricObservation`]s from all unsuppressed,
-/// authorized records in `view`, then run quantitative contradiction synthesis and
-/// stale-regime undercut detection.
+/// Extract structured [`MetricBound`]s and [`MetricObservation`]s from all active,
+/// unsuppressed, authorized records in `view`, then run quantitative contradiction
+/// synthesis and stale-regime undercut detection.
 pub fn extract_and_check_view_bounds(view: &mneme_memory::View) -> Vec<SynthesizedAttack> {
     let mut bounds = Vec::new();
     let mut observations = Vec::new();
 
     for record in &view.snapshot().records {
-        if view.suppression_for(record).is_some() || !view.access().allows(&record.scope) {
+        if !crate::envelopes::is_active_view_record(view, record) {
             continue;
         }
         let record_regime = crate::envelopes::ValidityEnvelope::from_record(record);

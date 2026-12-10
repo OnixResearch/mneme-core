@@ -934,7 +934,7 @@ impl RegimeDriftWatch {
     pub fn sync_view(&mut self, view: &mneme_memory::View) -> Vec<RegimeDriftTransition> {
         let mut live_envelopes = std::collections::BTreeMap::new();
         for record in &view.snapshot().records {
-            if view.suppression_for(record).is_some() || !view.access().allows(&record.scope) {
+            if !is_active_view_record(view, record) {
                 continue;
             }
             if let Some(envelope) = ValidityEnvelope::from_record(record) {
@@ -982,6 +982,24 @@ pub fn extract_world_state_from_view(
     extract_world_state_with_sources(view).0
 }
 
+pub(crate) fn is_active_view_record(
+    view: &mneme_memory::View,
+    record: &mneme_core::RecordEnvelope,
+) -> bool {
+    if view.suppression_for(record).is_some() || !view.access().allows(&record.scope) {
+        return false;
+    }
+    if record.kind == mneme_core::RecordKind::Assertion
+        && matches!(
+            record.assertion_lifecycle(),
+            Some(mneme_core::Lifecycle::Retracted | mneme_core::Lifecycle::Superseded)
+        )
+    {
+        return false;
+    }
+    true
+}
+
 /// Extract current world-state facts along with the originating [`mneme_core::RecordId`]
 /// for each fact key.
 pub(crate) fn extract_world_state_with_sources(
@@ -994,7 +1012,7 @@ pub(crate) fn extract_world_state_with_sources(
     let mut sources = std::collections::BTreeMap::new();
 
     for record in &view.snapshot().records {
-        if view.suppression_for(record).is_some() || !view.access().allows(&record.scope) {
+        if !is_active_view_record(view, record) {
             continue;
         }
         extract_record_world_facts(record, &mut world_state, &mut sources);
@@ -1078,15 +1096,15 @@ fn extract_record_world_facts(
     }
 }
 
-/// Evaluate every structured [`ValidityEnvelope`] present on unsuppressed, authorized
-/// records in `view` against the view's extracted world state.
+/// Evaluate every structured [`ValidityEnvelope`] present on active, unsuppressed,
+/// authorized records in `view` against the view's extracted world state.
 pub fn evaluate_view_envelopes(
     view: &mneme_memory::View,
 ) -> std::collections::BTreeMap<mneme_core::RecordId, RegimeStatus> {
     let world_state = extract_world_state_from_view(view);
     let mut results = std::collections::BTreeMap::new();
     for record in &view.snapshot().records {
-        if view.suppression_for(record).is_some() || !view.access().allows(&record.scope) {
+        if !is_active_view_record(view, record) {
             continue;
         }
         if let Some(envelope) = ValidityEnvelope::from_record(record) {

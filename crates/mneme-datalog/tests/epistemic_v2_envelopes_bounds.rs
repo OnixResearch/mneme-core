@@ -678,3 +678,181 @@ fn view_extraction_envelopes_bounds_and_watch_bundle() {
     let bundle = mneme_datalog::regime_drift_watch_bundle("w16-regime-drift");
     assert!(bundle.validate().is_ok());
 }
+
+#[test]
+fn retracted_and_superseded_assertions_are_excluded_from_envelopes_and_bounds() {
+    let scope = test_scope();
+
+    let retracted_world = make_envelope(
+        50,
+        mneme_core::RecordKind::Assertion,
+        &scope,
+        mneme_core::Payload::new([
+            (
+                mneme_core::Symbol::from("predicate"),
+                mneme_core::Value::symbol("vault_size"),
+            ),
+            (
+                mneme_core::Symbol::from("value"),
+                mneme_core::Value::integer(99_999),
+            ),
+            (
+                mneme_core::Symbol::from("polarity"),
+                mneme_core::Value::symbol("affirm"),
+            ),
+            (
+                mneme_core::Symbol::from("lifecycle"),
+                mneme_core::Value::symbol("retracted"),
+            ),
+        ]),
+    );
+
+    let env = mneme_datalog::ValidityEnvelope::new(vec![mneme_datalog::RegimePredicate::new(
+        "vault_size",
+        mneme_datalog::RegimeOp::Lte,
+        mneme_datalog::RegimeExpected::single(mneme_datalog::RegimeValue::integer(1_000)),
+    )]);
+
+    let superseded_bound = mneme_datalog::MetricBound {
+        record_id: rec_id(51),
+        entity: "mneme-store".to_owned(),
+        metric: "save_p95".to_owned(),
+        op: mneme_datalog::BoundOp::Le,
+        threshold: mneme_datalog::ScaledQuantity::integer(10, "ms"),
+        regime: None,
+    };
+    let superseded_record = make_envelope(
+        51,
+        mneme_core::RecordKind::Assertion,
+        &scope,
+        mneme_core::Payload::new([
+            (
+                mneme_core::Symbol::from("lifecycle"),
+                mneme_core::Value::symbol("superseded"),
+            ),
+            (
+                mneme_core::Symbol::from("validity-envelope"),
+                env.to_preserves_value(),
+            ),
+            (
+                mneme_core::Symbol::from("metric-bound"),
+                mneme_core::Value::string(
+                    serde_json::to_string(&superseded_bound).expect("serialize bound"),
+                ),
+            ),
+        ]),
+    );
+
+    let active_world = make_envelope(
+        52,
+        mneme_core::RecordKind::Assertion,
+        &scope,
+        mneme_core::Payload::new([
+            (
+                mneme_core::Symbol::from("predicate"),
+                mneme_core::Value::symbol("vault_size"),
+            ),
+            (
+                mneme_core::Symbol::from("value"),
+                mneme_core::Value::integer(500),
+            ),
+            (
+                mneme_core::Symbol::from("polarity"),
+                mneme_core::Value::symbol("affirm"),
+            ),
+            (
+                mneme_core::Symbol::from("lifecycle"),
+                mneme_core::Value::symbol("accepted"),
+            ),
+        ]),
+    );
+
+    let active_bound = mneme_datalog::MetricBound {
+        record_id: rec_id(53),
+        entity: "mneme-store".to_owned(),
+        metric: "save_p95".to_owned(),
+        op: mneme_datalog::BoundOp::Le,
+        threshold: mneme_datalog::ScaledQuantity::integer(50, "ms"),
+        regime: None,
+    };
+    let active_record = make_envelope(
+        53,
+        mneme_core::RecordKind::Assertion,
+        &scope,
+        mneme_core::Payload::new([
+            (
+                mneme_core::Symbol::from("lifecycle"),
+                mneme_core::Value::symbol("accepted"),
+            ),
+            (
+                mneme_core::Symbol::from("validity-envelope"),
+                env.to_preserves_value(),
+            ),
+            (
+                mneme_core::Symbol::from("metric-bound"),
+                mneme_core::Value::string(
+                    serde_json::to_string(&active_bound).expect("serialize bound"),
+                ),
+            ),
+        ]),
+    );
+
+    let obs = mneme_datalog::MetricObservation {
+        record_id: rec_id(54),
+        entity: "mneme-store".to_owned(),
+        metric: "save_p95".to_owned(),
+        observed: mneme_datalog::ScaledQuantity::integer(25, "ms"),
+        regime: None,
+        from_oracle_verdict: false,
+    };
+    let obs_record = make_envelope(
+        54,
+        mneme_core::RecordKind::OracleVerdict,
+        &scope,
+        mneme_core::Payload::new([(
+            mneme_core::Symbol::from("metric-observation"),
+            mneme_core::Value::string(serde_json::to_string(&obs).expect("serialize obs")),
+        )]),
+    );
+
+    let view = make_view(
+        vec![
+            retracted_world,
+            superseded_record,
+            active_world,
+            active_record,
+            obs_record,
+        ],
+        &scope,
+    );
+
+    let ws = mneme_datalog::extract_world_state_from_view(&view);
+    assert_eq!(
+        ws.get("vault_size"),
+        Some(&mneme_datalog::RegimeValue::integer(500)),
+        "retracted world-state assertion must not pollute world_state"
+    );
+
+    let statuses = mneme_datalog::evaluate_view_envelopes(&view);
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(
+        statuses.get(&rec_id(53)),
+        Some(&mneme_datalog::RegimeStatus::Current)
+    );
+    assert!(!statuses.contains_key(&rec_id(51)));
+
+    let mut watch = mneme_datalog::RegimeDriftWatch::new();
+    let _ = watch.sync_view(&view);
+    assert!(watch.tracker().status(rec_id(51)).is_none());
+    assert_eq!(
+        watch.tracker().status(rec_id(53)),
+        Some(&mneme_datalog::RegimeStatus::Current)
+    );
+
+    // 25ms satisfies active bound (<= 50ms) and must NOT synthesize an attack against superseded (<= 10ms).
+    let attacks = mneme_datalog::extract_and_check_view_bounds(&view);
+    assert!(
+        attacks.is_empty(),
+        "superseded bound must not produce quantitative attacks: {attacks:?}"
+    );
+}
