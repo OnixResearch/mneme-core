@@ -86,8 +86,10 @@ pub fn validate_vault_alias(alias: &str) -> Result<(), Error> {
     Ok(())
 }
 
+pub mod bounds;
 pub mod dualgraph;
 pub mod egraph;
+pub mod envelopes;
 pub mod justification;
 pub mod maintained;
 pub mod repl;
@@ -95,6 +97,12 @@ pub mod resolution;
 pub mod temporal;
 pub mod watch;
 pub mod zset;
+pub use bounds::{
+    BoundOp, EnvelopeOverlap, MetricBound, MetricObservation, ScaledQuantity, SynthesizedAttack,
+    SynthesizedAttackKind, UnitError, check_envelopes_overlap, compare_quantities,
+    extract_and_check_view_bounds, normalize_compatible_units, synthesize_quantitative_attacks,
+    synthesize_stale_regime_attacks,
+};
 pub use dualgraph::{
     ANCHORED_TO_PREDICATE, ANCHORED_TO_RELATION, ASSET_ENTITY_TYPES, ASSET_PREDICATE, AssetKind,
     COVERED_ASSET_PREDICATE, DERIVED_FROM_RELATION, DUAL_GRAPH_BUNDLE_ID,
@@ -113,6 +121,11 @@ pub use egraph::{
     MergeAssertion, MergeProof, MergeProvenanceMode, SKOLEM_ECLASS_LABEL, StoredENode, TermExpr,
     UNION_HEAD_PREDICATE, UnionFind, UnionStatus, WeightedCost, is_skolem_eclass_id,
     skolem_eclass_id,
+};
+pub use envelopes::{
+    EnvelopeError, RegimeDriftTracker, RegimeDriftTransition, RegimeDriftWatch, RegimeExpected,
+    RegimeOp, RegimePredicate, RegimeStatus, RegimeValue, ValidityEnvelope, ViolatedPredicate,
+    cmp_scaled_decimal, evaluate_envelope, evaluate_view_envelopes, extract_world_state_from_view,
 };
 pub use justification::{
     DEFAULT_MAX_JUSTIFICATION_NODES, FactRef, Hypergraph, Node, NodeId, NodeOrigin, PremiseEdge,
@@ -138,6 +151,7 @@ pub use watch::{
     MAX_WATCH_NAME_BYTES, WatchDelta, WatchError, WatchNotification, WatchRegistry,
     WatchRegistryLimits, WatchService, WatchSubscription, WatchSubscriptionState,
     conflict_watch_bundle, entity_touch_watch_bundle, playbook_invalidation_watch_bundle,
+    regime_drift_watch_bundle,
 };
 pub use zset::{
     BilinearJoin, EpistemicBilinearJoin, EpistemicCombineOp, EpistemicWeight, EpistemicZSet,
@@ -493,9 +507,9 @@ impl RuleBundle {
     /// any rule body contains negation or aggregation.
     pub fn calm_stratum(&self) -> mneme_kernel::calm::CalmStratum {
         let has_non_monotonic = self.rules.iter().any(|rule| {
-            rule.body.iter().any(|literal| {
-                matches!(literal, Literal::Negative(_) | Literal::Aggregate { .. })
-            })
+            rule.body
+                .iter()
+                .any(|literal| matches!(literal, Literal::Negative(_) | Literal::Aggregate { .. }))
         });
         let op = if has_non_monotonic {
             mneme_kernel::calm::DistributedOp::NegatedFederatedDatalog
