@@ -586,32 +586,41 @@ impl<'w> Engine<'w> {
         )? {
             return Ok(outcome);
         }
-        let snapshot = self.workspace.snapshot()?;
+        let generation = self.workspace.eligibility_generation()?;
+        let custody = self.workspace.custody_guard(generation, None)?;
+        let current_revision = self.workspace.current_revision()?;
         let base = match supplied_base {
             Some(base) => {
-                if base != snapshot.revision {
+                if base != current_revision {
                     return Err(mneme_store::Failure::StaleBase {
                         base,
-                        current: snapshot.revision,
+                        current: current_revision,
                     }
                     .into());
                 }
                 base
             }
-            None => snapshot.revision,
+            None => current_revision,
         };
-        let context = view_context(self.workspace, &snapshot)?;
         let suppressions = self.workspace.active_suppressions()?;
         validate_batch(BatchValidationInputs {
-            snapshot: &snapshot,
-            root: self.workspace.root(),
+            workspace: self.workspace,
+            base,
+            generation,
             batch: &batch,
-            history: &context.history,
-            revision_sequences: &context.revision_sequences,
             suppressions: &suppressions,
             access: &self.access,
             scope_policies: &self.scope_policies,
         })?;
+        let after_revision = self.workspace.current_revision()?;
+        if after_revision != base {
+            return Err(mneme_store::Failure::StaleBase {
+                base,
+                current: after_revision,
+            }
+            .into());
+        }
+        drop(custody);
         let outcome = self.workspace.commit_bound(
             mneme_store::CommitCommand {
                 base,
@@ -821,65 +830,46 @@ fn wanted_revisions<'a>(
     Ok(wanted)
 }
 
+const MAX_BATCH_RECORDS: usize = 1_000_000;
+
 fn validate_batch(inputs: BatchValidationInputs<'_>) -> crate::failure::Result<()> {
     let BatchValidationInputs {
-        snapshot,
-        root,
+        workspace,
+        base,
+        generation,
         batch,
-        history,
-        revision_sequences,
         suppressions,
         access,
         scope_policies,
     } = inputs;
-    let max_batch_records = 1_000_000;
-    if snapshot.records.len().saturating_add(batch.records.len()) > max_batch_records
-        || batch.source_blobs.len() > max_batch_records
-    {
+    if batch.records.len() > MAX_BATCH_RECORDS || batch.source_blobs.len() > MAX_BATCH_RECORDS {
         return Err(crate::failure::EvidenceError::policy(
             "memory batch exceeds the 1M record or source bound",
         ));
     }
-    let pre_batch_view = crate::beliefs::View::with_retention(
-        snapshot.clone(),
-        root,
-        history.clone(),
-        revision_sequences.clone(),
-        suppressions.to_vec(),
-    )
-    .with_access(access.clone());
-    let mut combined: std::collections::BTreeMap<mneme_core::RecordId, mneme_core::RecordEnvelope> =
-        snapshot
-            .records
-            .iter()
-            .map(|record| (record.record_id, record.clone()))
-            .collect();
     let supplied_sources = supplied_source_map(&batch.source_blobs)?;
-    extend_batch_records(&mut combined, batch, access, &pre_batch_view)?;
-    let view = batch_view(BatchViewInputs {
-        snapshot,
-        root,
-        combined: &combined,
-        history,
-        revision_sequences,
-        suppressions,
-        access,
-    });
-    let context = BatchValidation {
+    let mut context = BatchValidation {
+        workspace,
         access,
         scope_policies,
         batch_scope: &batch.scope,
         actor: &batch.actor,
-        base: snapshot.revision,
+        base,
+        generation,
+        root: workspace.root(),
+        suppressions,
         batch_records: batch.records.iter().map(|draft| draft.record_id).collect(),
-        snapshot,
-        root,
-        combined,
+        batch_envelopes: std::collections::BTreeMap::new(),
+        committed_cache: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+        history_cache: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+        base_snapshot: std::cell::OnceCell::new(),
+        pre_batch_view: std::cell::OnceCell::new(),
+        combined_view: std::cell::OnceCell::new(),
+        derivation_index: std::cell::OnceCell::new(),
         supplied_sources,
-        pre_batch_view,
-        view,
         validated_texts: std::cell::RefCell::new(std::collections::BTreeMap::new()),
     };
+    extend_batch_records(&mut context, batch)?;
     for draft in &batch.records {
         let envelope = draft.clone().into_envelope(mneme_core::RecordedTime::new(
             mneme_core::Timestamp::from_nanos(0),
@@ -916,29 +906,22 @@ fn supplied_source_map(
 }
 
 struct BatchValidationInputs<'a> {
-    snapshot: &'a mneme_store::Snapshot,
-    root: &'a std::path::Path,
+    workspace: &'a mneme_store::Workspace,
+    base: mneme_core::WorkspaceRevisionId,
+    generation: u64,
     batch: &'a Batch,
-    history: &'a std::collections::BTreeMap<
-        (mneme_core::RecordId, mneme_core::RevisionId),
-        mneme_core::RecordEnvelope,
-    >,
-    revision_sequences: &'a std::collections::BTreeMap<mneme_core::WorkspaceRevisionId, u64>,
     suppressions: &'a [mneme_store::RetentionSuppression],
     access: &'a crate::authorization::Access,
     scope_policies: &'a crate::scope_policy::ScopeAdmissionRegistry,
 }
 
 fn extend_batch_records(
-    combined: &mut std::collections::BTreeMap<mneme_core::RecordId, mneme_core::RecordEnvelope>,
+    context: &mut BatchValidation<'_>,
     batch: &Batch,
-    access: &crate::authorization::Access,
-    pre_batch_view: &crate::beliefs::View,
 ) -> crate::failure::Result<()> {
     for draft in &batch.records {
-        let envelope = draft.clone().into_envelope(mneme_core::RecordedTime::new(
-            mneme_core::Timestamp::from_nanos(0),
-            0,
+        let envelope = std::rc::Rc::new(draft.clone().into_envelope(
+            mneme_core::RecordedTime::new(mneme_core::Timestamp::from_nanos(0), 0),
         ));
         if envelope.scope != batch.scope {
             return Err(crate::failure::EvidenceError::policy(format!(
@@ -946,7 +929,7 @@ fn extend_batch_records(
                 envelope.record_id, envelope.scope, batch.scope
             )));
         }
-        if let Some(prior) = combined.get(&envelope.record_id)
+        if let Some(prior) = context.combined(envelope.record_id)?
             && prior.scope != envelope.scope
         {
             // A record may move only by an authorized hypothesis promotion:
@@ -957,7 +940,7 @@ fn extend_batch_records(
                 prior_class: prior.scope.class().to_kernel(),
                 next_class: envelope.scope.class().to_kernel(),
                 carries_acceptance: carries_acceptance_decision(batch, &envelope),
-                both_authorized: access.allows(&prior.scope),
+                both_authorized: context.access.allows(&prior.scope),
             };
             if !mneme_kernel::isolation::revision_scope_allowed(&facts) {
                 return Err(crate::failure::EvidenceError::policy(
@@ -965,11 +948,14 @@ fn extend_batch_records(
                 ));
             }
             let is_erasure_clean = if prior.kind == mneme_core::RecordKind::Assertion {
-                crate::model::AssertionView::parse(prior.clone()).is_ok_and(|prior_assertion| {
-                    crate::scope_policy::assertion_erasure_clean(pre_batch_view, &prior_assertion)
-                })
+                let pre_batch = context.pre_batch_view()?;
+                crate::model::AssertionView::parse(prior.as_ref().clone()).is_ok_and(
+                    |prior_assertion| {
+                        crate::scope_policy::assertion_erasure_clean(pre_batch, &prior_assertion)
+                    },
+                )
             } else {
-                pre_batch_view.suppression_for(prior).is_none()
+                context.suppression_for(&prior).is_none()
             };
             let tier_facts = mneme_kernel::scope_policy::TierPromotionFacts {
                 source_tier: crate::scope_policy::scope_tier_for(&prior.scope),
@@ -983,7 +969,7 @@ fn extend_batch_records(
                 ));
             }
         }
-        combined.insert(envelope.record_id, envelope);
+        context.batch_envelopes.insert(envelope.record_id, envelope);
     }
     Ok(())
 }
@@ -1081,18 +1067,34 @@ struct BatchViewInputs<'a> {
 }
 
 struct BatchValidation<'a> {
+    workspace: &'a mneme_store::Workspace,
     access: &'a crate::authorization::Access,
     scope_policies: &'a crate::scope_policy::ScopeAdmissionRegistry,
     batch_scope: &'a mneme_core::ScopeId,
     actor: &'a str,
     base: mneme_core::WorkspaceRevisionId,
-    batch_records: std::collections::BTreeSet<mneme_core::RecordId>,
-    snapshot: &'a mneme_store::Snapshot,
+    generation: u64,
     root: &'a std::path::Path,
-    combined: std::collections::BTreeMap<mneme_core::RecordId, mneme_core::RecordEnvelope>,
+    suppressions: &'a [mneme_store::RetentionSuppression],
+    batch_records: std::collections::BTreeSet<mneme_core::RecordId>,
+    batch_envelopes:
+        std::collections::BTreeMap<mneme_core::RecordId, std::rc::Rc<mneme_core::RecordEnvelope>>,
+    committed_cache: std::cell::RefCell<
+        std::collections::BTreeMap<
+            mneme_core::RecordId,
+            Option<std::rc::Rc<mneme_core::RecordEnvelope>>,
+        >,
+    >,
+    history_cache: std::cell::RefCell<
+        std::collections::BTreeMap<mneme_core::RecordId, Vec<mneme_core::RecordEnvelope>>,
+    >,
+    base_snapshot: std::cell::OnceCell<(mneme_store::Snapshot, ViewContext)>,
+    pre_batch_view: std::cell::OnceCell<crate::beliefs::View>,
+    combined_view: std::cell::OnceCell<crate::beliefs::View>,
+    derivation_index: std::cell::OnceCell<
+        std::collections::BTreeMap<mneme_core::RecordId, Vec<mneme_core::RecordId>>,
+    >,
     supplied_sources: std::collections::BTreeMap<mneme_core::ContentDigest, Vec<u8>>,
-    pre_batch_view: crate::beliefs::View,
-    view: crate::beliefs::View,
     /// Text already read and checked as UTF-8 in this batch, by digest, so
     /// many segments over one text read it once.
     validated_texts:
@@ -1108,28 +1110,183 @@ const UNAVAILABLE_REFERENCE: &str = "a referenced record is missing or unavailab
 /// forbid. It names scope classes, never a record identifier.
 const INADMISSIBLE_REFERENCE: &str = "a record may not reference a record of that scope";
 
-impl BatchValidation<'_> {
-    /// The envelopes of this batch's own records.
-    fn batch_envelopes(&self) -> impl Iterator<Item = &mneme_core::RecordEnvelope> {
-        self.batch_records
-            .iter()
-            .filter_map(|record_id| self.combined.get(record_id))
+impl crate::playbook::PlaybookCommitLookup for BatchValidation<'_> {
+    fn committed(
+        &self,
+        record_id: mneme_core::RecordId,
+    ) -> crate::failure::Result<Option<std::rc::Rc<mneme_core::RecordEnvelope>>> {
+        BatchValidation::committed(self, record_id)
+    }
+
+    fn combined(
+        &self,
+        record_id: mneme_core::RecordId,
+    ) -> crate::failure::Result<Option<std::rc::Rc<mneme_core::RecordEnvelope>>> {
+        BatchValidation::combined(self, record_id)
     }
 }
 
 impl BatchValidation<'_> {
+    /// The envelopes of this batch's own records.
+    fn batch_envelopes(&self) -> impl Iterator<Item = &mneme_core::RecordEnvelope> {
+        self.batch_envelopes.values().map(std::rc::Rc::as_ref)
+    }
+
     /// Whether the caller is authorized for a scope. The batch's own scope is
     /// always authorized: authorization for it precedes the engine.
     fn allows(&self, scope: &mneme_core::ScopeId) -> bool {
         self.access.allows(scope) || scope == self.batch_scope
     }
 
-    /// The committed revision of a record, if the workspace already holds one.
-    fn committed(&self, record: mneme_core::RecordId) -> Option<&mneme_core::RecordEnvelope> {
-        self.snapshot
+    /// The active suppression matching `record`, if any.
+    fn suppression_for(
+        &self,
+        record: &mneme_core::RecordEnvelope,
+    ) -> Option<&mneme_store::RetentionSuppression> {
+        self.suppressions.iter().find(|suppression| {
+            suppression.target == record.record_id
+                && suppression
+                    .revision
+                    .is_none_or(|revision| revision == record.revision_id)
+        })
+    }
+
+    /// The committed visible revision of `record`, demand-loaded via the open
+    /// membership index without materializing unrelated workspace records.
+    fn committed(
+        &self,
+        record: mneme_core::RecordId,
+    ) -> crate::failure::Result<Option<std::rc::Rc<mneme_core::RecordEnvelope>>> {
+        if let Some(cached) = self.committed_cache.borrow().get(&record) {
+            return Ok(cached.clone());
+        }
+        let loaded = match self.workspace.current_record(record) {
+            Ok(Some(envelope)) => Some(std::rc::Rc::new(envelope)),
+            Ok(None) | Err(mneme_store::Failure::RetentionSuppressed { .. }) => None,
+            Err(error) => return Err(error.into()),
+        };
+        self.committed_cache
+            .borrow_mut()
+            .insert(record, loaded.clone());
+        Ok(loaded)
+    }
+
+    /// The post-batch revision of `record`: this batch's draft if present,
+    /// otherwise the committed visible revision.
+    fn combined(
+        &self,
+        record: mneme_core::RecordId,
+    ) -> crate::failure::Result<Option<std::rc::Rc<mneme_core::RecordEnvelope>>> {
+        if let Some(envelope) = self.batch_envelopes.get(&record) {
+            return Ok(Some(std::rc::Rc::clone(envelope)));
+        }
+        self.committed(record)
+    }
+
+    /// Look up one historical committed revision of `record` on demand.
+    fn historical_revision(
+        &self,
+        record: mneme_core::RecordId,
+        revision: mneme_core::RevisionId,
+    ) -> crate::failure::Result<Option<mneme_core::RecordEnvelope>> {
+        if self.committed(record)?.is_none() {
+            return Ok(None);
+        }
+        if !self.history_cache.borrow().contains_key(&record) {
+            let revisions = match self.workspace.record_revisions(record) {
+                Ok(revisions) => revisions,
+                Err(mneme_store::Failure::RetentionSuppressed { .. }) => Vec::new(),
+                Err(error) => return Err(error.into()),
+            };
+            self.history_cache.borrow_mut().insert(record, revisions);
+        }
+        Ok(self.history_cache.borrow().get(&record).and_then(|revs| {
+            revs.iter()
+                .find(|envelope| envelope.revision_id == revision)
+                .cloned()
+        }))
+    }
+
+    /// Lazily load the full base snapshot and view context only on rare paths
+    /// that require workspace-wide conflict or transitive derivation scans.
+    fn base_snapshot_context(
+        &self,
+    ) -> crate::failure::Result<&(mneme_store::Snapshot, ViewContext)> {
+        if let Some(cached) = self.base_snapshot.get() {
+            return Ok(cached);
+        }
+        let snapshot = self
+            .workspace
+            .snapshot_at(self.base, Some(self.generation))?;
+        let context = view_context(self.workspace, &snapshot)?;
+        let _ = self.base_snapshot.set((snapshot, context));
+        self.base_snapshot.get().ok_or_else(|| {
+            crate::failure::EvidenceError::policy("base snapshot context unavailable")
+        })
+    }
+
+    /// Lazily constructed pre-batch view for cross-scope assertion promotion
+    /// and policy-admitted decision validation.
+    fn pre_batch_view(&self) -> crate::failure::Result<&crate::beliefs::View> {
+        if let Some(view) = self.pre_batch_view.get() {
+            return Ok(view);
+        }
+        let (snapshot, context) = self.base_snapshot_context()?;
+        let view = crate::beliefs::View::with_retention(
+            snapshot.clone(),
+            self.root,
+            context.history.clone(),
+            context.revision_sequences.clone(),
+            self.suppressions.to_vec(),
+        )
+        .with_access(self.access.clone());
+        let _ = self.pre_batch_view.set(view);
+        self.pre_batch_view.get().ok_or_else(|| {
+            crate::failure::EvidenceError::policy("pre-batch validation view unavailable")
+        })
+    }
+
+    /// Lazily constructed post-batch view for policy-admitted decision and
+    /// cross-tier assertion promotion validation.
+    fn combined_view(&self) -> crate::failure::Result<&crate::beliefs::View> {
+        if let Some(view) = self.combined_view.get() {
+            return Ok(view);
+        }
+        let (snapshot, context) = self.base_snapshot_context()?;
+        if snapshot
+            .records
+            .len()
+            .saturating_add(self.batch_envelopes.len())
+            > MAX_BATCH_RECORDS
+        {
+            return Err(crate::failure::EvidenceError::policy(
+                "memory batch exceeds the 1M record or source bound",
+            ));
+        }
+        let mut combined: std::collections::BTreeMap<
+            mneme_core::RecordId,
+            mneme_core::RecordEnvelope,
+        > = snapshot
             .records
             .iter()
-            .find(|candidate| candidate.record_id == record)
+            .map(|record| (record.record_id, record.clone()))
+            .collect();
+        for (record_id, envelope) in &self.batch_envelopes {
+            combined.insert(*record_id, envelope.as_ref().clone());
+        }
+        let view = batch_view(BatchViewInputs {
+            snapshot,
+            root: self.root,
+            combined: &combined,
+            history: &context.history,
+            revision_sequences: &context.revision_sequences,
+            suppressions: self.suppressions,
+            access: self.access,
+        });
+        let _ = self.combined_view.set(view);
+        self.combined_view.get().ok_or_else(|| {
+            crate::failure::EvidenceError::policy("combined validation view unavailable")
+        })
     }
 
     /// Resolve one reference from `owner` under the isolation rules.
@@ -1137,8 +1294,8 @@ impl BatchValidation<'_> {
         &self,
         owner: &mneme_core::RecordEnvelope,
         target: mneme_core::RecordId,
-    ) -> crate::failure::Result<&mneme_core::RecordEnvelope> {
-        let Some(record) = self.combined.get(&target) else {
+    ) -> crate::failure::Result<std::rc::Rc<mneme_core::RecordEnvelope>> {
+        let Some(record) = self.combined(target)? else {
             return Err(crate::failure::EvidenceError::policy(UNAVAILABLE_REFERENCE));
         };
         if !self.allows(&record.scope) {
@@ -1159,16 +1316,282 @@ impl BatchValidation<'_> {
     }
 
     /// Whether a record is an intent or attempt episode.
-    fn is_action_episode(&self, record: mneme_core::RecordId) -> bool {
-        self.combined
-            .get(&record)
-            .and_then(|record| crate::model::EpisodeView::parse(record.clone()).ok())
+    fn is_action_episode(&self, record: mneme_core::RecordId) -> crate::failure::Result<bool> {
+        Ok(self
+            .combined(record)?
+            .and_then(|record| crate::model::EpisodeView::parse(record.as_ref().clone()).ok())
             .is_some_and(|episode| {
                 matches!(
                     episode.episode_type,
                     crate::model::EpisodeType::Intent | crate::model::EpisodeType::Attempt
                 )
-            })
+            }))
+    }
+
+    /// Resolve the exact source revision named by `evidence`, overlaying
+    /// current retention/erasure availability.
+    fn evidence_source(
+        &self,
+        evidence: &crate::model::EvidenceView,
+    ) -> crate::failure::Result<crate::model::SourceView> {
+        if let mneme_core::Reference::Pinned { revision, .. } = evidence.source_reference {
+            return self.source_at(evidence.source, revision);
+        }
+        let Some(envelope) = self.combined(evidence.source)? else {
+            return Err(crate::failure::EvidenceError::Missing {
+                record: evidence.source,
+            });
+        };
+        crate::model::SourceView::parse(envelope.as_ref().clone())
+    }
+
+    /// Resolve one pinned source revision and overlay current availability.
+    fn source_at(
+        &self,
+        source: mneme_core::RecordId,
+        revision: mneme_core::RevisionId,
+    ) -> crate::failure::Result<crate::model::SourceView> {
+        let current_source = self
+            .combined(source)?
+            .and_then(|envelope| crate::model::SourceView::parse(envelope.as_ref().clone()).ok());
+        let mut resolved = if let Some(current) = &current_source
+            && current.record.revision_id == revision
+            && !self.batch_records.contains(&source)
+        {
+            current.clone()
+        } else if let Some(historical) = self.historical_revision(source, revision)? {
+            crate::model::SourceView::parse(historical)?
+        } else if let Some(current) = &current_source
+            && current.record.revision_id == revision
+        {
+            current.clone()
+        } else {
+            return Err(crate::failure::EvidenceError::Missing { record: source });
+        };
+        if let Some(current) = current_source
+            && current.availability != crate::model::SourceAvailability::Retained
+        {
+            resolved.availability = current.availability;
+        }
+        Ok(resolved)
+    }
+
+    /// Root source revisions for an exact source pin, following immutable
+    /// `derived-from` edges and refusing forgotten ancestors or cycles.
+    fn source_roots(
+        &self,
+        pin: mneme_core::SourcePin,
+    ) -> crate::failure::Result<std::collections::BTreeSet<crate::beliefs::SourceRevisionKey>> {
+        let mut pending = vec![pin];
+        let mut visited = std::collections::BTreeSet::new();
+        let mut roots = std::collections::BTreeSet::new();
+        while let Some(current) = pending.pop() {
+            if visited.contains(&current) {
+                return Err(crate::failure::EvidenceError::policy(
+                    "source transformation ancestry contains a cycle",
+                ));
+            }
+            if visited.len() as u64 >= crate::beliefs::MAX_ANCESTRY_NODES {
+                return Err(crate::failure::EvidenceError::policy(
+                    "source transformation ancestry exceeds its bound",
+                ));
+            }
+            visited.insert(current);
+            let source = self.source_at(current.source(), current.revision())?;
+            if self
+                .suppression_for(&source.record)
+                .is_some_and(|suppression| {
+                    suppression.mode == mneme_store::SuppressionMode::Forgotten
+                })
+            {
+                return Err(crate::failure::EvidenceError::policy(
+                    "source transformation ancestry was forgotten",
+                ));
+            }
+            match source.derived_from {
+                Some(parent) => pending.push(parent),
+                None => {
+                    roots.insert((current.source(), current.revision()));
+                }
+            }
+        }
+        if roots.is_empty() {
+            return Err(crate::failure::EvidenceError::policy(
+                "source transformation ancestry has no evidence root",
+            ));
+        }
+        Ok(roots)
+    }
+
+    /// Verify that an evidence record's full transitive ancestry is acyclic,
+    /// well-formed, grounded in non-forgotten source roots, and within the
+    /// walk budget, loading only reachable nodes on demand.
+    fn validate_evidence_roots(
+        &self,
+        evidence_id: mneme_core::RecordId,
+    ) -> crate::failure::Result<()> {
+        enum Step {
+            Enter(mneme_core::RecordId),
+            Finish(mneme_core::RecordId),
+        }
+        let mut stack = vec![Step::Enter(evidence_id)];
+        let mut visited = std::collections::BTreeSet::new();
+        let mut active = std::collections::BTreeSet::new();
+        let mut used = 0_u64;
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Enter(record) => {
+                    if visited.contains(&record) {
+                        continue;
+                    }
+                    if active.contains(&record) {
+                        return Err(crate::failure::EvidenceError::policy(
+                            "evidence ancestry contains a cycle",
+                        ));
+                    }
+                    used =
+                        mneme_kernel::budget::charge(used, 1, crate::beliefs::MAX_ANCESTRY_NODES)
+                            .ok_or(crate::failure::EvidenceError::Truncated)?;
+                    let Some(envelope) = self.combined(record)? else {
+                        visited.insert(record);
+                        continue;
+                    };
+                    let children = self.ancestry_children(record, &envelope)?;
+                    if children.is_empty() {
+                        visited.insert(record);
+                    } else {
+                        active.insert(record);
+                        stack.push(Step::Finish(record));
+                        for child in children.into_iter().rev() {
+                            stack.push(Step::Enter(child));
+                        }
+                    }
+                }
+                Step::Finish(record) => {
+                    active.remove(&record);
+                    visited.insert(record);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ancestry_children(
+        &self,
+        record: mneme_core::RecordId,
+        envelope: &mneme_core::RecordEnvelope,
+    ) -> crate::failure::Result<Vec<mneme_core::RecordId>> {
+        match envelope.kind {
+            mneme_core::RecordKind::Evidence => {
+                let view = crate::model::EvidenceView::parse(envelope.clone())?;
+                let source = self.evidence_source(&view)?;
+                self.check_source_root_of(view.source, source.record.revision_id)?;
+                Ok(view.ancestry.into_iter().collect())
+            }
+            mneme_core::RecordKind::Assertion => {
+                let view = crate::model::AssertionView::parse(envelope.clone())?;
+                let derivations = self.derivations_for_conclusion(record)?;
+                Ok(view.evidence.into_iter().chain(derivations).collect())
+            }
+            mneme_core::RecordKind::Derivation => {
+                let view = crate::model::DerivationView::parse(envelope.clone())?;
+                Ok(view.premises.into_iter().collect())
+            }
+            mneme_core::RecordKind::Episode => {
+                let view = crate::model::EpisodeView::parse(envelope.clone())?;
+                if let Some(source) = view.source {
+                    let revision = self
+                        .combined(source)?
+                        .map_or(envelope.revision_id, |env| env.revision_id);
+                    self.check_source_root_of(source, revision)?;
+                }
+                Ok(Vec::new())
+            }
+            _ => {
+                self.check_source_root_of(record, envelope.revision_id)?;
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    fn check_source_root_of(
+        &self,
+        record: mneme_core::RecordId,
+        revision: mneme_core::RevisionId,
+    ) -> crate::failure::Result<()> {
+        if let Some(envelope) = self.combined(record)? {
+            match envelope.kind {
+                mneme_core::RecordKind::SourceRevision => {
+                    return self
+                        .check_root_source_pin(mneme_core::SourcePin::new(record, revision));
+                }
+                mneme_core::RecordKind::RecognitionRun => {
+                    let run = crate::model::RecognitionRunView::parse(envelope.as_ref().clone())?;
+                    return self.check_root_source_pin(run.input);
+                }
+                mneme_core::RecordKind::RecognitionSegment => {
+                    let segment =
+                        crate::model::RecognitionSegmentView::parse(envelope.as_ref().clone())?;
+                    return self.check_root_source_pin(segment.media_source);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn check_root_source_pin(&self, pin: mneme_core::SourcePin) -> crate::failure::Result<()> {
+        let roots = self.source_roots(pin)?;
+        let key = roots.iter().next().copied().ok_or_else(|| {
+            crate::failure::EvidenceError::policy(
+                "source transformation ancestry has no evidence root",
+            )
+        })?;
+        let _ = self.source_at(key.0, key.1)?;
+        Ok(())
+    }
+
+    /// Lazily index `RecordKind::Derivation` records by conclusion ONLY when an
+    /// evidence ancestry walk actually encounters an assertion node.
+    fn derivations_for_conclusion(
+        &self,
+        conclusion: mneme_core::RecordId,
+    ) -> crate::failure::Result<Vec<mneme_core::RecordId>> {
+        if let Some(index) = self.derivation_index.get() {
+            return Ok(index.get(&conclusion).cloned().unwrap_or_default());
+        }
+        let handle = self
+            .workspace
+            .snapshot_handle(self.base, Some(self.generation))?;
+        let mut budget = mneme_store::ScanBudget::new(1_000_000);
+        let committed = handle.by_kind(mneme_core::RecordKind::Derivation, &mut budget)?;
+        let mut index: std::collections::BTreeMap<mneme_core::RecordId, Vec<mneme_core::RecordId>> =
+            std::collections::BTreeMap::new();
+        for envelope in committed {
+            if self.batch_records.contains(&envelope.record_id) {
+                continue;
+            }
+            if let Ok(derivation) = crate::model::DerivationView::parse(envelope) {
+                index
+                    .entry(derivation.conclusion)
+                    .or_default()
+                    .push(derivation.record.record_id);
+            }
+        }
+        for envelope in self.batch_envelopes.values() {
+            if envelope.kind != mneme_core::RecordKind::Derivation {
+                continue;
+            }
+            if let Ok(derivation) = crate::model::DerivationView::parse(envelope.as_ref().clone()) {
+                index
+                    .entry(derivation.conclusion)
+                    .or_default()
+                    .push(derivation.record.record_id);
+            }
+        }
+        let result = index.get(&conclusion).cloned().unwrap_or_default();
+        let _ = self.derivation_index.set(index);
+        Ok(result)
     }
 }
 
@@ -1191,9 +1614,8 @@ fn validate_record(
         mneme_core::RecordKind::Entity if crate::playbook::is_playbook_record(envelope) => {
             crate::playbook::validate_playbook_commit(
                 envelope,
-                &context.combined,
-                context.snapshot,
-                context.view.suppressions(),
+                context,
+                context.suppressions,
                 context.access,
             )
         }
@@ -1207,7 +1629,6 @@ fn validate_evidence(
 ) -> crate::failure::Result<()> {
     let evidence = crate::model::EvidenceView::parse(envelope.clone())?;
     if context
-        .view
         .suppression_for(envelope)
         .is_some_and(|suppression| suppression.mode == mneme_store::SuppressionMode::Withdrawn)
     {
@@ -1236,7 +1657,7 @@ fn validate_evidence(
     for ancestor in &evidence.ancestry {
         context.reference(&evidence.record, *ancestor)?;
     }
-    let source = context.view.evidence_source(&evidence).map_err(|_| {
+    let source = context.evidence_source(&evidence).map_err(|_| {
         crate::failure::EvidenceError::policy("evidence references a missing source revision")
     })?;
     if let mneme_core::Reference::Pinned { revision, .. } = evidence.source_reference
@@ -1248,7 +1669,7 @@ fn validate_evidence(
     }
     let bytes = source_bytes(&source, &context.supplied_sources, context.root)?;
     validate_evidence_extent(&evidence, &bytes)?;
-    context.view.evidence_roots(evidence.record.record_id)?;
+    context.validate_evidence_roots(evidence.record.record_id)?;
     Ok(())
 }
 
@@ -1330,30 +1751,30 @@ fn validate_assertion_tier_promotion(
             "promoted-from must reference an assertion record",
         ));
     }
-    let source_assertion = crate::model::AssertionView::parse(source_envelope.clone())?;
+    let source_assertion = crate::model::AssertionView::parse(source_envelope.as_ref().clone())?;
     let source_tier = crate::scope_policy::scope_tier_for(&source_envelope.scope);
     let target_tier = crate::scope_policy::scope_tier_for(&assertion.record.scope);
+    let combined_view = context.combined_view()?;
     let is_erasure_clean =
-        crate::scope_policy::assertion_erasure_clean(&context.view, &source_assertion);
+        crate::scope_policy::assertion_erasure_clean(combined_view, &source_assertion);
     if !is_erasure_clean {
         return Err(crate::failure::EvidenceError::policy(
             "cannot promote an assertion whose source or supporting ancestry is erased or suppressed",
         ));
     }
     if assertion.lifecycle == mneme_core::Lifecycle::Accepted {
-        let has_explicit_human_decision = assertion.decision.is_some_and(|decision_id| {
-            context.batch_records.contains(&decision_id)
-                && context
-                    .combined
-                    .get(&decision_id)
-                    .and_then(|record| crate::model::DecisionView::parse(record.clone()).ok())
-                    .is_some_and(|decision| {
-                        decision.decision_kind == crate::model::DecisionKind::Acceptance
-                            && decision.outcome == "accepted"
-                            && decision.target == assertion.record.record_id
-                            && !decision.is_policy_admitted()
-                    })
-        });
+        let has_explicit_human_decision = match assertion.decision {
+            Some(decision_id) if context.batch_records.contains(&decision_id) => context
+                .combined(decision_id)?
+                .and_then(|record| crate::model::DecisionView::parse(record.as_ref().clone()).ok())
+                .is_some_and(|decision| {
+                    decision.decision_kind == crate::model::DecisionKind::Acceptance
+                        && decision.outcome == "accepted"
+                        && decision.target == assertion.record.record_id
+                        && !decision.is_policy_admitted()
+                }),
+            _ => false,
+        };
         let allowed = mneme_kernel::scope_policy::can_promote_across_tiers(
             &mneme_kernel::scope_policy::TierPromotionFacts {
                 source_tier,
@@ -1381,26 +1802,25 @@ fn observed_outcome_linked(
     context: &BatchValidation<'_>,
 ) -> crate::failure::Result<bool> {
     for evidence_id in &assertion.evidence {
-        let Some(record) = context.combined.get(evidence_id) else {
+        let Some(record) = context.combined(*evidence_id)? else {
             continue;
         };
-        let Ok(evidence) = crate::model::EvidenceView::parse(record.clone()) else {
+        let Ok(evidence) = crate::model::EvidenceView::parse(record.as_ref().clone()) else {
             continue;
         };
         for ancestor in &evidence.ancestry {
-            let Some(record) = context.combined.get(ancestor) else {
+            let Some(record) = context.combined(*ancestor)? else {
                 continue;
             };
-            let Ok(episode) = crate::model::EpisodeView::parse(record.clone()) else {
+            let Ok(episode) = crate::model::EpisodeView::parse(record.as_ref().clone()) else {
                 continue;
             };
-            if episode.episode_type == crate::model::EpisodeType::Outcome
-                && episode
-                    .related
-                    .iter()
-                    .any(|related| context.is_action_episode(*related))
-            {
-                return Ok(true);
+            if episode.episode_type == crate::model::EpisodeType::Outcome {
+                for related in &episode.related {
+                    if context.is_action_episode(*related)? {
+                        return Ok(true);
+                    }
+                }
             }
         }
     }
@@ -1419,19 +1839,21 @@ fn validate_assertion_lifecycle(
     context: &BatchValidation<'_>,
 ) -> crate::failure::Result<()> {
     let prior = context
-        .committed(assertion.record.record_id)
-        .and_then(mneme_core::RecordEnvelope::assertion_lifecycle);
+        .committed(assertion.record.record_id)?
+        .and_then(|record| record.assertion_lifecycle());
     let cited = match assertion.decision {
         Some(decision_id) => Some(cited_decision(assertion, decision_id, context)?),
         None => None,
+    };
+    let actor_is_committer = match assertion.decision {
+        Some(decision) => decision_actor_is(decision, context)?,
+        None => false,
     };
     let commit = mneme_kernel::claim::CommitTimeFacts {
         decision_in_batch: assertion
             .decision
             .is_some_and(|decision| context.batch_records.contains(&decision)),
-        actor_is_committer: assertion
-            .decision
-            .is_some_and(|decision| decision_actor_is(decision, context)),
+        actor_is_committer,
     };
     let is_admissible = mneme_kernel::claim::revision_admissible(
         prior.map(mneme_core::Lifecycle::to_kernel),
@@ -1454,7 +1876,7 @@ fn cited_decision(
     context: &BatchValidation<'_>,
 ) -> crate::failure::Result<mneme_kernel::claim::CitedDecision> {
     let record = context.reference(&assertion.record, decision_id)?;
-    let decision = crate::model::DecisionView::parse(record.clone())?;
+    let decision = crate::model::DecisionView::parse(record.as_ref().clone())?;
     let kind = decision.decision_kind.kernel_kind().ok_or_else(|| {
         crate::failure::EvidenceError::policy("unknown decision kind cannot be committed")
     })?;
@@ -1478,12 +1900,14 @@ fn lifecycle_outcome(lifecycle: mneme_core::Lifecycle) -> Option<&'static str> {
 }
 
 /// Whether the cited decision record was made by the committing actor.
-fn decision_actor_is(decision: mneme_core::RecordId, context: &BatchValidation<'_>) -> bool {
-    context
-        .combined
-        .get(&decision)
-        .and_then(|record| crate::model::DecisionView::parse(record.clone()).ok())
-        .is_some_and(|decision| decision.actor == context.actor)
+fn decision_actor_is(
+    decision: mneme_core::RecordId,
+    context: &BatchValidation<'_>,
+) -> crate::failure::Result<bool> {
+    Ok(context
+        .combined(decision)?
+        .and_then(|record| crate::model::DecisionView::parse(record.as_ref().clone()).ok())
+        .is_some_and(|decision| decision.actor == context.actor))
 }
 
 /// Additional evidence every claim needs beyond an ordinary authored claim.
@@ -1511,10 +1935,9 @@ fn validate_assertion_evidence(
     context: &BatchValidation<'_>,
 ) -> crate::failure::Result<()> {
     for evidence_id in &assertion.evidence {
-        if let Ok(evidence_record) = context.view.envelope(*evidence_id)
+        if let Some(evidence_record) = context.combined(*evidence_id)?
             && context
-                .view
-                .suppression_for(evidence_record)
+                .suppression_for(&evidence_record)
                 .is_some_and(|suppression| {
                     suppression.mode == mneme_store::SuppressionMode::Withdrawn
                 })
@@ -1586,13 +2009,17 @@ fn validate_decision(
         ));
     }
     validate_decision_outcome(&decision, &target)?;
-    crate::scope_policy::validate_policy_decision_record(
-        &decision,
-        &target,
-        &context.pre_batch_view,
-        &context.view,
-        context.scope_policies,
-    )?;
+    if crate::scope_policy::is_policy_admitted_decision(&decision.record) {
+        let pre_batch = context.pre_batch_view()?;
+        let combined = context.combined_view()?;
+        crate::scope_policy::validate_policy_decision_record(
+            &decision,
+            &target,
+            pre_batch,
+            combined,
+            context.scope_policies,
+        )?;
+    }
     for evidence in &decision.evidence {
         context.reference(&decision.record, *evidence)?;
     }
@@ -1612,7 +2039,7 @@ fn decision_target(
             "a decision must target an assertion record",
         ));
     }
-    crate::model::AssertionView::parse(envelope.clone())
+    crate::model::AssertionView::parse(envelope.as_ref().clone())
 }
 
 fn validate_decision_outcome(
@@ -1664,7 +2091,7 @@ fn validate_derivation(
     }
     // A justification its author declared incomplete cannot be the basis of an
     // accepted conclusion; it may only accompany a proposed one.
-    let conclusion = crate::model::AssertionView::parse(conclusion.clone())?;
+    let conclusion = crate::model::AssertionView::parse(conclusion.as_ref().clone())?;
     if !derivation.is_complete() && conclusion.lifecycle == mneme_core::Lifecycle::Accepted {
         return Err(crate::failure::EvidenceError::policy(
             "an incomplete derivation cannot support an accepted conclusion",
@@ -1694,7 +2121,7 @@ fn validate_checkpoint(
     envelope: &mneme_core::RecordEnvelope,
     context: &BatchValidation<'_>,
 ) -> crate::failure::Result<()> {
-    let (revision, episodes, verified) = context.view.checkpoint_revision(envelope.record_id)?;
+    let (revision, episodes, verified) = crate::beliefs::parse_checkpoint_revision(envelope)?;
     if revision != context.base {
         return Err(crate::failure::EvidenceError::policy(format!(
             "checkpoint {} references revision {revision}, not the current base {}",
@@ -1706,7 +2133,7 @@ fn validate_checkpoint(
     }
     for linked in &verified {
         let record = context.reference(envelope, *linked)?;
-        let episode = crate::model::EpisodeView::parse(record.clone())?;
+        let episode = crate::model::EpisodeView::parse(record.as_ref().clone())?;
         if episode.episode_type != crate::model::EpisodeType::Outcome {
             return Err(crate::failure::EvidenceError::policy(
                 "a checkpoint verified outcome must be an outcome episode",
@@ -1864,7 +2291,6 @@ fn validate_source_parent(
         ));
     }
     let parent_view = context
-        .view
         .source_at(parent.source(), parent.revision())
         .map_err(|_| {
             crate::failure::EvidenceError::policy(
@@ -1876,7 +2302,7 @@ fn validate_source_parent(
             "source transformation parent must be in the same scope",
         ));
     }
-    context.view.source_roots(parent)?;
+    context.source_roots(parent)?;
     if source.media_transform.is_some() && source.media_extent.is_none() {
         return Err(crate::failure::EvidenceError::policy(
             "a transformed media source must declare its coordinate extent",
@@ -1995,7 +2421,6 @@ fn validate_recognition_run(
         ));
     }
     let input = context
-        .view
         .source_at(run.input.source(), run.input.revision())
         .map_err(|_| {
             crate::failure::EvidenceError::policy(
@@ -2003,7 +2428,6 @@ fn validate_recognition_run(
             )
         })?;
     let output = context
-        .view
         .source_at(run.output.source(), run.output.revision())
         .map_err(|_| {
             crate::failure::EvidenceError::policy(
@@ -2036,7 +2460,7 @@ fn validate_recognition_run(
             "recognition output digest does not match its exact text bytes",
         ));
     }
-    if context.view.source_roots(run.input)? != context.view.source_roots(run.output)? {
+    if context.source_roots(run.input)? != context.source_roots(run.output)? {
         return Err(crate::failure::EvidenceError::policy(
             "recognition output must retain the input source's evidence root",
         ));
@@ -2052,9 +2476,16 @@ fn validate_run_segments(
     context: &BatchValidation<'_>,
 ) -> crate::failure::Result<()> {
     for segment_id in &run.segments {
-        let segment = context.view.recognition_segment(*segment_id).map_err(|_| {
-            crate::failure::EvidenceError::policy("recognition run segment is missing")
-        })?;
+        let segment = context
+            .combined(*segment_id)?
+            .ok_or_else(|| {
+                crate::failure::EvidenceError::policy("recognition run segment is missing")
+            })
+            .and_then(|record| {
+                crate::model::RecognitionSegmentView::parse(record.as_ref().clone()).map_err(|_| {
+                    crate::failure::EvidenceError::policy("recognition run segment is missing")
+                })
+            })?;
         if segment.run != Some(envelope.record_id) || segment.text_source != run.output {
             return Err(crate::failure::EvidenceError::policy(
                 "recognition run segment must map the run's exact output text revision",
@@ -2078,7 +2509,6 @@ fn validate_recognition_segment(
     let segment = crate::model::RecognitionSegmentView::parse(envelope.clone())?;
     validate_segment_source_records(envelope, &segment, context)?;
     let text = context
-        .view
         .source_at(segment.text_source.source(), segment.text_source.revision())
         .map_err(|_| {
             crate::failure::EvidenceError::policy(
@@ -2086,7 +2516,6 @@ fn validate_recognition_segment(
             )
         })?;
     let media = context
-        .view
         .source_at(
             segment.media_source.source(),
             segment.media_source.revision(),
@@ -2155,15 +2584,16 @@ fn validate_segment_lineage(
                     "segment run reference has the wrong kind",
                 ));
             }
-            let run = context.view.recognition_run(run_id).map_err(|_| {
-                crate::failure::EvidenceError::policy("recognition segment run is unavailable")
-            })?;
+            let run = crate::model::RecognitionRunView::parse(run_record.as_ref().clone())
+                .map_err(|_| {
+                    crate::failure::EvidenceError::policy("recognition segment run is unavailable")
+                })?;
             if run.output != segment.text_source || !run.segments.contains(&envelope.record_id) {
                 return Err(crate::failure::EvidenceError::policy(
                     "machine segment must be declared by the run for its exact output revision",
                 ));
             }
-            if !source_descends_from(&context.view, segment.media_source, run.input)? {
+            if !source_descends_from(context, segment.media_source, run.input)? {
                 return Err(crate::failure::EvidenceError::policy(
                     "segment media location must pin the exact run input or its processed derivative",
                 ));
@@ -2180,8 +2610,8 @@ fn validate_segment_lineage(
                     "a segment without a recognition run must align an explicitly corrected text revision",
                 ));
             }
-            if context.view.source_roots(segment.text_source)?
-                != context.view.source_roots(segment.media_source)?
+            if context.source_roots(segment.text_source)?
+                != context.source_roots(segment.media_source)?
             {
                 return Err(crate::failure::EvidenceError::policy(
                     "corrected alignment must preserve the media evidence root",
@@ -2217,7 +2647,7 @@ fn validate_utf8_span(span: mneme_core::SourceSpan, text: &str) -> crate::failur
 }
 
 fn source_descends_from(
-    view: &crate::beliefs::View,
+    context: &BatchValidation<'_>,
     descendant: mneme_core::SourcePin,
     ancestor: mneme_core::SourcePin,
 ) -> crate::failure::Result<bool> {
@@ -2232,7 +2662,7 @@ fn source_descends_from(
                 "source transformation ancestry contains a cycle",
             ));
         }
-        let source = view.source_at(current.source(), current.revision())?;
+        let source = context.source_at(current.source(), current.revision())?;
         let Some(parent) = source.derived_from else {
             return Ok(false);
         };
@@ -3764,4 +4194,810 @@ pub fn build_explicit_defeat(
         mneme_core::Value::Boolean(true),
     );
     draft
+}
+
+#[cfg(test)]
+#[allow(unknown_lints, no_unwrap, magic_number)] // test fixtures and equivalence checks
+mod tests {
+    use super::*;
+
+    /// Reference validator that eagerly populates the full base snapshot and
+    /// `view_context` before validating `batch`, mirroring the pre-refactor
+    /// full-snapshot path so equivalence tests can compare outcomes directly.
+    fn validate_batch_full_snapshot_reference(
+        workspace: &mneme_store::Workspace,
+        batch: &Batch,
+        access: &crate::authorization::Access,
+        scope_policies: &crate::scope_policy::ScopeAdmissionRegistry,
+    ) -> crate::failure::Result<()> {
+        let snapshot = workspace.snapshot()?;
+        let base = snapshot.revision;
+        let generation = snapshot.eligibility_generation;
+        let suppressions = workspace.active_suppressions()?;
+        let full_context = view_context(workspace, &snapshot)?;
+        if snapshot.records.len().saturating_add(batch.records.len()) > MAX_BATCH_RECORDS
+            || batch.source_blobs.len() > MAX_BATCH_RECORDS
+        {
+            return Err(crate::failure::EvidenceError::policy(
+                "memory batch exceeds the 1M record or source bound",
+            ));
+        }
+        let supplied_sources = supplied_source_map(&batch.source_blobs)?;
+        let committed_map: std::collections::BTreeMap<
+            mneme_core::RecordId,
+            Option<std::rc::Rc<mneme_core::RecordEnvelope>>,
+        > = snapshot
+            .records
+            .iter()
+            .map(|record| (record.record_id, Some(std::rc::Rc::new(record.clone()))))
+            .collect();
+        let mut history_by_record: std::collections::BTreeMap<
+            mneme_core::RecordId,
+            Vec<mneme_core::RecordEnvelope>,
+        > = std::collections::BTreeMap::new();
+        for envelope in full_context.history.values() {
+            history_by_record
+                .entry(envelope.record_id)
+                .or_default()
+                .push(envelope.clone());
+        }
+        let base_cell = std::cell::OnceCell::new();
+        let _ = base_cell.set((snapshot, full_context));
+        let mut context = BatchValidation {
+            workspace,
+            access,
+            scope_policies,
+            batch_scope: &batch.scope,
+            actor: &batch.actor,
+            base,
+            generation,
+            root: workspace.root(),
+            suppressions: &suppressions,
+            batch_records: batch.records.iter().map(|draft| draft.record_id).collect(),
+            batch_envelopes: std::collections::BTreeMap::new(),
+            committed_cache: std::cell::RefCell::new(committed_map),
+            history_cache: std::cell::RefCell::new(history_by_record),
+            base_snapshot: base_cell,
+            pre_batch_view: std::cell::OnceCell::new(),
+            combined_view: std::cell::OnceCell::new(),
+            derivation_index: std::cell::OnceCell::new(),
+            supplied_sources,
+            validated_texts: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+        };
+        extend_batch_records(&mut context, batch)?;
+        let _ = context.pre_batch_view()?;
+        let _ = context.combined_view()?;
+        for draft in &batch.records {
+            let envelope = draft.clone().into_envelope(mneme_core::RecordedTime::new(
+                mneme_core::Timestamp::from_nanos(0),
+                0,
+            ));
+            validate_record(&envelope, &context)?;
+        }
+        Ok(())
+    }
+
+    fn assert_delta_matches_full_snapshot(
+        workspace: &mneme_store::Workspace,
+        batch: &Batch,
+        access: &crate::authorization::Access,
+        scope_policies: &crate::scope_policy::ScopeAdmissionRegistry,
+        expect_ok: bool,
+    ) {
+        let base = workspace.current_revision().expect("base");
+        let generation = workspace.eligibility_generation().expect("generation");
+        let suppressions = workspace.active_suppressions().expect("suppressions");
+        let trace_before = workspace.read_trace();
+        let delta_result = validate_batch(BatchValidationInputs {
+            workspace,
+            base,
+            generation,
+            batch,
+            suppressions: &suppressions,
+            access,
+            scope_policies,
+        });
+        let trace_after = workspace.read_trace();
+        let full_result =
+            validate_batch_full_snapshot_reference(workspace, batch, access, scope_policies);
+        assert_eq!(
+            delta_result.is_ok(),
+            expect_ok,
+            "delta result mismatch for key={}: {delta_result:?}",
+            batch.idempotency_key
+        );
+        assert_eq!(
+            delta_result.as_ref().err().map(ToString::to_string),
+            full_result.as_ref().err().map(ToString::to_string),
+            "delta vs full snapshot mismatch for key={}",
+            batch.idempotency_key
+        );
+        if !batch.records.iter().any(|draft| {
+            draft.kind == mneme_core::RecordKind::Decision
+                && draft
+                    .payload
+                    .get(crate::scope_policy::POLICY_ADMITTED_KEY)
+                    .is_some()
+        }) && !batch.records.iter().any(|draft| {
+            draft
+                .payload
+                .get(crate::scope_policy::PROMOTED_FROM_KEY)
+                .is_some()
+        }) {
+            assert_eq!(
+                trace_after.snapshot_builds - trace_before.snapshot_builds,
+                0,
+                "delta validation should not build full snapshots for key={}",
+                batch.idempotency_key
+            );
+        }
+    }
+
+    fn rid(byte: u8) -> mneme_core::RecordId {
+        mneme_core::RecordId::from_bytes([byte; 16])
+    }
+
+    fn rev(byte: u8) -> mneme_core::RevisionId {
+        mneme_core::RevisionId::from_bytes([byte; 16])
+    }
+
+    fn test_workspace() -> (tempfile::TempDir, mneme_store::Workspace) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = mneme_store::WorkspaceConfig {
+            clock: Box::new(mneme_store::FixedClock::new(
+                mneme_core::Timestamp::from_nanos(1_000),
+            )),
+            faults: Box::new(mneme_store::NoFaults),
+        };
+        let mut workspace = mneme_store::Workspace::create(temp.path(), config).expect("create");
+        let scope =
+            mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "cedar").expect("scope");
+        let entity = mneme_core::fixtures::entity();
+        let entity_draft = mneme_store::RecordDraft {
+            schema_version: entity.schema_version,
+            kind: entity.kind,
+            record_id: entity.record_id,
+            revision_id: entity.revision_id,
+            predecessor: entity.predecessor,
+            scope: entity.scope.clone(),
+            payload: entity.payload.clone(),
+        };
+        let (source, blob) = build_source(
+            rid(0x02),
+            rev(0x52),
+            &scope,
+            SourceOptions {
+                bytes: b"Cedar keeps durable verified claims with exact spans.",
+                media_type: "text/plain",
+                entity: Some(entity.record_id),
+                path_hint: Some("cedar.txt"),
+            },
+        )
+        .expect("source");
+        Engine::new(&mut workspace, crate::authorization::Access::Operator)
+            .commit(Batch {
+                actor: "author".to_owned(),
+                scope,
+                idempotency_key: "seed".to_owned(),
+                records: vec![entity_draft, source],
+                source_blobs: vec![blob],
+                publications: Vec::new(),
+            })
+            .expect("seed commit");
+        (temp, workspace)
+    }
+
+    fn suppress_record(
+        workspace: &mut mneme_store::Workspace,
+        scope: &mneme_core::ScopeId,
+        key: &str,
+        target: mneme_core::RecordId,
+        target_kind: &str,
+        mode: mneme_store::SuppressionMode,
+    ) {
+        let base = workspace.current_revision().expect("base");
+        let next_gen = workspace
+            .eligibility_generation()
+            .expect("gen")
+            .saturating_add(1);
+        workspace
+            .commit(mneme_store::CommitCommand {
+                base,
+                actor: "retention".to_owned(),
+                scope: scope.clone(),
+                idempotency_key: key.to_owned(),
+                records: Vec::new(),
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+                import_candidates: Vec::new(),
+                retention: Some(mneme_store::RetentionCommit {
+                    operation_id: key.to_owned(),
+                    operation_kind: mode.as_str().to_owned(),
+                    policy_version: "1".to_owned(),
+                    selectors: Vec::new(),
+                    suppressions: vec![mneme_store::RetentionSuppression {
+                        operation_id: key.to_owned(),
+                        target,
+                        revision: None,
+                        target_kind: target_kind.to_owned(),
+                        mode,
+                        content_digest: None,
+                        generation: next_gen,
+                    }],
+                    locations: Vec::new(),
+                    retained_metadata: Vec::new(),
+                }),
+            })
+            .expect("retention commit");
+    }
+
+    #[test]
+    fn delta_validation_matches_full_snapshot_across_lifecycle_and_erasure() {
+        let (_temp, mut workspace) = test_workspace();
+        let scope =
+            mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "cedar").expect("scope");
+        let other_scope =
+            mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "pine").expect("other scope");
+        let access = crate::authorization::Access::Operator;
+        let policies = crate::scope_policy::ScopeAdmissionRegistry::new();
+        let subject = mneme_core::fixtures::entity_id();
+
+        // 1. Propose assertion + evidence (valid).
+        let ev1 = build_evidence(
+            rid(0x10),
+            rev(0x11),
+            &scope,
+            EvidenceOptions {
+                assertion: rid(0x20),
+                source: rid(0x02),
+                source_revision: rev(0x52),
+                span: Some(mneme_core::SourceSpan::new(0, 10).expect("span")),
+                anchor: Some("lead"),
+                relation: crate::model::SupportRelation::Supports,
+                origin: mneme_core::Origin::AuthoredStatement,
+                ancestry: &[],
+            },
+        );
+        let claim1 = build_proposed_assertion(
+            rid(0x20),
+            rev(0x21),
+            &scope,
+            ProposedAssertionOptions {
+                subject,
+                predicate: "engine",
+                value: mneme_core::Value::string("cedar"),
+                stance: crate::model::Stance::Affirm,
+                origin: mneme_core::Origin::AuthoredStatement,
+                asserted_by: "author",
+                valid_time: mneme_core::ValidTime::Unknown,
+                evidence: &[reference(rid(0x10), mneme_core::RecordKind::Evidence)],
+                extraction: None,
+                superseded_by: None,
+            },
+        );
+        let propose_batch = Batch {
+            actor: "author".to_owned(),
+            scope: scope.clone(),
+            idempotency_key: "propose-1".to_owned(),
+            records: vec![ev1, claim1],
+            source_blobs: Vec::new(),
+            publications: Vec::new(),
+        };
+        assert_delta_matches_full_snapshot(&workspace, &propose_batch, &access, &policies, true);
+        Engine::new(&mut workspace, access.clone())
+            .commit(propose_batch)
+            .expect("propose commit");
+
+        // 2. Reject born-accepted assertion without decision.
+        let mut bad_born_accepted = build_proposed_assertion(
+            rid(0x22),
+            rev(0x23),
+            &scope,
+            ProposedAssertionOptions {
+                subject,
+                predicate: "engine",
+                value: mneme_core::Value::string("forged"),
+                stance: crate::model::Stance::Affirm,
+                origin: mneme_core::Origin::AuthoredStatement,
+                asserted_by: "author",
+                valid_time: mneme_core::ValidTime::Unknown,
+                evidence: &[],
+                extraction: None,
+                superseded_by: None,
+            },
+        );
+        bad_born_accepted.payload.insert(
+            mneme_core::Symbol::from("lifecycle"),
+            mneme_core::Value::symbol("accepted"),
+        );
+        assert_delta_matches_full_snapshot(
+            &workspace,
+            &Batch {
+                actor: "author".to_owned(),
+                scope: scope.clone(),
+                idempotency_key: "reject-born-accepted".to_owned(),
+                records: vec![bad_born_accepted],
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+            },
+            &access,
+            &policies,
+            false,
+        );
+
+        // 3. Reject forged decision actor.
+        let base = workspace.current_revision().expect("base");
+        let claim1_env = workspace
+            .current_record(rid(0x20))
+            .expect("load")
+            .expect("claim1");
+        let forged_decision = build_decision(
+            rid(0x30),
+            rev(0x31),
+            &scope,
+            DecisionOptions {
+                kind: crate::model::DecisionKind::Acceptance,
+                target: rid(0x20),
+                actor: "impostor",
+                policy: "review/v1",
+                input_revision: base,
+                outcome: "accepted",
+                rationale: "forged actor",
+                evidence: &[reference(rid(0x10), mneme_core::RecordKind::Evidence)],
+                related: &[],
+            },
+        );
+        let accept_rev = build_assertion_revision(
+            &claim1_env,
+            rev(0x24),
+            mneme_core::Lifecycle::Accepted,
+            reference(rid(0x30), mneme_core::RecordKind::Decision),
+            None,
+        );
+        assert_delta_matches_full_snapshot(
+            &workspace,
+            &Batch {
+                actor: "author".to_owned(),
+                scope: scope.clone(),
+                idempotency_key: "reject-forged-actor".to_owned(),
+                records: vec![forged_decision, accept_rev.clone()],
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+            },
+            &access,
+            &policies,
+            false,
+        );
+
+        // 4. Valid accept decision -> commit.
+        let accept_decision = build_decision(
+            rid(0x30),
+            rev(0x31),
+            &scope,
+            DecisionOptions {
+                kind: crate::model::DecisionKind::Acceptance,
+                target: rid(0x20),
+                actor: "author",
+                policy: "review/v1",
+                input_revision: base,
+                outcome: "accepted",
+                rationale: "verified",
+                evidence: &[reference(rid(0x10), mneme_core::RecordKind::Evidence)],
+                related: &[],
+            },
+        );
+        let accept_batch = Batch {
+            actor: "author".to_owned(),
+            scope: scope.clone(),
+            idempotency_key: "accept-1".to_owned(),
+            records: vec![accept_decision, accept_rev],
+            source_blobs: Vec::new(),
+            publications: Vec::new(),
+        };
+        assert_delta_matches_full_snapshot(&workspace, &accept_batch, &access, &policies, true);
+        Engine::new(&mut workspace, access.clone())
+            .commit(accept_batch)
+            .expect("accept commit");
+
+        // 5. Reject stale decision input_revision.
+        let claim1_acc = workspace
+            .current_record(rid(0x20))
+            .expect("load")
+            .expect("claim1 accepted");
+        let stale_retract_decision = build_decision(
+            rid(0x32),
+            rev(0x33),
+            &scope,
+            DecisionOptions {
+                kind: crate::model::DecisionKind::Retraction,
+                target: rid(0x20),
+                actor: "author",
+                policy: "review/v1",
+                input_revision: base, // stale!
+                outcome: "retracted",
+                rationale: "stale base",
+                evidence: &[],
+                related: &[],
+            },
+        );
+        let retract_rev = build_assertion_revision(
+            &claim1_acc,
+            rev(0x25),
+            mneme_core::Lifecycle::Retracted,
+            reference(rid(0x32), mneme_core::RecordKind::Decision),
+            None,
+        );
+        assert_delta_matches_full_snapshot(
+            &workspace,
+            &Batch {
+                actor: "author".to_owned(),
+                scope: scope.clone(),
+                idempotency_key: "reject-stale-decision".to_owned(),
+                records: vec![stale_retract_decision, retract_rev.clone()],
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+            },
+            &access,
+            &policies,
+            false,
+        );
+
+        // 6. Valid supersede (propose replacement + supersede claim1) vs retract + re-accept refusal.
+        let cur_base = workspace.current_revision().expect("cur base");
+        let replacement = build_proposed_assertion(
+            rid(0x26),
+            rev(0x27),
+            &scope,
+            ProposedAssertionOptions {
+                subject,
+                predicate: "engine",
+                value: mneme_core::Value::string("cedar-v2"),
+                stance: crate::model::Stance::Affirm,
+                origin: mneme_core::Origin::AuthoredStatement,
+                asserted_by: "author",
+                valid_time: mneme_core::ValidTime::Unknown,
+                evidence: &[reference(rid(0x10), mneme_core::RecordKind::Evidence)],
+                extraction: None,
+                superseded_by: None,
+            },
+        );
+        let supersede_decision = build_decision(
+            rid(0x34),
+            rev(0x35),
+            &scope,
+            DecisionOptions {
+                kind: crate::model::DecisionKind::Supersession,
+                target: rid(0x20),
+                actor: "author",
+                policy: "review/v1",
+                input_revision: cur_base,
+                outcome: "superseded",
+                rationale: "replaced by v2",
+                evidence: &[],
+                related: &[reference(rid(0x26), mneme_core::RecordKind::Assertion)],
+            },
+        );
+        let superseded_rev = build_assertion_revision(
+            &claim1_acc,
+            rev(0x28),
+            mneme_core::Lifecycle::Superseded,
+            reference(rid(0x34), mneme_core::RecordKind::Decision),
+            Some(reference(rid(0x26), mneme_core::RecordKind::Assertion)),
+        );
+        let supersede_batch = Batch {
+            actor: "author".to_owned(),
+            scope: scope.clone(),
+            idempotency_key: "supersede-1".to_owned(),
+            records: vec![replacement, supersede_decision, superseded_rev],
+            source_blobs: Vec::new(),
+            publications: Vec::new(),
+        };
+        assert_delta_matches_full_snapshot(&workspace, &supersede_batch, &access, &policies, true);
+        Engine::new(&mut workspace, access.clone())
+            .commit(supersede_batch)
+            .expect("supersede commit");
+
+        // 7. Retract replacement claim, then verify re-accepting a retracted claim is refused identically.
+        let rep_base = workspace.current_revision().expect("rep base");
+        let rep_env = workspace
+            .current_record(rid(0x26))
+            .expect("load")
+            .expect("rep");
+        let rep_retract_decision = build_decision(
+            rid(0x36),
+            rev(0x37),
+            &scope,
+            DecisionOptions {
+                kind: crate::model::DecisionKind::Retraction,
+                target: rid(0x26),
+                actor: "author",
+                policy: "review/v1",
+                input_revision: rep_base,
+                outcome: "retracted",
+                rationale: "retracted",
+                evidence: &[],
+                related: &[],
+            },
+        );
+        let rep_retracted = build_assertion_revision(
+            &rep_env,
+            rev(0x29),
+            mneme_core::Lifecycle::Retracted,
+            reference(rid(0x36), mneme_core::RecordKind::Decision),
+            None,
+        );
+        let retract_batch = Batch {
+            actor: "author".to_owned(),
+            scope: scope.clone(),
+            idempotency_key: "retract-rep".to_owned(),
+            records: vec![rep_retract_decision, rep_retracted],
+            source_blobs: Vec::new(),
+            publications: Vec::new(),
+        };
+        assert_delta_matches_full_snapshot(&workspace, &retract_batch, &access, &policies, true);
+        Engine::new(&mut workspace, access.clone())
+            .commit(retract_batch)
+            .expect("retract commit");
+
+        let post_retract_base = workspace.current_revision().expect("post retract");
+        let rep_ret_env = workspace
+            .current_record(rid(0x26))
+            .expect("load")
+            .expect("rep retracted");
+        let reaccept_decision = build_decision(
+            rid(0x38),
+            rev(0x39),
+            &scope,
+            DecisionOptions {
+                kind: crate::model::DecisionKind::Acceptance,
+                target: rid(0x26),
+                actor: "author",
+                policy: "review/v1",
+                input_revision: post_retract_base,
+                outcome: "accepted",
+                rationale: "illegal resurrection",
+                evidence: &[],
+                related: &[],
+            },
+        );
+        let reaccept_rev = build_assertion_revision(
+            &rep_ret_env,
+            rev(0x2a),
+            mneme_core::Lifecycle::Accepted,
+            reference(rid(0x38), mneme_core::RecordKind::Decision),
+            None,
+        );
+        assert_delta_matches_full_snapshot(
+            &workspace,
+            &Batch {
+                actor: "author".to_owned(),
+                scope: scope.clone(),
+                idempotency_key: "reject-reaccept-retracted".to_owned(),
+                records: vec![reaccept_decision, reaccept_rev],
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+            },
+            &access,
+            &policies,
+            false,
+        );
+
+        // 8. Cyclic ancestry (direct cycle + indirect cycle through assertion & derivation) rejected identically.
+        let cyc_a = build_evidence(
+            rid(0x40),
+            rev(0x41),
+            &scope,
+            EvidenceOptions {
+                assertion: rid(0x20),
+                source: rid(0x02),
+                source_revision: rev(0x52),
+                span: Some(mneme_core::SourceSpan::new(0, 5).expect("span")),
+                anchor: Some("cyc-a"),
+                relation: crate::model::SupportRelation::Supports,
+                origin: mneme_core::Origin::AuthoredStatement,
+                ancestry: &[reference(rid(0x42), mneme_core::RecordKind::Evidence)],
+            },
+        );
+        let cyc_b = build_evidence(
+            rid(0x42),
+            rev(0x43),
+            &scope,
+            EvidenceOptions {
+                assertion: rid(0x20),
+                source: rid(0x02),
+                source_revision: rev(0x52),
+                span: Some(mneme_core::SourceSpan::new(0, 5).expect("span")),
+                anchor: Some("cyc-b"),
+                relation: crate::model::SupportRelation::Supports,
+                origin: mneme_core::Origin::AuthoredStatement,
+                ancestry: &[reference(rid(0x40), mneme_core::RecordKind::Evidence)],
+            },
+        );
+        assert_delta_matches_full_snapshot(
+            &workspace,
+            &Batch {
+                actor: "author".to_owned(),
+                scope: scope.clone(),
+                idempotency_key: "reject-cycle".to_owned(),
+                records: vec![cyc_a, cyc_b],
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+            },
+            &access,
+            &policies,
+            false,
+        );
+
+        // 9. Historical pinned source revision succeeds after source is updated to rev2.
+        let (source_v2, blob_v2) = build_source(
+            rid(0x02),
+            rev(0x53),
+            &scope,
+            SourceOptions {
+                bytes: b"Updated cedar source v2 with more text.",
+                media_type: "text/plain",
+                entity: Some(subject),
+                path_hint: Some("cedar.txt"),
+            },
+        )
+        .expect("source v2");
+        let mut source_v2 = source_v2;
+        source_v2.predecessor = Some(rev(0x52));
+        Engine::new(&mut workspace, access.clone())
+            .commit(Batch {
+                actor: "author".to_owned(),
+                scope: scope.clone(),
+                idempotency_key: "update-source".to_owned(),
+                records: vec![source_v2],
+                source_blobs: vec![blob_v2],
+                publications: Vec::new(),
+            })
+            .expect("source v2 commit");
+        let ev_hist = build_evidence(
+            rid(0x44),
+            rev(0x45),
+            &scope,
+            EvidenceOptions {
+                assertion: rid(0x20),
+                source: rid(0x02),
+                source_revision: rev(0x52), // historical rev1!
+                span: Some(mneme_core::SourceSpan::new(0, 8).expect("span")),
+                anchor: Some("hist"),
+                relation: crate::model::SupportRelation::Supports,
+                origin: mneme_core::Origin::AuthoredStatement,
+                ancestry: &[],
+            },
+        );
+        assert_delta_matches_full_snapshot(
+            &workspace,
+            &Batch {
+                actor: "author".to_owned(),
+                scope: scope.clone(),
+                idempotency_key: "hist-pin-ok".to_owned(),
+                records: vec![ev_hist],
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+            },
+            &access,
+            &policies,
+            true,
+        );
+
+        // 10. Withdrawn evidence cannot be cited by a new assertion.
+        suppress_record(
+            &mut workspace,
+            &scope,
+            "withdraw-ev1",
+            rid(0x10),
+            "evidence",
+            mneme_store::SuppressionMode::Withdrawn,
+        );
+        let citing_withdrawn = build_proposed_assertion(
+            rid(0x46),
+            rev(0x47),
+            &scope,
+            ProposedAssertionOptions {
+                subject,
+                predicate: "engine",
+                value: mneme_core::Value::string("after-withdraw"),
+                stance: crate::model::Stance::Affirm,
+                origin: mneme_core::Origin::AuthoredStatement,
+                asserted_by: "author",
+                valid_time: mneme_core::ValidTime::Unknown,
+                evidence: &[reference(rid(0x10), mneme_core::RecordKind::Evidence)],
+                extraction: None,
+                superseded_by: None,
+            },
+        );
+        assert_delta_matches_full_snapshot(
+            &workspace,
+            &Batch {
+                actor: "author".to_owned(),
+                scope: scope.clone(),
+                idempotency_key: "reject-withdrawn-evidence".to_owned(),
+                records: vec![citing_withdrawn],
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+            },
+            &access,
+            &policies,
+            false,
+        );
+
+        // 11. Forgotten source (erasure barrier) fails identically with UNAVAILABLE_REFERENCE (no existence leak).
+        suppress_record(
+            &mut workspace,
+            &scope,
+            "forget-source",
+            rid(0x02),
+            "source-revision",
+            mneme_store::SuppressionMode::Forgotten,
+        );
+        let ev_forgotten = build_evidence(
+            rid(0x48),
+            rev(0x49),
+            &scope,
+            EvidenceOptions {
+                assertion: rid(0x20),
+                source: rid(0x02),
+                source_revision: rev(0x53),
+                span: Some(mneme_core::SourceSpan::new(0, 5).expect("span")),
+                anchor: Some("erased"),
+                relation: crate::model::SupportRelation::Supports,
+                origin: mneme_core::Origin::AuthoredStatement,
+                ancestry: &[],
+            },
+        );
+        assert_delta_matches_full_snapshot(
+            &workspace,
+            &Batch {
+                actor: "author".to_owned(),
+                scope: scope.clone(),
+                idempotency_key: "reject-forgotten-source".to_owned(),
+                records: vec![ev_forgotten],
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+            },
+            &access,
+            &policies,
+            false,
+        );
+
+        // 12. Unauthorized cross-scope reference fails identically.
+        let limited_access =
+            crate::authorization::Access::Scopes(std::collections::BTreeSet::from([
+                other_scope.clone()
+            ]));
+        let cross_scope_claim = build_proposed_assertion(
+            rid(0x4a),
+            rev(0x4b),
+            &other_scope,
+            ProposedAssertionOptions {
+                subject, // lives in `cedar`, unauthorized for `limited_access`
+                predicate: "leak",
+                value: mneme_core::Value::string("nope"),
+                stance: crate::model::Stance::Affirm,
+                origin: mneme_core::Origin::AuthoredStatement,
+                asserted_by: "author",
+                valid_time: mneme_core::ValidTime::Unknown,
+                evidence: &[],
+                extraction: None,
+                superseded_by: None,
+            },
+        );
+        assert_delta_matches_full_snapshot(
+            &workspace,
+            &Batch {
+                actor: "author".to_owned(),
+                scope: other_scope,
+                idempotency_key: "reject-cross-scope".to_owned(),
+                records: vec![cross_scope_claim],
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+            },
+            &limited_access,
+            &policies,
+            false,
+        );
+    }
 }

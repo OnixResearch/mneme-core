@@ -617,26 +617,7 @@ impl View {
         std::collections::BTreeSet<mneme_core::RecordId>,
         std::collections::BTreeSet<mneme_core::RecordId>,
     )> {
-        let envelope = self.envelope(record)?;
-        if envelope.kind != mneme_core::RecordKind::Checkpoint {
-            return Err(crate::failure::EvidenceError::invalid(
-                record,
-                "checkpoint",
-                "not a checkpoint record",
-            ));
-        }
-        let revision = mneme_core::WorkspaceRevisionId::from_value(
-            envelope.payload.get("revision").ok_or_else(|| {
-                crate::failure::EvidenceError::invalid(record, "checkpoint", "missing revision")
-            })?,
-            &mneme_core::Path::root().field("revision"),
-        )
-        .map_err(|diagnostic| {
-            crate::failure::EvidenceError::invalid(record, "checkpoint", diagnostic.to_string())
-        })?;
-        let episodes = crate::model::required_reference_set(envelope, "episodes")?;
-        let verified = crate::model::required_reference_set(envelope, "verified-outcomes")?;
-        Ok((revision, episodes, verified))
+        parse_checkpoint_revision(self.envelope(record)?)
     }
 
     /// Parse evidence.
@@ -2176,6 +2157,36 @@ impl View {
 /// Retention rewrites an assertion this way when it drops a forgotten
 /// citation; such a revision keeps the decision that already backed its
 /// lifecycle. No other content may change without a fresh decision.
+/// Parse a checkpoint envelope's pinned revision and related episode references.
+pub(crate) fn parse_checkpoint_revision(
+    envelope: &mneme_core::RecordEnvelope,
+) -> crate::failure::Result<(
+    mneme_core::WorkspaceRevisionId,
+    std::collections::BTreeSet<mneme_core::RecordId>,
+    std::collections::BTreeSet<mneme_core::RecordId>,
+)> {
+    let record = envelope.record_id;
+    if envelope.kind != mneme_core::RecordKind::Checkpoint {
+        return Err(crate::failure::EvidenceError::invalid(
+            record,
+            "checkpoint",
+            "not a checkpoint record",
+        ));
+    }
+    let revision = mneme_core::WorkspaceRevisionId::from_value(
+        envelope.payload.get("revision").ok_or_else(|| {
+            crate::failure::EvidenceError::invalid(record, "checkpoint", "missing revision")
+        })?,
+        &mneme_core::Path::root().field("revision"),
+    )
+    .map_err(|diagnostic| {
+        crate::failure::EvidenceError::invalid(record, "checkpoint", diagnostic.to_string())
+    })?;
+    let episodes = crate::model::required_reference_set(envelope, "episodes")?;
+    let verified = crate::model::required_reference_set(envelope, "verified-outcomes")?;
+    Ok((revision, episodes, verified))
+}
+
 fn rewrites_only_evidence(
     predecessor: &mneme_core::RecordEnvelope,
     current: &mneme_core::RecordEnvelope,
