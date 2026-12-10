@@ -556,6 +556,39 @@ pub fn entity_touch_watch_bundle(
     })
 }
 
+/// Build a canonical watch bundle tracking world-state facts (`regime_fact(FactKey, Value)`)
+/// backed by standing DBSP views, suitable for driving a [`crate::envelopes::RegimeDriftWatch`]
+/// in `O(Delta)` as assertions change.
+pub fn regime_drift_watch_bundle(id: impl Into<String>) -> crate::RuleBundle {
+    const ASSERTION_ARITY: usize = 4;
+    crate::RuleBundle::new(crate::RuleBundleOptions {
+        id: id.into(),
+        version: "1".to_owned(),
+        schema_version: WATCH_SCHEMA_VERSION,
+        base_predicates: std::collections::BTreeMap::from([(
+            "assertion".to_owned(),
+            ASSERTION_ARITY,
+        )]),
+        complete_predicates: std::collections::BTreeSet::from(["assertion".to_owned()]),
+        rules: vec![crate::Rule::new(
+            "watch_regime_fact",
+            crate::Atom::new(
+                "regime_fact",
+                vec![crate::Term::var("p"), crate::Term::var("v")],
+            ),
+            vec![crate::Literal::Positive(crate::Atom::new(
+                "assertion",
+                vec![
+                    crate::Term::var("s"),
+                    crate::Term::var("p"),
+                    crate::Term::var("v"),
+                    crate::Term::var("a"),
+                ],
+            ))],
+        )],
+    })
+}
+
 fn validate_program_bounds(
     subscription: &WatchSubscription,
     limits: &WatchRegistryLimits,
