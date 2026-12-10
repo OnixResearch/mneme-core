@@ -969,3 +969,247 @@ fn clean_head_recovery_and_point_handle_reads_are_bounded_and_fail_closed() {
         Err(mneme_store::Failure::Integrity { .. })
     ));
 }
+
+#[test]
+fn tampering_merkle_node_behind_a_warm_handle_fails_closed() {
+    let temp = tempfile::tempdir().expect("temp");
+    let workspace = small_vault(temp.path());
+    let target = record_id(7);
+
+    // Warm the Merkle node cache on the open writable handle.
+    let handle = workspace.current_snapshot_handle().expect("pin 1");
+    assert!(handle.get(target).expect("get 1").is_some());
+    drop(handle);
+    let loaded_after_warm = workspace.read_trace().map_nodes_loaded;
+
+    // A second point read hits the warm Merkle node cache with zero ledger loads.
+    let handle = workspace.current_snapshot_handle().expect("pin 2");
+    assert!(handle.get(target).expect("get 2").is_some());
+    drop(handle);
+    assert_eq!(
+        workspace.read_trace().map_nodes_loaded,
+        loaded_after_warm,
+        "warm point read should reuse cached Merkle nodes"
+    );
+
+    // Also warm a read-only handle on the same vault.
+    let ro = mneme_store::Workspace::open_read_only(temp.path(), common::config(2_500))
+        .expect("open read-only");
+    let ro_handle = ro.current_snapshot_handle().expect("ro pin 1");
+    assert!(ro_handle.get(target).expect("ro get 1").is_some());
+    drop(ro_handle);
+    let ro_loaded_after_warm = ro.read_trace().map_nodes_loaded;
+    let ro_handle = ro.current_snapshot_handle().expect("ro pin 2");
+    assert!(ro_handle.get(target).expect("ro get 2").is_some());
+    drop(ro_handle);
+    assert_eq!(ro.read_trace().map_nodes_loaded, ro_loaded_after_warm);
+
+    // Externally corrupt the head record-map root behind both warm handles.
+    let roots = head_roots(&workspace);
+    let updated = ledger(temp.path())
+        .execute(
+            "UPDATE merkle_map_nodes SET body = X'00' WHERE digest = ?1",
+            rusqlite::params![roots.record_map_root.as_slice()],
+        )
+        .expect("corrupt root");
+    assert_eq!(updated, 1);
+
+    // Both the warm writable handle and warm read-only handle must detect the
+    // external SQLite modification and fail closed.
+    assert!(matches!(
+        workspace.current_snapshot_handle(),
+        Err(mneme_store::Failure::Integrity { .. })
+    ));
+    assert!(matches!(
+        ro.current_snapshot_handle(),
+        Err(mneme_store::Failure::Integrity { .. })
+    ));
+}
+
+#[test]
+fn warm_repeated_commits_and_point_reads_reuse_cached_merkle_nodes() {
+    let temp = tempfile::tempdir().expect("temp");
+    let mut workspace =
+        mneme_store::Workspace::create(temp.path(), common::config(1_000)).expect("create");
+    commit(
+        &mut workspace,
+        "seed",
+        (0..512).map(|index| entity(index, 0)).collect(),
+    );
+    drop(workspace);
+
+    let mut workspace = common::open(temp.path(), 2_000);
+    // Warm up the target record's Merkle path.
+    commit(&mut workspace, "warm", vec![entity(17, 1)]);
+    let handle = workspace.current_snapshot_handle().expect("pin warm");
+    assert!(handle.get(record_id(17)).expect("get warm").is_some());
+    drop(handle);
+
+    let trace_before = workspace.read_trace();
+    for generation in 2..=11_u8 {
+        commit(
+            &mut workspace,
+            &format!("edit-{generation}"),
+            vec![entity(17, generation)],
+        );
+        let handle = workspace.current_snapshot_handle().expect("pin post-edit");
+        let loaded = handle
+            .get(record_id(17))
+            .expect("get post-edit")
+            .expect("present");
+        assert_eq!(loaded.revision_id, revision_id(17, generation));
+    }
+    let trace_after = workspace.read_trace();
+    let loaded = trace_after.map_nodes_loaded - trace_before.map_nodes_loaded;
+    // Newly committed record-map nodes are promoted into the cache; only cold
+    // blob-map leaves for fresh content digests ever touch SQLite.
+    assert!(
+        loaded <= 20,
+        "10 warm single-record commits + post-commit gets loaded {loaded} map nodes"
+    );
+    drop(workspace);
+    assert!(!has_manifest_damage(temp.path()));
+}
+
+#[allow(unknown_lints, ambient_clock)] // release scaling benchmark measures wall-clock latency
+fn measure_tier_scaling(
+    total_records: u16,
+    batch_size: u16,
+) -> (f64, f64, f64, f64, u64, u64, i64, i64) {
+    let temp = tempfile::tempdir().expect("temp");
+    let mut workspace =
+        mneme_store::Workspace::create(temp.path(), common::config(1_000)).expect("create");
+    let import_start = std::time::Instant::now();
+    let mut start = 0_u16;
+    let mut batch_idx = 0_u32;
+    while start < total_records {
+        let end = start.saturating_add(batch_size).min(total_records);
+        let batch: Vec<mneme_store::RecordDraft> =
+            (start..end).map(|index| entity(index, 0)).collect();
+        commit(&mut workspace, &format!("seed-{batch_idx}"), batch);
+        start = end;
+        batch_idx = batch_idx.saturating_add(1);
+    }
+    let import_ms = import_start.elapsed().as_secs_f64() * 1_000.0;
+    let rows = node_rows(temp.path());
+    let node_bytes: i64 = ledger(temp.path())
+        .query_row(
+            "SELECT COALESCE(SUM(length(digest) + length(body)), 0) FROM merkle_map_nodes",
+            [],
+            |row| row.get(0),
+        )
+        .expect("node bytes");
+
+    // Reopen fresh handle to mirror realistic post-seed warm usage.
+    drop(workspace);
+    let mut workspace = common::open(temp.path(), 2_000);
+
+    // Warmup 3 single-record updates on record 42.
+    for generation in 1..=3_u8 {
+        commit(
+            &mut workspace,
+            &format!("warm-{generation}"),
+            vec![entity(42, generation)],
+        );
+    }
+
+    // Measure 20 repeated saves to the same record (mirrors Wave 15 save benchmark).
+    let mut same_note_ms = Vec::with_capacity(20);
+    for generation in 4..=23_u8 {
+        let t0 = std::time::Instant::now();
+        commit(
+            &mut workspace,
+            &format!("same-save-{generation}"),
+            vec![entity(42, generation)],
+        );
+        same_note_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+    }
+
+    // Warm up 20 rotating targets, then measure 20 warm rotating single-record commits.
+    for sample in 0..20_u16 {
+        let target = sample.saturating_mul(37) % total_records;
+        let generation = if target == 42 { 24 } else { 1 };
+        commit(
+            &mut workspace,
+            &format!("warm-rot-{sample}"),
+            vec![entity(target, generation)],
+        );
+    }
+    let mut commit_ms = Vec::with_capacity(20);
+    let trace_before_commits = workspace.read_trace();
+    for sample in 0..20_u16 {
+        let target = sample.saturating_mul(37) % total_records;
+        let generation = if target == 42 { 25 } else { 2 };
+        let t0 = std::time::Instant::now();
+        commit(
+            &mut workspace,
+            &format!("sample-commit-{sample}"),
+            vec![entity(target, generation)],
+        );
+        commit_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+    }
+    let commit_nodes_loaded =
+        workspace.read_trace().map_nodes_loaded - trace_before_commits.map_nodes_loaded;
+
+    // Measure 40 SnapshotHandle::get point reads (simulating TargetedContext reads).
+    let mut get_ms = Vec::with_capacity(40);
+    let trace_before_gets = workspace.read_trace();
+    for sample in 0..40_u16 {
+        let target = record_id(sample.saturating_mul(19) % total_records);
+        let t0 = std::time::Instant::now();
+        let handle = workspace.current_snapshot_handle().expect("pin");
+        let found = handle.get(target).expect("get");
+        assert!(found.is_some());
+        get_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+    }
+    let get_nodes_loaded =
+        workspace.read_trace().map_nodes_loaded - trace_before_gets.map_nodes_loaded;
+
+    same_note_ms.sort_by(f64::total_cmp);
+    commit_ms.sort_by(f64::total_cmp);
+    get_ms.sort_by(f64::total_cmp);
+    let same_p50 = same_note_ms[same_note_ms.len() / 2];
+    let commit_p50 = commit_ms[commit_ms.len() / 2];
+    let get_p50 = get_ms[get_ms.len() / 2];
+    (
+        import_ms,
+        same_p50,
+        commit_p50,
+        get_p50,
+        commit_nodes_loaded,
+        get_nodes_loaded,
+        rows,
+        node_bytes,
+    )
+}
+
+#[test]
+#[ignore = "run in --release to measure 1k vs 10k Merkle scaling"]
+fn release_scaling_1k_vs_10k_merkle_benchmark() {
+    let (imp_1k, same_1k, c_1k, g_1k, cn_1k, gn_1k, rows_1k, bytes_1k) =
+        measure_tier_scaling(1_000, 500);
+    let (imp_10k, same_10k, c_10k, g_10k, cn_10k, gn_10k, rows_10k, bytes_10k) =
+        measure_tier_scaling(10_000, 500);
+    let same_ratio = same_10k / same_1k;
+    let commit_ratio = c_10k / c_1k;
+    let get_ratio = g_10k / g_1k;
+    eprintln!(
+        "1k  (2x500):  import={imp_1k:.1}ms same_save_p50={same_1k:.3}ms commit_p50={c_1k:.3}ms \
+         get_p50={g_1k:.3}ms commit_nodes_loaded={cn_1k} get_nodes_loaded={gn_1k} rows={rows_1k} bytes={bytes_1k}"
+    );
+    eprintln!(
+        "10k (20x500): import={imp_10k:.1}ms same_save_p50={same_10k:.3}ms commit_p50={c_10k:.3}ms \
+         get_p50={g_10k:.3}ms commit_nodes_loaded={cn_10k} get_nodes_loaded={gn_10k} rows={rows_10k} bytes={bytes_10k}"
+    );
+    eprintln!(
+        "ratios (10k/1k): same_save_p50={same_ratio:.2}x commit_p50={commit_ratio:.2}x get_p50={get_ratio:.2}x"
+    );
+    assert!(
+        same_ratio < 2.0,
+        "10k/1k same-note save p50 ratio {same_ratio:.2}x must stay below 2.0x"
+    );
+    assert!(
+        commit_ratio < 2.0,
+        "10k/1k rotating commit p50 ratio {commit_ratio:.2}x must stay below 2.0x"
+    );
+}
