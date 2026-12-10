@@ -419,30 +419,15 @@ pub fn load_decoded(
     pin: crate::SourcePin,
     revision: Option<mneme_core::WorkspaceRevisionId>,
 ) -> crate::Result<(Loaded, Decoded)> {
-    let revision = match revision {
-        Some(revision) => revision,
-        None => workspace.current_revision()?,
-    };
-    let snapshot = workspace.snapshot_at(revision, None)?;
-    // Only the pinned source's retained history is loaded.
-    let context = mneme_memory::ViewContext::for_records(
-        workspace,
-        &snapshot,
-        &std::collections::BTreeSet::from([pin.source]),
-    )?;
-    let suppressions = workspace.active_suppressions()?;
-    let view = mneme_memory::View::with_retention(
-        snapshot.clone(),
-        workspace.root(),
-        context.history,
-        context.revision_sequences,
-        suppressions,
-    )
-    .with_access(mneme_memory::Access::scopes([scope.clone()]));
-    let source = view
-        .source_at(pin.source, pin.revision)
-        .map_err(|_| unavailable())?;
-    if source.record.scope != *scope || view.suppression_for(&source.record).is_some() {
+    let context = crate::TargetedContext::open(workspace, revision)?;
+    let pinned_revision = context.revision();
+    let generation = context.eligibility_generation();
+    let source = context.source(pin).map_err(|_| unavailable())?;
+    let is_suppressed = context
+        .suppression_for(&source.record)
+        .map_err(|_| unavailable())?
+        .is_some();
+    if source.record.scope != *scope || is_suppressed {
         return Err(unavailable());
     }
     let expected_byte_length = source.byte_length().ok_or_else(unavailable)?;
@@ -469,7 +454,8 @@ pub fn load_decoded(
     if decoded.media_type != declared_media_type {
         return Err(unavailable());
     }
-    workspace.recheck(&snapshot)?;
+    drop(context);
+    workspace.recheck_generation(generation)?;
     Ok((
         Loaded {
             pin,
@@ -478,8 +464,8 @@ pub fn load_decoded(
             width: decoded.width,
             height: decoded.height,
             bytes,
-            generation: snapshot.eligibility_generation,
-            workspace_revision: snapshot.revision,
+            generation,
+            workspace_revision: pinned_revision,
         },
         decoded,
     ))
@@ -494,21 +480,20 @@ fn replayed_pin(
     if outcome.sequence == 0 {
         return Err(unavailable());
     }
-    let snapshot = workspace.snapshot_at(outcome.revision, None)?;
     let previous_revision = workspace
         .revision_at_sequence(outcome.sequence - 1)?
         .ok_or_else(unavailable)?;
-    let previous = workspace.snapshot_at(previous_revision, None)?;
-    let previous_records = previous
-        .records
+    let delta = workspace.revision_delta(previous_revision, outcome.revision, None)?;
+    let removed_ids = delta
+        .removed
         .iter()
         .map(|record| record.record_id)
         .collect::<std::collections::BTreeSet<_>>();
     let mut found = None;
-    for record in snapshot.records.iter().filter(|record| {
+    for record in delta.added.iter().filter(|record| {
         record.kind == mneme_core::RecordKind::SourceRevision
             && record.scope == *scope
-            && !previous_records.contains(&record.record_id)
+            && !removed_ids.contains(&record.record_id)
     }) {
         let Ok(source) = mneme_memory::SourceView::parse(record.clone()) else {
             continue;

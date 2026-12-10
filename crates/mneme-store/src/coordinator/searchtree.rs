@@ -492,6 +492,12 @@ impl<'c> MapTree<'c> {
         Ok((node.level, Some(root)))
     }
 
+    /// Verify that `root` exists in the node store and is a canonical root node.
+    pub(super) fn verify_root(&mut self, root: NodeDigest) -> crate::error::Result<()> {
+        let _ = self.open_root(root)?;
+        Ok(())
+    }
+
     /// Make `sub`, a subtree at `level`, a root: drop levels that hold no key.
     ///
     /// Every stored node on the way is verified at the place it holds before

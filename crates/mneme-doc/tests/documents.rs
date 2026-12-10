@@ -3561,3 +3561,372 @@ fn inline_datalog_over_budget_and_invalid_queries_render_non_fatal_diagnostics()
         preview.diagnostics
     );
 }
+
+#[test]
+fn targeted_handle_matches_full_snapshot_semantics_across_lifecycle() {
+    let mut harness = Harness::new();
+    harness.commit_other_entity();
+
+    // 1. Markdown note with front matter, entity binding, and wikilink text.
+    let md_body = format!(
+        "---\ntitle: Field Guide\nentity-id: {}\n---\n\nSee [[Other Note]] for context.\n",
+        entity_source_id().to_hex()
+    );
+    let md_req = harness.request("create-md", None, "notes/guide.md", None);
+    let md_saved = mneme_doc::Documents::new(&mut harness.workspace)
+        .create_source(md_req, md_body.as_bytes())
+        .expect("create markdown");
+    assert_eq!(md_saved.entity, Some(entity_source_id()));
+
+    // Path collision on create is refused.
+    let dup_req = harness.request("create-md-dup", None, "notes/guide.md", None);
+    assert!(matches!(
+        mneme_doc::Documents::new(&mut harness.workspace).create_source(dup_req, b"# Duplicate\n"),
+        Err(mneme_doc::DocumentError::Conflict(_))
+    ));
+
+    // 2. AsciiDoc include target + root with anchors and entity binding.
+    let inc_body = b"= Fragment\n\nIncluded line.\n";
+    let inc_req = harness.request("create-inc", None, "docs/part.adoc", None);
+    let inc_saved = mneme_doc::Documents::new(&mut harness.workspace)
+        .create_source(inc_req, inc_body)
+        .expect("create include");
+    let adoc_body = format!(
+        "= Main Doc\n:entity-id: {}\n\n[[alpha,Alpha]]\nParagraph one.\n\ninclude::part.adoc[]\n",
+        entity_source_id().to_hex()
+    );
+    let adoc_req = harness.request("create-adoc", None, "docs/main.adoc", None);
+    let adoc_saved = mneme_doc::Documents::new(&mut harness.workspace)
+        .create_source(adoc_req, adoc_body.as_bytes())
+        .expect("create adoc");
+    assert_eq!(adoc_saved.includes.len(), 1);
+    assert_eq!(adoc_saved.anchors.len(), 1);
+    let rev_before_edit = harness.workspace.current_revision().expect("rev");
+
+    // 3. Re-saving unbinds then re-binds, reusing the existing binding & anchor record IDs.
+    let binding_ids_before: Vec<_> = harness
+        .binding_records()
+        .iter()
+        .filter(|r| r.reference_target("document") == Some(adoc_saved.document_id))
+        .map(|r| r.record_id)
+        .collect();
+    assert_eq!(binding_ids_before.len(), 1);
+    let anchor_ids_before = adoc_saved.anchors.clone();
+
+    let unbound_body = b"= Main Doc\n\n[[alpha,Alpha]]\nParagraph two.\n\ninclude::part.adoc[]\n";
+    let unbind_req = harness.request(
+        "unbind-adoc",
+        Some(adoc_saved.document_id),
+        "docs/main.adoc",
+        None,
+    );
+    mneme_doc::Documents::new(&mut harness.workspace)
+        .save_source(unbind_req, unbound_body)
+        .expect("unbind save");
+    let rebound_body = format!(
+        "= Main Doc\n:entity-id: {}\n\n[[alpha,Alpha Updated]]\nParagraph three.\n\ninclude::part.adoc[]\n",
+        other_entity_id().to_hex()
+    );
+    let rebind_req = harness.request(
+        "rebind-adoc",
+        Some(adoc_saved.document_id),
+        "docs/main.adoc",
+        None,
+    );
+    let rebound = mneme_doc::Documents::new(&mut harness.workspace)
+        .save_source(rebind_req, rebound_body.as_bytes())
+        .expect("rebind save");
+    assert_eq!(rebound.entity, Some(other_entity_id()));
+    assert_eq!(
+        rebound.anchors, anchor_ids_before,
+        "anchor record identity is superseded rather than duplicated"
+    );
+    let binding_ids_after: Vec<_> = harness
+        .binding_records()
+        .iter()
+        .filter(|r| r.reference_target("document") == Some(adoc_saved.document_id))
+        .map(|r| r.record_id)
+        .collect();
+    assert_eq!(
+        binding_ids_after, binding_ids_before,
+        "binding record identity is superseded across unbind -> rebind"
+    );
+
+    // 4. Exact equivalence between targeted DocumentHandle and full-snapshot DocumentReads.
+    let full = mneme_doc::Documents::new(&mut harness.workspace)
+        .current_reads()
+        .expect("full reads");
+    {
+        let docs = mneme_doc::Documents::new(&mut harness.workspace);
+        let handle = docs.current_handle().expect("targeted handle");
+        assert_eq!(handle.revision(), full.revision());
+        assert_eq!(
+            handle.eligibility_generation(),
+            full.eligibility_generation()
+        );
+        for (id, path) in [
+            (md_saved.document_id, "notes/guide.md"),
+            (inc_saved.document_id, "docs/part.adoc"),
+            (adoc_saved.document_id, "docs/main.adoc"),
+        ] {
+            assert_eq!(
+                handle.document(id).expect("doc"),
+                full.document(id).expect("full doc")
+            );
+            assert_eq!(
+                handle.document_by_path(path).expect("by path"),
+                full.document_by_path(path)
+            );
+            assert_eq!(
+                handle.source_bytes(id).expect("bytes"),
+                full.source_bytes(id).expect("full bytes")
+            );
+            assert_eq!(
+                handle.anchors(id).expect("anchors"),
+                full.anchors(id).expect("full anchors")
+            );
+        }
+        assert_eq!(
+            handle.document_by_path("notes/absent.md").expect("absent"),
+            None
+        );
+    }
+
+    // 5. Historical preview still resolves the earlier pinned revision cleanly.
+    let hist_preview = mneme_doc::Documents::new(&mut harness.workspace)
+        .preview(
+            adoc_saved.document_id,
+            Some(rev_before_edit),
+            mneme_doc::RenderConfig::default(),
+        )
+        .expect("historical preview");
+    assert!(hist_preview.html.contains("Paragraph one."));
+    assert!(hist_preview.html.contains("Included line."));
+
+    // 6. Erasure barrier invalidates a pinned DocumentHandle.
+    let docs = mneme_doc::Documents::new(&mut harness.workspace);
+    let handle = docs.current_handle().expect("pin before barrier");
+    let pinned_gen = handle.eligibility_generation();
+    drop(handle);
+    let mut barrier_ws = mneme_store::Workspace::open(
+        harness.temp.path(),
+        mneme_store::WorkspaceConfig {
+            clock: Box::new(mneme_store::FixedClock::new(
+                mneme_core::Timestamp::from_nanos(3_000),
+            )),
+            faults: Box::new(mneme_store::NoFaults),
+        },
+    )
+    .expect("second handle");
+    let docs = mneme_doc::Documents::new(&mut harness.workspace);
+    let pinned = docs.current_handle().expect("pinned handle");
+    let next_gen = barrier_ws
+        .advance_eligibility_barrier()
+        .expect("advance barrier");
+    assert!(next_gen > pinned_gen);
+    assert!(matches!(
+        pinned.document(md_saved.document_id),
+        Err(mneme_doc::DocumentError::Store(
+            mneme_store::Failure::BarrierAdvanced { .. }
+        ))
+    ));
+}
+
+#[test]
+fn single_document_open_save_and_recovery_stay_flat_from_1k_to_10k() {
+    fn seed_markdown_vault(note_count: usize) -> (tempfile::TempDir, mneme_core::RecordId) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut workspace = mneme_store::Workspace::create(
+            dir.path(),
+            mneme_store::WorkspaceConfig {
+                clock: Box::new(mneme_store::FixedClock::new(
+                    mneme_core::Timestamp::from_nanos(1_000),
+                )),
+                faults: Box::new(mneme_store::NoFaults),
+            },
+        )
+        .expect("create");
+        let batch_size = 500_usize;
+        let mut target_id = None;
+        for start in (0..note_count).step_by(batch_size) {
+            let end = (start + batch_size).min(note_count);
+            let mut batch_docs = Vec::with_capacity(end - start);
+            for idx in start..end {
+                let path = format!("notes/note-{idx:05}.md");
+                let body = format!("# Note {idx:05}\n\nBody for note {idx:05}.\n");
+                mneme_store::payload::publish_working_file(dir.path(), &path, body.as_bytes())
+                    .expect("publish seed file");
+                batch_docs.push(mneme_doc::BatchDocument {
+                    path,
+                    title: None,
+                    document_id: None,
+                });
+            }
+            let base = workspace.current_revision().expect("base");
+            let committed = mneme_doc::Documents::new(&mut workspace)
+                .import_working_files(mneme_doc::BatchImportRequest {
+                    actor: "seed".to_owned(),
+                    scope: scope(),
+                    base_revision: base,
+                    idempotency_key: format!("seed-batch-{start}"),
+                    documents: batch_docs,
+                    policy: mneme_doc::DocumentPolicy::default(),
+                    render_config: mneme_doc::RenderConfig::default(),
+                })
+                .expect("batch import");
+            if start <= note_count / 2 && note_count / 2 < end {
+                target_id = Some(committed[note_count / 2 - start].document_id);
+            }
+        }
+        (dir, target_id.expect("target document"))
+    }
+
+    struct TierMetrics {
+        recover_us: u128,
+        open_us: u128,
+        save_us: u128,
+    }
+
+    fn measure_tier(note_count: usize) -> TierMetrics {
+        let (dir, target_id) = seed_markdown_vault(note_count);
+        let target_path = format!("notes/note-{:05}.md", note_count / 2);
+
+        // 1. Clean-head startup recovery on a cold handle.
+        let mut ws = mneme_store::Workspace::open(
+            dir.path(),
+            mneme_store::WorkspaceConfig {
+                clock: Box::new(mneme_store::FixedClock::new(
+                    mneme_core::Timestamp::from_nanos(2_000),
+                )),
+                faults: Box::new(mneme_store::NoFaults),
+            },
+        )
+        .expect("reopen");
+        let t0 = std::time::Instant::now();
+        let report = ws.recover().expect("recover");
+        let recover_us = t0.elapsed().as_micros();
+        assert_eq!(report.orphan_blobs_removed, 0);
+        assert_eq!(ws.read_trace().snapshot_builds, 0);
+        assert_eq!(ws.read_trace().membership_builds, 0);
+
+        // 2. Single-document open + path lookup + source read via DocumentHandle.
+        let trace_before_open = ws.read_trace();
+        let t1 = std::time::Instant::now();
+        {
+            let docs = mneme_doc::Documents::new(&mut ws);
+            let handle = docs.current_handle().expect("handle");
+            let doc = handle.document(target_id).expect("doc");
+            assert_eq!(doc.path.as_deref(), Some(target_path.as_str()));
+            let by_path = handle
+                .document_by_path(&target_path)
+                .expect("by path")
+                .expect("present");
+            assert_eq!(by_path.record.record_id, target_id);
+            let bytes = handle.source_bytes(target_id).expect("bytes");
+            assert!(bytes.starts_with(b"# Note "));
+            let anchors = handle.anchors(target_id).expect("anchors");
+            assert!(anchors.is_empty());
+        }
+        let open_us = t1.elapsed().as_micros();
+        let trace_after_open = ws.read_trace();
+        assert_eq!(
+            trace_after_open.snapshot_builds, trace_before_open.snapshot_builds,
+            "single-document open builds no full snapshot"
+        );
+        assert_eq!(
+            trace_after_open.membership_builds, trace_before_open.membership_builds,
+            "single-document open builds no full membership"
+        );
+        assert!(
+            trace_after_open.records_loaded - trace_before_open.records_loaded <= 8,
+            "open loaded {} records",
+            trace_after_open.records_loaded - trace_before_open.records_loaded
+        );
+
+        // 3. Single-document save (prepare + commit + revision_from_outcome).
+        let base = ws.current_revision().expect("base");
+        let edited = format!("# Note {:05}\n\nUpdated body.\n", note_count / 2);
+        let trace_before_save = ws.read_trace();
+        let t2 = std::time::Instant::now();
+        let saved = mneme_doc::Documents::new(&mut ws)
+            .save_source(
+                mneme_doc::ImportRequest {
+                    actor: "author".to_owned(),
+                    scope: scope(),
+                    base_revision: base,
+                    idempotency_key: "flat-save-1".to_owned(),
+                    document_id: Some(target_id),
+                    path: target_path.clone(),
+                    title: None,
+                    policy: mneme_doc::DocumentPolicy::default(),
+                    render_config: mneme_doc::RenderConfig::default(),
+                },
+                edited.as_bytes(),
+            )
+            .expect("save");
+        let save_us = t2.elapsed().as_micros();
+        assert_eq!(saved.document_id, target_id);
+        let trace_after_save = ws.read_trace();
+        assert_eq!(
+            trace_after_save.snapshot_builds, trace_before_save.snapshot_builds,
+            "single-document save builds no full snapshot"
+        );
+        assert_eq!(
+            trace_after_save.membership_builds, trace_before_save.membership_builds,
+            "single-document save builds no full membership"
+        );
+        assert!(
+            trace_after_save.records_loaded - trace_before_save.records_loaded <= 8,
+            "save loaded {} records",
+            trace_after_save.records_loaded - trace_before_save.records_loaded
+        );
+
+        // 4. Single-document preview also avoids full snapshots.
+        let trace_before_preview = ws.read_trace();
+        let preview = mneme_doc::Documents::new(&mut ws)
+            .preview(target_id, None, mneme_doc::RenderConfig::default())
+            .expect("preview");
+        assert!(preview.html.contains("Updated body."));
+        let trace_after_preview = ws.read_trace();
+        assert_eq!(
+            trace_after_preview.snapshot_builds,
+            trace_before_preview.snapshot_builds
+        );
+        assert_eq!(
+            trace_after_preview.membership_builds,
+            trace_before_preview.membership_builds
+        );
+
+        TierMetrics {
+            recover_us,
+            open_us,
+            save_us,
+        }
+    }
+
+    let t1k = measure_tier(1_000);
+    let t10k = measure_tier(10_000);
+    eprintln!(
+        "flat-doc-store 1k -> 10k: recover={}us -> {}us, open={}us -> {}us, save={}us -> {}us",
+        t1k.recover_us, t10k.recover_us, t1k.open_us, t10k.open_us, t1k.save_us, t10k.save_us
+    );
+    // All three operations must remain flat (no linear 10x blowup).
+    assert!(
+        t10k.recover_us <= t1k.recover_us.saturating_mul(4).max(20_000),
+        "recover scaled poorly: 1k={}us 10k={}us",
+        t1k.recover_us,
+        t10k.recover_us
+    );
+    assert!(
+        t10k.open_us <= t1k.open_us.saturating_mul(4).max(20_000),
+        "open scaled poorly: 1k={}us 10k={}us",
+        t1k.open_us,
+        t10k.open_us
+    );
+    assert!(
+        t10k.save_us <= t1k.save_us.saturating_mul(4).max(100_000),
+        "save scaled poorly: 1k={}us 10k={}us",
+        t1k.save_us,
+        t10k.save_us
+    );
+}

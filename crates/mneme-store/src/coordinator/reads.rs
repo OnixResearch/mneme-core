@@ -1037,10 +1037,13 @@ impl super::Workspace {
     /// Pin `revision` for on-demand reads, requiring a matching eligibility
     /// generation when one is given.
     ///
-    /// Pinning verifies the revision's membership against its committed
-    /// manifest without reading any payload; the verified membership is cached
-    /// like a full snapshot, so pinning an unchanged revision again reads only
-    /// the generation and custody state.
+    /// On a v2 revision, pinning verifies the revision row, custody state,
+    /// committed v2 manifest digest, and record-map root node in O(1) without
+    /// scanning the full membership; point lookups (`get`, `revisions_of`,
+    /// `contains`) then walk only the requested record's authenticated Merkle
+    /// path in O(log N), while range/kind/scan/count/index operations lazily
+    /// build and cache the full verified membership. Legacy v1 revisions verify
+    /// and cache full membership on pin.
     pub fn snapshot_handle(
         &self,
         revision: mneme_core::WorkspaceRevisionId,
@@ -1060,12 +1063,18 @@ impl super::Workspace {
         let transaction = db.unchecked_transaction()?;
         let pinned = self.pin_in(&transaction, revision, generation);
         match pinned {
-            Ok((key, membership)) => {
+            Ok((row, stamp, roots, full)) => {
                 transaction.commit()?;
+                let cell = std::cell::OnceCell::new();
+                if let Some(full) = full {
+                    let _ = cell.set(full);
+                }
                 Ok(SnapshotHandle {
                     workspace: self,
-                    key,
-                    membership,
+                    row,
+                    stamp,
+                    roots,
+                    full: cell,
                 })
             }
             Err(error) => {
@@ -1075,16 +1084,302 @@ impl super::Workspace {
         }
     }
 
+    #[allow(clippy::type_complexity)] // internal tuple returned only to snapshot_handle
     fn pin_in(
         &self,
         connection: &rusqlite::Connection,
         revision: mneme_core::WorkspaceRevisionId,
         generation: u64,
-    ) -> crate::error::Result<(RevisionKey, std::sync::Arc<VerifiedRevision>)> {
+    ) -> crate::error::Result<(
+        super::RevisionRow,
+        CacheStamp,
+        Option<crate::catalog::ManifestMapRoots>,
+        Option<(RevisionKey, std::sync::Arc<VerifiedRevision>)>,
+    )> {
         let row = super::require_revision_row(connection, revision)?;
+        let stamp = self.cache_stamp_in(connection, generation)?;
+        if stamp.custody.is_restore_pending {
+            return Err(restore_pending_failure());
+        }
+        self.facts().align(stamp);
+        if let Some(roots) = super::manifestv2::verified_roots(&row)? {
+            super::manifestv2::record_tree(connection, revision)
+                .verify_root(roots.record_map_root)?;
+            return Ok((row, stamp, Some(roots), None));
+        }
         let key = self.revision_key_in(connection, &row, generation)?;
         let membership = self.membership_in(connection, &row, key)?;
-        Ok((key, membership))
+        Ok((row, stamp, None, Some((key, membership))))
+    }
+
+    /// Materialize and cache full verified membership for a pinned handle.
+    fn load_full_pinned(
+        &self,
+        row: &super::RevisionRow,
+        pinned_stamp: &CacheStamp,
+    ) -> crate::error::Result<(RevisionKey, std::sync::Arc<VerifiedRevision>)> {
+        let _fence = self.begin_read()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
+        let loaded = (|| {
+            self.require_stamp_in(&transaction, pinned_stamp)?;
+            let live_row = super::require_revision_row(&transaction, row.revision)?;
+            let key = self.revision_key_in(&transaction, &live_row, pinned_stamp.generation)?;
+            let membership = self.membership_in(&transaction, &live_row, key)?;
+            Ok((key, membership))
+        })();
+        match loaded {
+            Ok(pair) => {
+                transaction.commit()?;
+                Ok(pair)
+            }
+            Err(error) => {
+                drop(transaction);
+                Err(error)
+            }
+        }
+    }
+
+    /// Serve a single record identity on a v2 revision in O(log N) by walking
+    /// its authenticated Merkle map path and checking agreement with
+    /// `record_membership`.
+    fn serve_v2_record(
+        &self,
+        row: &super::RevisionRow,
+        roots: crate::catalog::ManifestMapRoots,
+        pinned_stamp: &CacheStamp,
+        record_id: mneme_core::RecordId,
+        first_only: bool,
+    ) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
+        let _fence = self.begin_read()?;
+        let generation = pinned_stamp.generation;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
+        let served = self.serve_v2_record_in(
+            &transaction,
+            row,
+            roots,
+            pinned_stamp,
+            record_id,
+            first_only,
+        );
+        let records = match served {
+            Ok(records) => {
+                transaction.commit()?;
+                drop(db);
+                records
+            }
+            Err(error) => {
+                drop(transaction);
+                drop(db);
+                return Err(self.explain_barrier(error, generation));
+            }
+        };
+        let after = self.eligibility_generation()?;
+        if after != generation {
+            return Err(crate::error::Failure::BarrierAdvanced {
+                pinned: generation,
+                current: after,
+            });
+        }
+        Ok(records)
+    }
+
+    fn contains_v2_record(
+        &self,
+        row: &super::RevisionRow,
+        roots: crate::catalog::ManifestMapRoots,
+        pinned_stamp: &CacheStamp,
+        record_id: mneme_core::RecordId,
+    ) -> crate::error::Result<bool> {
+        let _fence = self.begin_read()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
+        let checked = (|| {
+            self.require_stamp_in(&transaction, pinned_stamp)?;
+            let visible = self.v2_visible_rows_in(&transaction, row, roots, record_id)?;
+            Ok(!visible.is_empty())
+        })();
+        match checked {
+            Ok(present) => {
+                transaction.commit()?;
+                Ok(present)
+            }
+            Err(error) => {
+                drop(transaction);
+                Err(error)
+            }
+        }
+    }
+
+    fn serve_v2_record_in(
+        &self,
+        connection: &rusqlite::Connection,
+        row: &super::RevisionRow,
+        roots: crate::catalog::ManifestMapRoots,
+        pinned_stamp: &CacheStamp,
+        record_id: mneme_core::RecordId,
+        first_only: bool,
+    ) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
+        self.require_stamp_in(connection, pinned_stamp)?;
+        let visible = self.v2_visible_rows_in(connection, row, roots, record_id)?;
+        if visible.is_empty() {
+            return Ok(Vec::new());
+        }
+        let selected = if first_only {
+            &visible[..1]
+        } else {
+            visible.as_slice()
+        };
+        let keys = selected
+            .iter()
+            .map(|member| super::digest_32(&member.full_digest))
+            .collect::<crate::error::Result<std::collections::BTreeSet<_>>>()?;
+        let lengths = super::publishing::blob_lengths_for(connection, &keys)?;
+        let mut records = Vec::with_capacity(selected.len());
+        for member in selected {
+            let input = super::VerifiedRecordEnvelopeInput {
+                record_id: member.record_id,
+                revision_id: member.revision_id,
+                kind: member.kind,
+                envelope_digest: &member.envelope_digest,
+                payload_digest: &member.payload_digest,
+                full_digest: &member.full_digest,
+                revision: row.revision,
+                generation: pinned_stamp.generation,
+                lengths: &lengths,
+            };
+            records.push(self.load_verified_record_envelope(input, super::PayloadCheck::Cached)?);
+        }
+        self.verify_v2_served_sources_in(
+            connection,
+            row.revision,
+            pinned_stamp.generation,
+            &records,
+        )?;
+        Ok(records)
+    }
+
+    fn v2_visible_rows_in(
+        &self,
+        connection: &rusqlite::Connection,
+        row: &super::RevisionRow,
+        roots: crate::catalog::ManifestMapRoots,
+        record_id: mneme_core::RecordId,
+    ) -> crate::error::Result<Vec<MemberRow>> {
+        let revision = row.revision;
+        let live_row = super::require_revision_row(connection, revision)?;
+        if live_row.sequence != row.sequence
+            || live_row.manifest_digest != row.manifest_digest
+            || super::manifestv2::verified_roots(&live_row)? != Some(roots)
+        {
+            return Err(crate::error::Failure::Integrity {
+                revision,
+                reason: "pinned revision row changed or no longer matches its v2 map roots"
+                    .to_owned(),
+            });
+        }
+        let mut tree = super::manifestv2::record_tree(connection, revision);
+        let mapped = tree
+            .get(
+                roots.record_map_root,
+                &super::manifestv2::record_key(record_id),
+            )?
+            .map(|entry| super::manifestv2::RecordMapEntry::from_payload(&entry.payload))
+            .transpose()
+            .map_err(|reason| crate::error::Failure::Integrity { revision, reason })?;
+        let loaded = tree.nodes_loaded();
+        drop(tree);
+        self.count(|trace| trace.map_nodes_loaded = trace.map_nodes_loaded.saturating_add(loaded));
+        let sequence = super::db_i64(row.sequence, "sequence")?;
+        let mut statement = connection.prepare_cached(
+            "SELECT r.revision_id, r.kind, r.envelope_digest, r.payload_digest, r.full_digest
+             FROM record_membership m
+             JOIN records r ON r.record_id = m.record_id AND r.revision_id = m.revision_id
+             WHERE m.record_id = ?1
+               AND m.first_sequence <= ?2
+               AND (m.last_sequence IS NULL OR m.last_sequence >= ?2)
+             ORDER BY r.revision_id",
+        )?;
+        let rows = statement
+            .query_map(
+                rusqlite::params![record_id.as_bytes().as_slice(), sequence],
+                |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                        r.get::<_, Vec<u8>>(4)?,
+                    ))
+                },
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut members = Vec::with_capacity(rows.len());
+        let mut membership_ids = std::collections::BTreeSet::new();
+        for (revision_bytes, kind_str, envelope_digest, payload_digest, full_digest) in rows {
+            let revision_id = super::revision_id_from_blob(&revision_bytes, revision)?;
+            let kind = mneme_core::RecordKind::parse(&kind_str).ok_or_else(|| {
+                crate::error::Failure::Integrity {
+                    revision,
+                    reason: format!("unknown record kind {kind_str}"),
+                }
+            })?;
+            if !membership_ids.insert(revision_id) {
+                return Err(crate::error::Failure::Integrity {
+                    revision,
+                    reason: "snapshot membership repeats one record revision".to_owned(),
+                });
+            }
+            members.push(MemberRow {
+                record_id,
+                revision_id,
+                kind,
+                envelope_digest,
+                payload_digest,
+                full_digest,
+            });
+        }
+        let (mapped_kind, mapped_ids): (
+            Option<mneme_core::RecordKind>,
+            std::collections::BTreeSet<mneme_core::RevisionId>,
+        ) = mapped.map_or_else(Default::default, |entry| {
+            (Some(entry.kind), entry.revisions.into_keys().collect())
+        });
+        if mapped_ids != membership_ids
+            || members
+                .iter()
+                .any(|member| Some(member.kind) != mapped_kind)
+        {
+            return Err(crate::error::Failure::Integrity {
+                revision,
+                reason: "the record map does not match the revision's snapshot membership"
+                    .to_owned(),
+            });
+        }
+        let forgotten = super::sweep::forgotten_suppressions_in(connection)?;
+        members.retain(|member| !forgotten.matches(member.record_id, member.revision_id));
+        Ok(members)
+    }
+
+    fn verify_v2_served_sources_in(
+        &self,
+        connection: &rusqlite::Connection,
+        revision: mneme_core::WorkspaceRevisionId,
+        generation: u64,
+        records: &[mneme_core::RecordEnvelope],
+    ) -> crate::error::Result<()> {
+        let current = self.source_states_of_in(connection, records)?;
+        let wanted = super::required_source_digests(records, &current);
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let keys = wanted
+            .iter()
+            .map(|digest| *digest.as_bytes())
+            .collect::<std::collections::BTreeSet<_>>();
+        let lengths = super::publishing::blob_lengths_for(connection, &keys)?;
+        self.verify_snapshot_sources(&wanted, &lengths, generation, revision)
     }
 
     /// Serve the members at `positions` of a pinned revision.
@@ -1133,21 +1428,21 @@ impl super::Workspace {
         membership: &VerifiedRevision,
         positions: &[usize],
     ) -> crate::error::Result<ServedRecords> {
-        self.require_pinned_in(connection, key)?;
+        self.require_stamp_in(connection, &key.stamp)?;
         self.serve_members_in(connection, membership, positions)
     }
 
-    /// Require the live generation and custody state to be the ones `key` was
-    /// pinned under, aligning the cache to them.
-    fn require_pinned_in(
+    /// Require the live generation and custody state to be the ones
+    /// `pinned_stamp` was pinned under, aligning the cache to them.
+    fn require_stamp_in(
         &self,
         connection: &rusqlite::Connection,
-        key: &RevisionKey,
+        pinned_stamp: &CacheStamp,
     ) -> crate::error::Result<()> {
         let current = super::meta_u64(connection, super::META_GENERATION)?;
-        if current != key.stamp.generation {
+        if current != pinned_stamp.generation {
             return Err(crate::error::Failure::BarrierAdvanced {
-                pinned: key.stamp.generation,
+                pinned: pinned_stamp.generation,
                 current,
             });
         }
@@ -1155,7 +1450,7 @@ impl super::Workspace {
         if stamp.custody.is_restore_pending {
             return Err(restore_pending_failure());
         }
-        if stamp != key.stamp {
+        if stamp != *pinned_stamp {
             return Err(crate::error::Failure::MissingRetentionState {
                 reason: "custody state changed since the snapshot was pinned".to_owned(),
             });
@@ -1170,7 +1465,7 @@ impl super::Workspace {
         let _fence = self.begin_read()?;
         let db = self.ledger()?;
         let transaction = db.unchecked_transaction()?;
-        let checked = self.require_pinned_in(&transaction, key);
+        let checked = self.require_stamp_in(&transaction, &key.stamp);
         match checked {
             Ok(()) => {
                 transaction.commit()?;
@@ -1230,24 +1525,29 @@ impl ScanBudget {
 
 /// A pinned, verified revision that loads records on demand.
 ///
-/// The handle holds the revision's verified membership (from the same cache a
-/// full snapshot uses) and loads only the records a read asks for. Each served
-/// record is verified against its membership digest and its blob identity, a
-/// missing or corrupted payload fails with the same error a full snapshot
-/// reports, and visibility decisions stay with the caller.
+/// On a v2 revision, single-record operations (`get`, `revisions_of`,
+/// `contains`) walk only the requested record's authenticated Merkle map path
+/// in O(log N) without loading the full membership. Operations that require
+/// the complete membership (`index`, `record_count`, `by_kind`, `range`,
+/// `scan`) materialize and cache it on first use. Each served record is
+/// verified against its membership digest and its blob identity, a missing or
+/// corrupted payload fails with the same error a full snapshot reports, and
+/// visibility decisions stay with the caller.
 pub struct SnapshotHandle<'w> {
     workspace: &'w super::Workspace,
-    key: RevisionKey,
-    membership: std::sync::Arc<VerifiedRevision>,
+    row: super::RevisionRow,
+    stamp: CacheStamp,
+    roots: Option<crate::catalog::ManifestMapRoots>,
+    full: std::cell::OnceCell<(RevisionKey, std::sync::Arc<VerifiedRevision>)>,
 }
 
 impl std::fmt::Debug for SnapshotHandle<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("SnapshotHandle")
-            .field("revision", &self.membership.row.revision)
-            .field("sequence", &self.membership.row.sequence)
-            .field("eligibility_generation", &self.membership.generation)
+            .field("revision", &self.row.revision)
+            .field("sequence", &self.row.sequence)
+            .field("eligibility_generation", &self.stamp.generation)
             .finish_non_exhaustive()
     }
 }
@@ -1255,27 +1555,41 @@ impl std::fmt::Debug for SnapshotHandle<'_> {
 impl SnapshotHandle<'_> {
     /// The pinned workspace revision.
     pub fn revision(&self) -> mneme_core::WorkspaceRevisionId {
-        self.membership.row.revision
+        self.row.revision
     }
 
     /// The pinned revision's ledger sequence.
     pub fn sequence(&self) -> u64 {
-        self.membership.row.sequence
+        self.row.sequence
     }
 
     /// The pinned revision's parent.
     pub fn parent(&self) -> Option<mneme_core::WorkspaceRevisionId> {
-        self.membership.row.parent
+        self.row.parent
     }
 
     /// The pinned revision's committed manifest digest.
     pub fn manifest_digest(&self) -> mneme_core::ContentDigest {
-        self.membership.row.manifest_digest
+        self.row.manifest_digest
     }
 
     /// The eligibility generation the handle is pinned to.
     pub fn eligibility_generation(&self) -> u64 {
-        self.membership.generation
+        self.stamp.generation
+    }
+
+    /// Ensure full verified membership is loaded (reusing cache when available)
+    /// and revalidate pinned custody state live.
+    fn ensure_full(
+        &self,
+    ) -> crate::error::Result<&(RevisionKey, std::sync::Arc<VerifiedRevision>)> {
+        if let Some(pair) = self.full.get() {
+            self.workspace.revalidate_pinned(&pair.0)?;
+            return Ok(pair);
+        }
+        let pair = self.workspace.load_full_pinned(&self.row, &self.stamp)?;
+        let _ = self.full.set(pair);
+        self.full.get().ok_or_else(member_out_of_range)
     }
 
     /// The pinned revision's snapshot index.
@@ -1284,22 +1598,31 @@ impl SnapshotHandle<'_> {
     /// so no index naming erased or restored records is served across a
     /// barrier, a restore marker or a puncture.
     pub fn index(&self) -> crate::error::Result<&mneme_core::SnapshotIndex> {
-        self.workspace.revalidate_pinned(&self.key)?;
-        Ok(&self.membership.index)
+        let (_, membership) = self.ensure_full()?;
+        Ok(&membership.index)
     }
 
     /// The number of visible record revisions the pinned revision holds, after
     /// revalidating the pinned custody state live.
     pub fn record_count(&self) -> crate::error::Result<u64> {
-        self.workspace.revalidate_pinned(&self.key)?;
-        Ok(self.membership.member_count)
+        let (_, membership) = self.ensure_full()?;
+        Ok(membership.member_count)
     }
 
     /// Whether the pinned revision holds a visible revision of `record_id`,
     /// after revalidating the pinned custody state live.
     pub fn contains(&self, record_id: mneme_core::RecordId) -> crate::error::Result<bool> {
-        self.workspace.revalidate_pinned(&self.key)?;
-        Ok(self.membership.by_record.contains_key(&record_id))
+        if let Some((key, membership)) = self.full.get() {
+            self.workspace.revalidate_pinned(key)?;
+            return Ok(membership.by_record.contains_key(&record_id));
+        }
+        if let Some(roots) = self.roots {
+            return self
+                .workspace
+                .contains_v2_record(&self.row, roots, &self.stamp, record_id);
+        }
+        let (_, membership) = self.ensure_full()?;
+        Ok(membership.by_record.contains_key(&record_id))
     }
 
     /// The first visible revision of `record_id`, in snapshot order.
@@ -1311,16 +1634,37 @@ impl SnapshotHandle<'_> {
         &self,
         record_id: mneme_core::RecordId,
     ) -> crate::error::Result<Option<mneme_core::RecordEnvelope>> {
-        let Some(first) = self
-            .membership
+        if let Some((key, membership)) = self.full.get() {
+            let Some(first) = membership
+                .by_record
+                .get(&record_id)
+                .and_then(|positions| positions.first())
+            else {
+                self.workspace.revalidate_pinned(key)?;
+                return Ok(None);
+            };
+            let mut records =
+                self.workspace
+                    .serve_pinned(key, membership, std::slice::from_ref(first))?;
+            return Ok(records.pop());
+        }
+        if let Some(roots) = self.roots {
+            let mut records =
+                self.workspace
+                    .serve_v2_record(&self.row, roots, &self.stamp, record_id, true)?;
+            return Ok(records.pop());
+        }
+        let (key, membership) = self.ensure_full()?;
+        let Some(first) = membership
             .by_record
             .get(&record_id)
             .and_then(|positions| positions.first())
         else {
-            self.workspace.revalidate_pinned(&self.key)?;
             return Ok(None);
         };
-        let mut records = self.serve(std::slice::from_ref(first))?;
+        let mut records =
+            self.workspace
+                .serve_pinned(key, membership, std::slice::from_ref(first))?;
         Ok(records.pop())
     }
 
@@ -1330,12 +1674,24 @@ impl SnapshotHandle<'_> {
         &self,
         record_id: mneme_core::RecordId,
     ) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
-        let positions = self
-            .membership
+        if let Some((key, membership)) = self.full.get() {
+            let positions = membership
+                .by_record
+                .get(&record_id)
+                .map_or(&[][..], Vec::as_slice);
+            return self.serve_with(key, membership, positions);
+        }
+        if let Some(roots) = self.roots {
+            return self
+                .workspace
+                .serve_v2_record(&self.row, roots, &self.stamp, record_id, false);
+        }
+        let (key, membership) = self.ensure_full()?;
+        let positions = membership
             .by_record
             .get(&record_id)
             .map_or(&[][..], Vec::as_slice);
-        self.serve(positions)
+        self.serve_with(key, membership, positions)
     }
 
     /// Every visible record of `kind`, in snapshot order, charged to `budget`
@@ -1345,13 +1701,10 @@ impl SnapshotHandle<'_> {
         kind: mneme_core::RecordKind,
         budget: &mut ScanBudget,
     ) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
-        let positions = self
-            .membership
-            .by_kind
-            .get(&kind)
-            .map_or(&[][..], Vec::as_slice);
+        let (key, membership) = self.ensure_full()?;
+        let positions = membership.by_kind.get(&kind).map_or(&[][..], Vec::as_slice);
         budget.charge(count_of(positions.len())?)?;
-        self.serve(positions)
+        self.serve_with(key, membership, positions)
     }
 
     /// Every visible record whose identity falls in `range`, in snapshot order,
@@ -1361,21 +1714,20 @@ impl SnapshotHandle<'_> {
         range: impl std::ops::RangeBounds<mneme_core::RecordId>,
         budget: &mut ScanBudget,
     ) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
+        let (key, membership) = self.ensure_full()?;
         let bounds = (range.start_bound().cloned(), range.end_bound().cloned());
-        let matched = self
-            .membership
+        let matched = membership
             .by_record
             .range(bounds)
             .map(|(_, positions)| positions.len())
             .fold(0_usize, usize::saturating_add);
         budget.charge(count_of(matched)?)?;
-        let positions = self
-            .membership
+        let positions = membership
             .by_record
             .range(bounds)
             .flat_map(|(_, positions)| positions.iter().copied())
             .collect::<Vec<_>>();
-        self.serve(&positions)
+        self.serve_with(key, membership, &positions)
     }
 
     /// Every visible record, charged to `budget` before any payload is read.
@@ -1383,19 +1735,24 @@ impl SnapshotHandle<'_> {
         &self,
         budget: &mut ScanBudget,
     ) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
-        budget.charge(self.membership.member_count)?;
-        self.serve(&self.membership.all_positions())
+        let (key, membership) = self.ensure_full()?;
+        budget.charge(membership.member_count)?;
+        self.serve_with(key, membership, &membership.all_positions())
     }
 
-    fn serve(&self, positions: &[usize]) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
+    fn serve_with(
+        &self,
+        key: &RevisionKey,
+        membership: &VerifiedRevision,
+        positions: &[usize],
+    ) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
         if positions.is_empty() {
             // Nothing to load, but an empty answer is still refused across a
             // barrier, a restore marker or a custody change.
-            self.workspace.revalidate_pinned(&self.key)?;
+            self.workspace.revalidate_pinned(key)?;
             return Ok(Vec::new());
         }
-        self.workspace
-            .serve_pinned(&self.key, &self.membership, positions)
+        self.workspace.serve_pinned(key, membership, positions)
     }
 }
 

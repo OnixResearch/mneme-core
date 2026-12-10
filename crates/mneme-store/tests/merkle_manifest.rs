@@ -897,3 +897,75 @@ fn pruned_source_record(
         ]),
     }
 }
+
+#[test]
+fn clean_head_recovery_and_point_handle_reads_are_bounded_and_fail_closed() {
+    let temp = tempfile::tempdir().expect("temp");
+    let mut workspace =
+        mneme_store::Workspace::create(temp.path(), common::config(1_000)).expect("create");
+    commit(
+        &mut workspace,
+        "seed",
+        (0..VAULT_RECORDS).map(|index| entity(index, 0)).collect(),
+    );
+    drop(workspace);
+
+    // Cold reopen: clean v2 head recovery does no full-vault snapshot or
+    // membership build, and point reads walk only O(log N) Merkle nodes.
+    let mut reopened = common::open(temp.path(), 2_000);
+    let report = reopened.recover().expect("clean recovery");
+    assert_eq!(report.staged_files_removed, 0);
+    assert_eq!(report.orphan_blobs_removed, 0);
+    assert_eq!(report.working_temporaries_removed, 0);
+    assert!(report.publications.is_empty());
+    let trace_after_recover = reopened.read_trace();
+    assert_eq!(trace_after_recover.snapshot_builds, 0);
+    assert_eq!(trace_after_recover.membership_builds, 0);
+    assert_eq!(trace_after_recover.records_loaded, 0);
+
+    let target = record_id(777);
+    let handle = reopened.current_snapshot_handle().expect("pin");
+    assert_eq!(reopened.read_trace().membership_builds, 0);
+    assert!(handle.contains(target).expect("contains"));
+    let loaded = handle.get(target).expect("get").expect("present");
+    assert_eq!(loaded.record_id, target);
+    let trace_after_get = reopened.read_trace();
+    assert_eq!(trace_after_get.snapshot_builds, 0);
+    assert_eq!(trace_after_get.membership_builds, 0);
+    assert_eq!(trace_after_get.records_loaded, 1);
+    assert!(
+        trace_after_get.map_nodes_loaded <= u64::try_from(LOG_BOUND).expect("bound"),
+        "point read walked {} map nodes",
+        trace_after_get.map_nodes_loaded
+    );
+    drop(handle);
+
+    // Planting an orphan blob after a clean commit invalidates shard stamps and
+    // is still swept by recover().
+    let orphan_digest = mneme_core::ContentDigest::of_source_bytes(b"externally-planted-orphan");
+    let orphan_path = mneme_store::payload::blob_path(temp.path(), orphan_digest);
+    std::fs::create_dir_all(orphan_path.parent().expect("shard")).expect("mkdir");
+    std::fs::write(&orphan_path, b"externally-planted-orphan").expect("write orphan");
+    let swept = reopened.recover().expect("sweep planted orphan");
+    assert_eq!(swept.orphan_blobs_removed, 1);
+    assert!(!orphan_path.exists());
+    drop(reopened);
+
+    // Tampering with the head record-map root on a clean head (with no pending
+    // publications) still fails recovery closed.
+    assert_eq!(
+        ledger(temp.path())
+            .execute(
+                "UPDATE merkle_map_nodes SET body = X'00' WHERE digest =
+                     (SELECT record_map_root FROM revisions ORDER BY sequence DESC LIMIT 1)",
+                [],
+            )
+            .expect("tamper root"),
+        1
+    );
+    let mut tampered = common::open(temp.path(), 3_000);
+    assert!(matches!(
+        tampered.recover(),
+        Err(mneme_store::Failure::Integrity { .. })
+    ));
+}

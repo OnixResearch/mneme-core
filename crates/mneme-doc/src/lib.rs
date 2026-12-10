@@ -590,7 +590,7 @@ struct MovePreparation {
 /// / `publish_pending` instead of leaving no file at the new path.
 fn prepare_move(
     workspace_root: &std::path::Path,
-    context: &DocumentContext,
+    context: &TargetedContext<'_>,
     document: &DocumentView,
     request: &MoveRequest,
     title: Option<String>,
@@ -639,7 +639,6 @@ struct DocumentContext {
     view: mneme_memory::View,
     documents: std::collections::BTreeMap<mneme_core::RecordId, DocumentView>,
     paths: std::collections::BTreeMap<String, mneme_core::RecordId>,
-    entities: std::collections::BTreeMap<mneme_core::RecordId, mneme_core::RecordEnvelope>,
     generation: u64,
 }
 
@@ -673,7 +672,7 @@ impl DocumentContext {
                 "document context exceeds the 1M record bound",
             ));
         }
-        let (documents, paths, entities) = index_documents(base, max_context_records)?;
+        let (documents, paths) = index_documents(base, max_context_records)?;
         let history = document_history(workspace, base, &documents, max_context_records)?;
         if history.len() > max_context_records {
             return Err(DocumentError::Invalid(
@@ -699,7 +698,6 @@ impl DocumentContext {
             view,
             documents,
             paths,
-            entities,
         })
     }
 
@@ -731,6 +729,505 @@ impl DocumentContext {
                 fatal: true,
             }])),
         }
+    }
+}
+
+/// Maximum ancestry steps walked when checking a source's `derived-from` roots.
+const MAX_SOURCE_ANCESTRY_NODES: usize = 1_000_000;
+
+/// Targeted, revision-pinned document lookup context over a [`mneme_store::SnapshotHandle`].
+///
+/// Single-document open, validation, save, move, preview, extraction, and
+/// history-receipt paths use this context to load only the records they touch
+/// in O(log N) instead of materializing a full-vault [`DocumentContext`].
+struct TargetedContext<'w> {
+    workspace: &'w mneme_store::Workspace,
+    handle: mneme_store::SnapshotHandle<'w>,
+    /// Whether `handle.revision()` matched the workspace head when opened, so
+    /// head metadata projections (`documents`, `document_bindings`,
+    /// `document_anchors`) describe this revision while the head stays equal.
+    is_head: bool,
+    /// Active retention suppressions, loaded lazily only when source status is
+    /// inspected.
+    suppressions: std::cell::OnceCell<Vec<mneme_store::RetentionSuppression>>,
+    /// Full-snapshot fallback, populated lazily only for non-head historical
+    /// revisions that require a path, binding, or anchor scan.
+    fallback: std::cell::OnceCell<DocumentContext>,
+}
+
+impl<'w> TargetedContext<'w> {
+    fn open(
+        workspace: &'w mneme_store::Workspace,
+        revision: Option<mneme_core::WorkspaceRevisionId>,
+    ) -> Result<Self> {
+        let head = workspace.current_revision()?;
+        let target = revision.unwrap_or(head);
+        let handle = workspace.snapshot_handle(target, None)?;
+        let is_head = target == head;
+        Ok(TargetedContext {
+            workspace,
+            handle,
+            is_head,
+            suppressions: std::cell::OnceCell::new(),
+            fallback: std::cell::OnceCell::new(),
+        })
+    }
+
+    fn revision(&self) -> mneme_core::WorkspaceRevisionId {
+        self.handle.revision()
+    }
+
+    fn sequence(&self) -> u64 {
+        self.handle.sequence()
+    }
+
+    fn eligibility_generation(&self) -> u64 {
+        self.handle.eligibility_generation()
+    }
+
+    /// Whether the workspace head and erasure generation still match this
+    /// pinned handle, so transactional head projections are authoritative.
+    fn is_live_head(&self) -> Result<bool> {
+        if !self.is_head {
+            return Ok(false);
+        }
+        self.workspace
+            .recheck_generation(self.handle.eligibility_generation())?;
+        Ok(self.workspace.current_revision()? == self.handle.revision())
+    }
+
+    fn fallback(&self) -> Result<&DocumentContext> {
+        if let Some(context) = self.fallback.get() {
+            return Ok(context);
+        }
+        let loaded = DocumentContext::load(self.workspace, Some(self.handle.revision()))?;
+        let _ = self.fallback.set(loaded);
+        self.fallback
+            .get()
+            .ok_or(DocumentError::Invalid("fallback context unavailable"))
+    }
+
+    fn suppressions(&self) -> Result<&[mneme_store::RetentionSuppression]> {
+        if let Some(suppressions) = self.suppressions.get() {
+            return Ok(suppressions.as_slice());
+        }
+        let loaded = self.workspace.active_suppressions()?;
+        self.workspace
+            .recheck_generation(self.handle.eligibility_generation())?;
+        let _ = self.suppressions.set(loaded);
+        Ok(self.suppressions.get().map_or(&[][..], Vec::as_slice))
+    }
+
+    fn suppression_for(
+        &self,
+        record: &mneme_core::RecordEnvelope,
+    ) -> Result<Option<mneme_store::RetentionSuppression>> {
+        let suppressions = self.suppressions()?;
+        Ok(suppressions
+            .iter()
+            .find(|suppression| {
+                suppression.target == record.record_id
+                    && suppression
+                        .revision
+                        .is_none_or(|revision| revision == record.revision_id)
+            })
+            .cloned())
+    }
+
+    fn document(&self, document_id: mneme_core::RecordId) -> Result<Option<DocumentView>> {
+        let Some(record) = self.handle.get(document_id)? else {
+            return Ok(None);
+        };
+        if record.kind != mneme_core::RecordKind::Document {
+            return Ok(None);
+        }
+        let mut document = DocumentView::parse(record)?;
+        if !document.source_is_pinned {
+            let source = self
+                .handle
+                .get(document.source.source)?
+                .filter(|candidate| candidate.kind == mneme_core::RecordKind::SourceRevision)
+                .ok_or(DocumentError::Missing(document.source.source))?;
+            document.source.revision = source.revision_id;
+            document.source_is_pinned = true;
+        }
+        Ok(Some(document))
+    }
+
+    fn document_id_by_path(&self, path: &str) -> Result<Option<mneme_core::RecordId>> {
+        if self.is_live_head()? {
+            let page = self
+                .workspace
+                .query_documents(&mneme_store::DocumentQuery {
+                    scope: None,
+                    path: Some(path.to_owned()),
+                    after: None,
+                    limit: Some(2),
+                })?;
+            if self.is_live_head()? {
+                if page.items.len() > 1 {
+                    return Err(DocumentError::Conflict(
+                        "two committed documents share one logical path",
+                    ));
+                }
+                if let Some(meta) = page.items.first() {
+                    if let Some(doc) = self.document(meta.record_id)?
+                        && doc.path.as_deref() == Some(path)
+                    {
+                        return Ok(Some(meta.record_id));
+                    }
+                    // Projection disagreed with authenticated head: fail over to full snapshot.
+                    return Ok(self.fallback()?.paths.get(path).copied());
+                }
+                return Ok(None);
+            }
+        }
+        Ok(self.fallback()?.paths.get(path).copied())
+    }
+
+    fn document_by_path(&self, path: &str) -> Result<Option<DocumentView>> {
+        let Some(id) = self.document_id_by_path(path)? else {
+            return Ok(None);
+        };
+        self.document(id)
+    }
+
+    fn entity(
+        &self,
+        entity_id: mneme_core::RecordId,
+    ) -> Result<Option<mneme_core::RecordEnvelope>> {
+        let Some(record) = self.handle.get(entity_id)? else {
+            return Ok(None);
+        };
+        Ok((record.kind == mneme_core::RecordKind::Entity).then_some(record))
+    }
+
+    fn binding_record(
+        &self,
+        document_id: mneme_core::RecordId,
+    ) -> Result<Option<mneme_core::RecordEnvelope>> {
+        if self.is_live_head()?
+            && let Some(ids) = self.workspace.document_binding_ids(document_id)?
+            && self.is_live_head()?
+        {
+            for id in ids {
+                if let Some(record) = self.handle.get(id)?
+                    && record.kind == mneme_core::RecordKind::DocumentBinding
+                    && record.reference_target("document") == Some(document_id)
+                {
+                    return Ok(Some(record));
+                }
+            }
+            return Ok(None);
+        }
+        Ok(current_binding_record(self.fallback()?.view.snapshot(), document_id).cloned())
+    }
+
+    fn anchor_record_by_name(
+        &self,
+        document_id: mneme_core::RecordId,
+        anchor: &str,
+    ) -> Result<Option<mneme_core::RecordEnvelope>> {
+        if self.is_live_head()?
+            && let Some(ids) = self
+                .workspace
+                .document_anchor_ids(document_id, Some(anchor))?
+            && self.is_live_head()?
+        {
+            for id in ids {
+                if let Some(record) = self.handle.get(id)?
+                    && record.kind == mneme_core::RecordKind::DocumentAnchor
+                    && record.reference_target("document") == Some(document_id)
+                    && record
+                        .payload
+                        .get("anchor")
+                        .and_then(mneme_core::Value::as_string)
+                        == Some(anchor)
+                {
+                    return Ok(Some(record));
+                }
+            }
+            return Ok(None);
+        }
+        Ok(current_anchor_record(self.fallback()?.view.snapshot(), document_id, anchor).cloned())
+    }
+
+    fn anchors_for(&self, document: &DocumentView) -> Result<Vec<AnchorRecord>> {
+        let document_id = document.record.record_id;
+        if self.is_live_head()?
+            && let Some(ids) = self.workspace.document_anchor_ids(document_id, None)?
+            && self.is_live_head()?
+        {
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(record) = self.handle.get(id)?
+                    && record.kind == mneme_core::RecordKind::DocumentAnchor
+                    && record.reference_target("document") == Some(document_id)
+                    && reference_is_pinned_to(&record, "source-revision", document.source)
+                {
+                    out.push(anchor_record(&record, document.source));
+                }
+            }
+            return Ok(out);
+        }
+        let fallback = self.fallback()?;
+        Ok(fallback
+            .view
+            .snapshot()
+            .records
+            .iter()
+            .filter(|record| {
+                record.kind == mneme_core::RecordKind::DocumentAnchor
+                    && record.reference_target("document") == Some(document_id)
+                    && reference_is_pinned_to(record, "source-revision", document.source)
+            })
+            .map(|record| anchor_record(record, document.source))
+            .collect())
+    }
+
+    fn source(&self, pin: SourcePin) -> Result<mneme_memory::SourceView> {
+        let current = self
+            .handle
+            .get(pin.source)?
+            .filter(|record| record.kind == mneme_core::RecordKind::SourceRevision)
+            .map(mneme_memory::SourceView::parse)
+            .transpose()?;
+        let Some(current) = current else {
+            return Err(mneme_memory::EvidenceError::Missing { record: pin.source }.into());
+        };
+        if current.record.revision_id == pin.revision {
+            return Ok(current);
+        }
+        let revisions = self.workspace.record_revisions(pin.source)?;
+        self.workspace
+            .recheck_generation(self.handle.eligibility_generation())?;
+        let found = revisions
+            .into_iter()
+            .find(|record| record.revision_id == pin.revision)
+            .ok_or(mneme_memory::EvidenceError::Missing { record: pin.source })?;
+        let mut resolved = mneme_memory::SourceView::parse(found)?;
+        if current.availability != mneme_memory::SourceAvailability::Retained {
+            resolved.availability = current.availability;
+        }
+        Ok(resolved)
+    }
+
+    /// Verify that `source`'s `derived-from` ancestry is acyclic, bounded,
+    /// resolvable, and contains no forgotten ancestor (matching
+    /// `mneme_memory::View::source_roots`).
+    fn has_valid_source_roots(&self, source: &mneme_memory::SourceView) -> Result<bool> {
+        let mut pending = vec![SourcePin {
+            source: source.record.record_id,
+            revision: source.record.revision_id,
+        }];
+        let mut visited = std::collections::BTreeSet::new();
+        let mut has_root = false;
+        while let Some(pin) = pending.pop() {
+            if visited.contains(&pin) || visited.len() >= MAX_SOURCE_ANCESTRY_NODES {
+                return Ok(false);
+            }
+            visited.insert(pin);
+            let node = if pin.source == source.record.record_id
+                && pin.revision == source.record.revision_id
+            {
+                source.clone()
+            } else {
+                let Ok(node) = self.source(pin) else {
+                    return Ok(false);
+                };
+                node
+            };
+            if self
+                .suppression_for(&node.record)?
+                .is_some_and(|suppression| {
+                    suppression.mode == mneme_store::SuppressionMode::Forgotten
+                })
+            {
+                return Ok(false);
+            }
+            match node.derived_from {
+                Some(parent) => pending.push(SourcePin {
+                    source: parent.source(),
+                    revision: parent.revision(),
+                }),
+                None => has_root = true,
+            }
+        }
+        Ok(has_root)
+    }
+
+    fn retention_status_for(
+        &self,
+        source: mneme_core::RecordId,
+        digest: mneme_core::ContentDigest,
+    ) -> Result<Option<mneme_memory::SourceStatus>> {
+        let mut newest: Option<(u64, mneme_memory::SourceStatus)> = None;
+        let mut candidates = self.workspace.record_revisions(source)?;
+        self.workspace
+            .recheck_generation(self.handle.eligibility_generation())?;
+        if let Some(current) = self.handle.get(source)? {
+            candidates.push(current);
+        }
+        for envelope in candidates {
+            let Ok(view) = mneme_memory::SourceView::parse(envelope.clone()) else {
+                continue;
+            };
+            if view.prior_digest != Some(digest) {
+                continue;
+            }
+            let status = match view.availability {
+                mneme_memory::SourceAvailability::Pruned => mneme_memory::SourceStatus::Pruned,
+                mneme_memory::SourceAvailability::Erased => mneme_memory::SourceStatus::Erased,
+                _ => continue,
+            };
+            let order = envelope.recorded.revision_order();
+            if newest
+                .as_ref()
+                .is_none_or(|(newest_order, _)| order >= *newest_order)
+            {
+                newest = Some((order, status));
+            }
+        }
+        Ok(newest.map(|(_, status)| status))
+    }
+
+    fn source_status_for(
+        &self,
+        view: &mneme_memory::SourceView,
+    ) -> Result<mneme_memory::SourceStatus> {
+        if !self.has_valid_source_roots(view)? {
+            return Ok(mneme_memory::SourceStatus::Erased);
+        }
+        match &view.availability {
+            mneme_memory::SourceAvailability::Retained => {
+                let Some(digest) = view.digest() else {
+                    return Ok(mneme_memory::SourceStatus::Corrupt(
+                        "retained source has no digest".to_owned(),
+                    ));
+                };
+                match mneme_store::payload::read(self.workspace.root(), digest) {
+                    Ok(bytes) => {
+                        self.workspace
+                            .recheck_generation(self.handle.eligibility_generation())?;
+                        Ok(mneme_memory::SourceStatus::Retained(bytes))
+                    }
+                    Err(mneme_store::Failure::MissingBlob { .. }) => Ok(self
+                        .retention_status_for(view.record.record_id, digest)?
+                        .unwrap_or_else(|| {
+                            mneme_memory::SourceStatus::Corrupt(
+                                "committed source blob is missing".to_owned(),
+                            )
+                        })),
+                    Err(mneme_store::Failure::CorruptBlob { reason, .. }) => {
+                        Ok(mneme_memory::SourceStatus::Corrupt(reason))
+                    }
+                    Err(error) => Err(error.into()),
+                }
+            }
+            mneme_memory::SourceAvailability::Pruned => Ok(mneme_memory::SourceStatus::Pruned),
+            mneme_memory::SourceAvailability::Erased => Ok(mneme_memory::SourceStatus::Erased),
+            mneme_memory::SourceAvailability::Inaccessible => {
+                Ok(mneme_memory::SourceStatus::Inaccessible(
+                    "source is marked inaccessible".to_owned(),
+                ))
+            }
+            mneme_memory::SourceAvailability::Corrupt { reason } => {
+                Ok(mneme_memory::SourceStatus::Corrupt(reason.clone()))
+            }
+            mneme_memory::SourceAvailability::Unavailable { reason } => {
+                Ok(mneme_memory::SourceStatus::Inaccessible(reason.clone()))
+            }
+        }
+    }
+
+    fn source_bytes(&self, pin: SourcePin) -> Result<Option<Vec<u8>>> {
+        let source = self.source(pin)?;
+        match self.source_status_for(&source)? {
+            mneme_memory::SourceStatus::Retained(bytes) => Ok(Some(bytes)),
+            _ => Ok(None),
+        }
+    }
+
+    fn require_retained_source(
+        &self,
+        pin: SourcePin,
+    ) -> Result<(mneme_memory::SourceView, Vec<u8>)> {
+        let source = self.source(pin)?;
+        match self.source_status_for(&source)? {
+            mneme_memory::SourceStatus::Retained(bytes) => Ok((source, bytes)),
+            status => Err(DocumentError::Diagnostics(vec![Diagnostic {
+                code: "source-unavailable",
+                message: format!("document source is {}", status.availability().name()),
+                line: 1,
+                column: 1,
+                span: None,
+                fatal: true,
+            }])),
+        }
+    }
+}
+
+/// Revision-pinned targeted document reads backed by [`mneme_store::SnapshotHandle`].
+///
+/// Unlike [`DocumentReads`], opening a `DocumentHandle` does not materialize
+/// the vault's full snapshot: each call loads only the requested document,
+/// source, entity, or anchor records in O(log N) under the pinned revision and
+/// erasure generation.
+pub struct DocumentHandle<'w> {
+    context: TargetedContext<'w>,
+}
+
+impl DocumentHandle<'_> {
+    /// The committed revision every read of this handle describes.
+    pub fn revision(&self) -> mneme_core::WorkspaceRevisionId {
+        self.context.revision()
+    }
+
+    /// The pinned revision's ledger sequence.
+    pub fn sequence(&self) -> u64 {
+        self.context.sequence()
+    }
+
+    /// The erasure generation the handle is pinned under.
+    pub fn eligibility_generation(&self) -> u64 {
+        self.context.eligibility_generation()
+    }
+
+    /// Read the exact source bytes of one document at the pinned revision.
+    pub fn source_bytes(&self, document_id: mneme_core::RecordId) -> Result<Vec<u8>> {
+        let document = self.document(document_id)?;
+        Ok(self.context.require_retained_source(document.source)?.1)
+    }
+
+    /// Resolve one pinned source revision at the pinned workspace revision.
+    pub fn source_view(&self, pin: SourcePin) -> Result<mneme_memory::SourceView> {
+        self.context.source(pin)
+    }
+
+    /// The document at one logical path at the pinned revision.
+    pub fn document_by_path(&self, path: &str) -> Result<Option<DocumentView>> {
+        self.context.document_by_path(path)
+    }
+
+    /// The document with one stable identity at the pinned revision.
+    pub fn document(&self, document_id: mneme_core::RecordId) -> Result<DocumentView> {
+        self.context
+            .document(document_id)?
+            .ok_or(DocumentError::Missing(document_id))
+    }
+
+    /// The committed entity record with `entity_id` at the pinned revision.
+    pub fn entity(
+        &self,
+        entity_id: mneme_core::RecordId,
+    ) -> Result<Option<mneme_core::RecordEnvelope>> {
+        self.context.entity(entity_id)
+    }
+
+    /// Explicit anchors of one document at the pinned revision.
+    pub fn anchors(&self, document_id: mneme_core::RecordId) -> Result<Vec<AnchorRecord>> {
+        let document = self.document(document_id)?;
+        self.context.anchors_for(&document)
     }
 }
 
@@ -1081,8 +1578,8 @@ struct ResolvedIncludes {
     used_bytes: u64,
 }
 
-struct IncludeResolutionRequest<'a> {
-    context: &'a DocumentContext,
+struct IncludeResolutionRequest<'a, 'w> {
+    context: &'a TargetedContext<'w>,
     scope: &'a mneme_core::ScopeId,
     root_path: &'a str,
     root_bytes: &'a [u8],
@@ -1091,7 +1588,7 @@ struct IncludeResolutionRequest<'a> {
 }
 
 #[allow(unknown_lints)] // Octet structural exception: cohesive state-machine code; split tracked separately
-fn resolve_import_includes(request: IncludeResolutionRequest<'_>) -> Result<ResolvedIncludes> {
+fn resolve_import_includes(request: IncludeResolutionRequest<'_, '_>) -> Result<ResolvedIncludes> {
     let limit = budget_count(request.policy.max_total_source_bytes);
     let root_bytes = budget_count(request.root_bytes.len());
     let Some(used_bytes) = mneme_kernel::budget::charge(0, root_bytes, limit) else {
@@ -1137,7 +1634,7 @@ fn budget_count(value: usize) -> u64 {
 
 #[allow(unknown_lints)] // include deadline is the import shell
 fn resolve_include_bytes(
-    resolver: &mut IncludeResolver<'_>,
+    resolver: &mut IncludeResolver<'_, '_>,
     origin_path: &str,
     bytes: &[u8],
     depth: usize,
@@ -1145,8 +1642,8 @@ fn resolve_include_bytes(
     resolver.resolve_bytes(origin_path, bytes, depth)
 }
 
-struct IncludeResolver<'a> {
-    context: &'a DocumentContext,
+struct IncludeResolver<'a, 'w> {
+    context: &'a TargetedContext<'w>,
     scope: &'a mneme_core::ScopeId,
     policy: &'a DocumentPolicy,
     deadline: std::time::Instant,
@@ -1154,7 +1651,7 @@ struct IncludeResolver<'a> {
     resolved: &'a mut ResolvedIncludes,
 }
 
-impl IncludeResolver<'_> {
+impl IncludeResolver<'_, '_> {
     fn resolve_bytes(&mut self, origin_path: &str, bytes: &[u8], depth: usize) -> Result<()> {
         self.check_limits(depth)?;
         let text = std::str::from_utf8(bytes).map_err(|error| {
@@ -1286,7 +1783,7 @@ impl IncludeResolver<'_> {
             diagnostic.fatal = true;
             return Err(DocumentError::Diagnostics(vec![diagnostic]));
         }
-        let Some(document_id) = self.context.paths.get(&path).copied() else {
+        let Some(document_id) = self.context.document_id_by_path(&path)? else {
             let diagnostic = if directive.optional {
                 Diagnostic::warning(
                     "include-optional-missing",
@@ -1312,8 +1809,7 @@ impl IncludeResolver<'_> {
         };
         let document = self
             .context
-            .documents
-            .get(&document_id)
+            .document(document_id)?
             .ok_or(DocumentError::Missing(document_id))?;
         if document.record.scope != *self.scope {
             return Err(DocumentError::Diagnostics(vec![include_diagnostic(
@@ -1417,11 +1913,11 @@ struct PreparedDocument {
     existing_digest: Option<Result<mneme_core::ContentDigest>>,
 }
 
-struct SourcePreparation<'a> {
+struct SourcePreparation<'a, 'w> {
     request: &'a ImportRequest,
     bytes: &'a [u8],
     text: &'a str,
-    context: &'a DocumentContext,
+    context: &'a TargetedContext<'w>,
     existing: Option<DocumentView>,
     document_id: mneme_core::RecordId,
     /// The identity a candidate reports; `None` for a new document.
@@ -1551,7 +2047,7 @@ impl<'w> Documents<'w> {
             Some(outcome) => outcome,
             None => self.commit_batch(&request, &files, fingerprint)?,
         };
-        let context = DocumentContext::load(self.workspace, Some(outcome.revision))?;
+        let context = TargetedContext::open(self.workspace, Some(outcome.revision))?;
         request
             .documents
             .iter()
@@ -1574,22 +2070,28 @@ impl<'w> Documents<'w> {
         files: &[Vec<u8>],
         fingerprint: mneme_core::ContentDigest,
     ) -> Result<mneme_store::CommitOutcome> {
-        let context = DocumentContext::load(self.workspace, Some(request.base_revision))?;
         // A member commits its source, document and anchor records; reserve for
         // the first two and let anchors extend past the reservation.
         let mut records = Vec::with_capacity(files.len().saturating_mul(2));
         let mut source_blobs = Vec::with_capacity(files.len());
         let mut import_candidates = Vec::with_capacity(files.len());
-        for (document, bytes) in request.documents.iter().zip(files) {
-            let prepared = self.prepare_source_with(&context, &request.member(document), bytes)?;
-            self.require_valid(&prepared)?;
-            records.extend(prepared.records);
-            source_blobs.push(prepared.source_blob);
-            import_candidates.push(mneme_store::ImportCandidateDraft {
-                path: document.path.clone(),
-                bytes: bytes.clone(),
-            });
-        }
+        let pinned_generation = {
+            let context = TargetedContext::open(self.workspace, Some(request.base_revision))?;
+            let generation = context.eligibility_generation();
+            for (document, bytes) in request.documents.iter().zip(files) {
+                let prepared =
+                    self.prepare_source_with(&context, &request.member(document), bytes)?;
+                self.require_valid(&prepared)?;
+                records.extend(prepared.records);
+                source_blobs.push(prepared.source_blob);
+                import_candidates.push(mneme_store::ImportCandidateDraft {
+                    path: document.path.clone(),
+                    bytes: bytes.clone(),
+                });
+            }
+            generation
+        };
+        self.workspace.recheck_generation(pinned_generation)?;
         Ok(self.workspace.commit_bound(
             mneme_store::CommitCommand {
                 base: request.base_revision,
@@ -1643,12 +2145,17 @@ impl<'w> Documents<'w> {
         )? {
             return self.revision_from_outcome(&request.scope, None, &request.path, outcome);
         }
-        let context = DocumentContext::load(self.workspace, Some(request.base_revision))?;
-        if context.paths.contains_key(&request.path) {
-            return Err(DocumentError::Conflict("a note already exists"));
-        }
-        self.require_absent_working_file(&request.path)?;
-        let prepared = self.prepare_source_with(&context, &request, bytes)?;
+        let (prepared, pinned_generation) = {
+            let context = TargetedContext::open(self.workspace, Some(request.base_revision))?;
+            if context.document_id_by_path(&request.path)?.is_some() {
+                return Err(DocumentError::Conflict("a note already exists"));
+            }
+            self.require_absent_working_file(&request.path)?;
+            let generation = context.eligibility_generation();
+            let prepared = self.prepare_source_with(&context, &request, bytes)?;
+            (prepared, generation)
+        };
+        self.workspace.recheck_generation(pinned_generation)?;
         self.commit_prepared(request, prepared, SourceEffect::Create, fingerprint)
     }
 
@@ -1730,7 +2237,9 @@ impl<'w> Documents<'w> {
         self.commit_new_save(request, bytes, derivation, fingerprint)
     }
 
-    /// Reuse the exact base validated during source preparation in the commit.
+    /// Prepare against a targeted handle pinned to `request.base_revision`,
+    /// recheck the erasure barrier, and commit incrementally without
+    /// materializing a full-vault snapshot.
     fn commit_new_save(
         &mut self,
         request: ImportRequest,
@@ -1739,16 +2248,16 @@ impl<'w> Documents<'w> {
         fingerprint: mneme_core::ContentDigest,
     ) -> Result<DocumentRevision> {
         let scope = request.scope.clone();
-        let base = self
-            .workspace
-            .bound_commit_base(request.base_revision, &scope)?;
-        let prepared = {
-            let snapshot = mneme_memory::beliefs::ViewSnapshot::Shared(base.snapshot());
-            let context = DocumentContext::from_snapshot(base.workspace(), snapshot)?;
-            Self::prepare_source_with_derivation(&context, &request, bytes, derivation)?
+        let (prepared, pinned_generation) = {
+            let context = TargetedContext::open(self.workspace, Some(request.base_revision))?;
+            let generation = context.eligibility_generation();
+            let prepared =
+                Self::prepare_source_with_derivation(&context, &request, bytes, derivation)?;
+            (prepared, generation)
         };
-        let commit = source_commit(base.workspace(), request, prepared, SourceEffect::Save)?;
-        let outcome = base.commit(commit.command, fingerprint)?;
+        self.workspace.recheck_generation(pinned_generation)?;
+        let commit = source_commit(self.workspace, request, prepared, SourceEffect::Save)?;
+        let outcome = self.workspace.commit_bound(commit.command, fingerprint)?;
         self.revision_from_outcome(&scope, Some(commit.document_id), &commit.path, outcome)
     }
 
@@ -1796,18 +2305,22 @@ impl<'w> Documents<'w> {
                 outcome,
             );
         }
-        let context = DocumentContext::load(self.workspace, Some(request.base_revision))?;
-        let document = context
-            .documents
-            .get(&request.document_id)
-            .cloned()
-            .ok_or(DocumentError::Missing(request.document_id))?;
-        if document.record.scope != request.scope {
-            return Err(DocumentError::Invalid("document scope is not authorized"));
-        }
-        let title = Self::move_destination_title(&context, &request)?;
-        let prepared = prepare_move(self.workspace.root(), &context, &document, &request, title)?;
-        let updated = self.prepare_updates(&context, &request, &updates)?;
+        let (prepared, updated, pinned_generation) = {
+            let context = TargetedContext::open(self.workspace, Some(request.base_revision))?;
+            let document = context
+                .document(request.document_id)?
+                .ok_or(DocumentError::Missing(request.document_id))?;
+            if document.record.scope != request.scope {
+                return Err(DocumentError::Invalid("document scope is not authorized"));
+            }
+            let title = Self::move_destination_title(&context, &request)?;
+            let prepared =
+                prepare_move(self.workspace.root(), &context, &document, &request, title)?;
+            let updated = self.prepare_updates(&context, &request, &updates)?;
+            let generation = context.eligibility_generation();
+            (prepared, updated, generation)
+        };
+        self.workspace.recheck_generation(pinned_generation)?;
         let mut records = Vec::with_capacity(updated.records.len().saturating_add(1));
         records.push(prepared.draft);
         records.extend(updated.records);
@@ -1844,7 +2357,7 @@ impl<'w> Documents<'w> {
     /// base context.
     fn prepare_updates(
         &self,
-        context: &DocumentContext,
+        context: &TargetedContext<'_>,
         request: &MoveRequest,
         updates: &SourceUpdates,
     ) -> Result<PreparedUpdates> {
@@ -1861,8 +2374,7 @@ impl<'w> Documents<'w> {
                 ));
             }
             let document = context
-                .documents
-                .get(&update.document_id)
+                .document(update.document_id)?
                 .ok_or(DocumentError::Missing(update.document_id))?;
             if document.record.scope != request.scope {
                 return Err(DocumentError::Invalid("document scope is not authorized"));
@@ -1921,11 +2433,11 @@ impl<'w> Documents<'w> {
     }
 
     fn move_destination_title(
-        context: &DocumentContext,
+        context: &TargetedContext<'_>,
         request: &MoveRequest,
     ) -> Result<Option<String>> {
-        if let Some(existing) = context.paths.get(&request.path)
-            && *existing != request.document_id
+        if let Some(existing) = context.document_id_by_path(&request.path)?
+            && existing != request.document_id
         {
             return Err(DocumentError::Conflict(
                 "destination path is already in use",
@@ -1983,7 +2495,7 @@ impl<'w> Documents<'w> {
                 outcome,
             );
         }
-        let (_, bytes) = self.document_source_at(
+        let bytes = self.document_source_at(
             document_id,
             &request.import.scope,
             Some(request.import.base_revision),
@@ -2027,12 +2539,14 @@ impl<'w> Documents<'w> {
         )? {
             return Ok(outcome.revision);
         }
-        let context = DocumentContext::load(self.workspace, Some(request.base_revision))?;
-        let entity = context
-            .entities
-            .get(&request.entity_id)
-            .cloned()
-            .ok_or(DocumentError::Missing(request.entity_id))?;
+        let (entity, pinned_generation) = {
+            let context = TargetedContext::open(self.workspace, Some(request.base_revision))?;
+            let entity = context
+                .entity(request.entity_id)?
+                .ok_or(DocumentError::Missing(request.entity_id))?;
+            let generation = context.eligibility_generation();
+            (entity, generation)
+        };
         if entity.scope != *request.scope {
             return Err(DocumentError::Invalid("entity scope is not authorized"));
         }
@@ -2046,6 +2560,7 @@ impl<'w> Documents<'w> {
             scope: entity.scope.clone(),
             payload,
         };
+        self.workspace.recheck_generation(pinned_generation)?;
         let outcome = self.workspace.commit_bound(
             mneme_store::CommitCommand {
                 base: request.base_revision,
@@ -2066,14 +2581,14 @@ impl<'w> Documents<'w> {
     #[allow(unknown_lints)] // include deadline is the import shell
     fn prepare_source(&self, request: &ImportRequest, bytes: &[u8]) -> Result<PreparedDocument> {
         validate_import_request(request)?;
-        let context = DocumentContext::load(self.workspace, Some(request.base_revision))?;
+        let context = TargetedContext::open(self.workspace, Some(request.base_revision))?;
         self.prepare_source_with(&context, request, bytes)
     }
 
     /// Prepare one candidate against an already loaded base context.
     fn prepare_source_with(
         &self,
-        context: &DocumentContext,
+        context: &TargetedContext<'_>,
         request: &ImportRequest,
         bytes: &[u8],
     ) -> Result<PreparedDocument> {
@@ -2082,7 +2597,7 @@ impl<'w> Documents<'w> {
 
     /// Prepare one candidate against an already loaded base context, with optional derivation.
     fn prepare_source_with_derivation(
-        context: &DocumentContext,
+        context: &TargetedContext<'_>,
         request: &ImportRequest,
         bytes: &[u8],
         derivation: Option<&mneme_core::DerivedAcquisition>,
@@ -2142,8 +2657,8 @@ impl<'w> Documents<'w> {
         })
     }
 
-    fn prepare_valid_source(preparation: SourcePreparation<'_>) -> Result<PreparedDocument> {
-        let (title, entity, diagnostics) = source_header(&preparation);
+    fn prepare_valid_source(preparation: SourcePreparation<'_, '_>) -> Result<PreparedDocument> {
+        let (title, entity, diagnostics) = source_header(&preparation)?;
         let (deadline, resolved, anchors, diagnostics) =
             source_dependencies(&preparation, diagnostics)?;
         let analysis = SourceAnalysis {
@@ -2208,10 +2723,10 @@ impl<'w> Documents<'w> {
     }
 }
 
-/// The receipt of one document a commit wrote, read from a context loaded at
-/// exactly the committed revision.
+/// The receipt of one document a commit wrote, read from a targeted context
+/// pinned to exactly the committed revision.
 fn revision_from_context(
-    context: &DocumentContext,
+    context: &TargetedContext<'_>,
     scope: &mneme_core::ScopeId,
     document_id: Option<mneme_core::RecordId>,
     path: &str,
@@ -2219,14 +2734,12 @@ fn revision_from_context(
 ) -> Result<DocumentRevision> {
     let document_id = match document_id {
         Some(document_id) => document_id,
-        None => context.paths.get(path).copied().ok_or(DocumentError::Io(
-            "committed document path is missing".to_owned(),
-        ))?,
+        None => context
+            .document_id_by_path(path)?
+            .ok_or_else(|| DocumentError::Io("committed document path is missing".to_owned()))?,
     };
     let document = context
-        .documents
-        .get(&document_id)
-        .cloned()
+        .document(document_id)?
         .ok_or(DocumentError::Missing(document_id))?;
     if document.record.scope != *scope {
         return Err(DocumentError::Invalid("document scope is not authorized"));
@@ -2252,16 +2765,9 @@ fn revision_from_context(
         })
         .collect();
     let anchors = context
-        .view
-        .snapshot()
-        .records
-        .iter()
-        .filter(|record| {
-            record.kind == mneme_core::RecordKind::DocumentAnchor
-                && record.reference_target("document") == Some(document.record.record_id)
-                && reference_is_pinned_to(record, "source-revision", document.source)
-        })
-        .map(|record| record.record_id)
+        .anchors_for(&document)?
+        .into_iter()
+        .map(|anchor| anchor.record_id)
         .collect();
     Ok(DocumentRevision {
         document_id: document.record.record_id,
@@ -2345,7 +2851,7 @@ fn batch_fingerprint(
 
 /// The exact digest of the source bytes a document revision commits.
 fn committed_source_digest(
-    context: &DocumentContext,
+    context: &TargetedContext<'_>,
     pin: SourcePin,
 ) -> Result<mneme_core::ContentDigest> {
     let source = context.source(pin)?;
@@ -2459,21 +2965,11 @@ fn validate_logical_path(path: &str) -> Result<()> {
 
 fn load_existing_document(
     request: &ImportRequest,
-    context: &DocumentContext,
+    context: &TargetedContext<'_>,
 ) -> Result<Option<DocumentView>> {
     let existing = match request.document_id {
-        Some(id) => Some(
-            context
-                .documents
-                .get(&id)
-                .cloned()
-                .ok_or(DocumentError::Missing(id))?,
-        ),
-        None => context
-            .paths
-            .get(&request.path)
-            .and_then(|id| context.documents.get(id))
-            .cloned(),
+        Some(id) => Some(context.document(id)?.ok_or(DocumentError::Missing(id))?),
+        None => context.document_by_path(&request.path)?,
     };
     if let Some(existing) = &existing {
         if existing.record.scope != request.scope {
@@ -2489,10 +2985,9 @@ fn load_existing_document(
             ));
         }
     }
-    if let Some(existing_id) = context.paths.get(&request.path)
-        && request
-            .document_id
-            .is_some_and(|document_id| document_id != *existing_id)
+    if let Some(document_id) = request.document_id
+        && let Some(existing_id) = context.document_id_by_path(&request.path)?
+        && document_id != existing_id
     {
         return Err(DocumentError::Conflict("document path is already in use"));
     }
@@ -2545,8 +3040,8 @@ fn invalid_utf8_document(input: InvalidUtf8DocumentInput<'_>) -> PreparedDocumen
 }
 
 fn source_header(
-    preparation: &SourcePreparation<'_>,
-) -> (String, Option<mneme_core::RecordId>, Vec<Diagnostic>) {
+    preparation: &SourcePreparation<'_, '_>,
+) -> Result<(String, Option<mneme_core::RecordId>, Vec<Diagnostic>)> {
     let mut diagnostics = Vec::new();
     let parsed = if markdown::is_note_path(&preparation.request.path) {
         markdown::parse_header(preparation.text)
@@ -2574,7 +3069,7 @@ fn source_header(
         });
     let mut entity = header.entity_id;
     if let Some(entity_id) = entity {
-        match preparation.context.entities.get(&entity_id) {
+        match preparation.context.entity(entity_id)? {
             None => {
                 diagnostics.push(Diagnostic::new(
                     "binding-missing",
@@ -2598,7 +3093,7 @@ fn source_header(
             Some(_) => {}
         }
     }
-    (title, entity, diagnostics)
+    Ok((title, entity, diagnostics))
 }
 
 /// The media type a source at `path` is stored with.
@@ -2612,7 +3107,7 @@ fn source_media_type(path: &str) -> &'static str {
 
 #[allow(unknown_lints, ambient_clock)] // include deadline is the import shell
 fn source_dependencies(
-    preparation: &SourcePreparation<'_>,
+    preparation: &SourcePreparation<'_, '_>,
     mut diagnostics: Vec<Diagnostic>,
 ) -> Result<(
     std::time::Instant,
@@ -2670,7 +3165,7 @@ fn source_dependencies(
 }
 
 fn render_prepared_source(
-    preparation: &SourcePreparation<'_>,
+    preparation: &SourcePreparation<'_, '_>,
     analysis: &SourceAnalysis,
 ) -> Result<SourceRender> {
     let mut render_sources = analysis.resolved.sources.clone();
@@ -2683,9 +3178,10 @@ fn render_prepared_source(
             bytes: preparation.bytes.to_vec(),
         },
     );
-    let metadata = analysis
-        .entity
-        .and_then(|id| preparation.context.entities.get(&id));
+    let metadata = match analysis.entity {
+        Some(id) => preparation.context.entity(id)?,
+        None => None,
+    };
     let root_render = render_sources
         .get(&preparation.request.path)
         .cloned()
@@ -2710,7 +3206,7 @@ fn render_prepared_source(
         Some(analysis.deadline),
         &mut unavailable_image_loader,
     )
-    .render(&root_render, metadata);
+    .render(&root_render, metadata.as_ref());
     let includes = analysis
         .resolved
         .closure
@@ -2759,7 +3255,7 @@ fn build_document_source(
 }
 
 fn build_source_records(
-    preparation: &SourcePreparation<'_>,
+    preparation: &SourcePreparation<'_, '_>,
     analysis: &SourceAnalysis,
 ) -> Result<Vec<mneme_store::RecordDraft>> {
     let request = preparation.request;
@@ -2805,12 +3301,13 @@ fn build_source_records(
 /// repeatedly does not accumulate a live record per save.
 fn append_binding_record(
     records: &mut Vec<mneme_store::RecordDraft>,
-    preparation: &SourcePreparation<'_>,
+    preparation: &SourcePreparation<'_, '_>,
     analysis: &SourceAnalysis,
 ) -> Result<Option<mneme_core::RecordId>> {
     let request = preparation.request;
-    let current_binding =
-        current_binding_record(preparation.context.view.snapshot(), preparation.document_id);
+    let current_binding = preparation
+        .context
+        .binding_record(preparation.document_id)?;
     if let Some(entity_id) = analysis.entity {
         let (binding_id, predecessor) = match &current_binding {
             Some(record) => (record.record_id, Some(record.revision_id)),
@@ -2866,7 +3363,7 @@ fn append_binding_record(
 }
 
 fn document_payload(
-    preparation: &SourcePreparation<'_>,
+    preparation: &SourcePreparation<'_, '_>,
     analysis: &SourceAnalysis,
     binding: Option<mneme_core::RecordId>,
 ) -> Result<mneme_core::Payload> {
@@ -3001,15 +3498,13 @@ fn edited_entity_payload(
 
 fn append_anchor_records(
     records: &mut Vec<mneme_store::RecordDraft>,
-    preparation: &SourcePreparation<'_>,
+    preparation: &SourcePreparation<'_, '_>,
     analysis: &SourceAnalysis,
 ) -> Result<()> {
     for anchor in &analysis.anchors {
-        let existing = current_anchor_record(
-            preparation.context.view.snapshot(),
-            preparation.document_id,
-            &anchor.anchor,
-        );
+        let existing = preparation
+            .context
+            .anchor_record_by_name(preparation.document_id, &anchor.anchor)?;
         let (anchor_id, predecessor) = match existing {
             Some(record) => (record.record_id, Some(record.revision_id)),
             None => (fresh_id()?, None),
@@ -3235,17 +3730,16 @@ impl Documents<'_> {
         document_id: mneme_core::RecordId,
         scope: &mneme_core::ScopeId,
         revision: Option<mneme_core::WorkspaceRevisionId>,
-    ) -> Result<(DocumentContext, Vec<u8>)> {
-        let context = DocumentContext::load(self.workspace, revision)?;
+    ) -> Result<Vec<u8>> {
+        let context = TargetedContext::open(self.workspace, revision)?;
         let document = context
-            .documents
-            .get(&document_id)
+            .document(document_id)?
             .ok_or(DocumentError::Missing(document_id))?;
         if document.record.scope != *scope {
             return Err(DocumentError::Invalid("document scope is not authorized"));
         }
         let (_, bytes) = context.require_retained_source(document.source)?;
-        Ok((context, bytes))
+        Ok(bytes)
     }
 
     fn commit_prepared(
@@ -3272,8 +3766,27 @@ impl Documents<'_> {
         // document from the current revision would pair an old workspace
         // revision and sequence with a newer document revision, digest and
         // anchor set.
-        let context = DocumentContext::load(self.workspace, Some(outcome.revision))?;
+        let context = TargetedContext::open(self.workspace, Some(outcome.revision))?;
         revision_from_context(&context, scope, document_id, path, &outcome)
+    }
+
+    /// Pin the current revision for targeted O(log N) document reads without
+    /// materializing a full-vault snapshot.
+    pub fn current_handle(&self) -> Result<DocumentHandle<'_>> {
+        Ok(DocumentHandle {
+            context: TargetedContext::open(self.workspace, None)?,
+        })
+    }
+
+    /// Pin one committed revision for targeted O(log N) document reads without
+    /// materializing a full-vault snapshot.
+    pub fn handle_at(
+        &self,
+        revision: mneme_core::WorkspaceRevisionId,
+    ) -> Result<DocumentHandle<'_>> {
+        Ok(DocumentHandle {
+            context: TargetedContext::open(self.workspace, Some(revision))?,
+        })
     }
 
     /// Load the current revision once for several document reads.
@@ -3288,17 +3801,17 @@ impl Documents<'_> {
 
     /// Read the exact latest source bytes for a document.
     pub fn source_bytes(&self, document_id: mneme_core::RecordId) -> Result<Vec<u8>> {
-        self.current_reads()?.source_bytes(document_id)
+        self.current_handle()?.source_bytes(document_id)
     }
 
     /// Resolve the current document at one logical path.
     pub fn document_by_path(&self, path: &str) -> Result<Option<DocumentView>> {
-        Ok(self.current_reads()?.document_by_path(path))
+        self.current_handle()?.document_by_path(path)
     }
 
     /// Read the current document with one stable identity.
     pub fn document(&self, document_id: mneme_core::RecordId) -> Result<DocumentView> {
-        self.current_reads()?.document(document_id)
+        self.current_handle()?.document(document_id)
     }
 
     /// List current documents in deterministic title, path, and identity order.
@@ -3319,7 +3832,7 @@ impl Documents<'_> {
 
     /// List explicit anchors for the current document revision.
     pub fn anchors(&self, document_id: mneme_core::RecordId) -> Result<Vec<AnchorRecord>> {
-        self.current_reads()?.anchors(document_id)
+        self.current_handle()?.anchors(document_id)
     }
 
     /// Render a current or historical document preview.
@@ -3330,14 +3843,43 @@ impl Documents<'_> {
         revision: Option<mneme_core::WorkspaceRevisionId>,
         config: RenderConfig,
     ) -> Result<PreviewArtifact> {
-        let context = DocumentContext::load(self.workspace, revision)?;
-        let document = context
-            .documents
-            .get(&document_id)
-            .cloned()
-            .ok_or(DocumentError::Missing(document_id))?;
-        let sources = load_preview_sources(&context, &document)?;
-        render_preview_artifact(self.workspace, &context, &document, &config, sources)
+        let (document, sources, source_digest, metadata, pinned_revision, generation) = {
+            let context = TargetedContext::open(self.workspace, revision)?;
+            let document = context
+                .document(document_id)?
+                .ok_or(DocumentError::Missing(document_id))?;
+            let sources = load_preview_sources(&context, &document)?;
+            let source_digest = context
+                .source(document.source)
+                .ok()
+                .and_then(|source| source.digest().or(source.prior_digest));
+            let metadata = match document.entity {
+                Some(entity) => context.entity(entity)?,
+                None => None,
+            };
+            let pinned_revision = context.revision();
+            let generation = context.eligibility_generation();
+            (
+                document,
+                sources,
+                source_digest,
+                metadata,
+                pinned_revision,
+                generation,
+            )
+        };
+        render_preview_artifact(
+            self.workspace,
+            PreviewRenderInput {
+                revision: pinned_revision,
+                generation,
+                document: &document,
+                source_digest,
+                metadata: metadata.as_ref(),
+                config: &config,
+            },
+            sources,
+        )
     }
 
     /// Extract revision-bound authored paragraphs without accepting assertions.
@@ -3346,11 +3888,9 @@ impl Documents<'_> {
         &mut self,
         document_id: mneme_core::RecordId,
     ) -> Result<Vec<ExtractionCandidate>> {
-        let context = DocumentContext::load(self.workspace, None)?;
+        let context = TargetedContext::open(self.workspace, None)?;
         let document = context
-            .documents
-            .get(&document_id)
-            .cloned()
+            .document(document_id)?
             .ok_or(DocumentError::Missing(document_id))?;
         let sources = load_extraction_sources(&context, &document)?;
         let occurrences = extraction_include_occurrences(&sources)?;
@@ -3368,8 +3908,17 @@ struct PreviewSources {
     diagnostics: Vec<Diagnostic>,
 }
 
+struct PreviewRenderInput<'a> {
+    revision: mneme_core::WorkspaceRevisionId,
+    generation: u64,
+    document: &'a DocumentView,
+    source_digest: Option<mneme_core::ContentDigest>,
+    metadata: Option<&'a mneme_core::RecordEnvelope>,
+    config: &'a RenderConfig,
+}
+
 fn load_preview_sources(
-    context: &DocumentContext,
+    context: &TargetedContext<'_>,
     document: &DocumentView,
 ) -> Result<PreviewSources> {
     if document.includes.len() > MAX_INCLUDE_ENTRIES {
@@ -3434,7 +3983,7 @@ fn load_preview_sources(
 }
 
 fn load_root_preview(
-    context: &DocumentContext,
+    context: &TargetedContext<'_>,
     document: &DocumentView,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<preview::RenderSource> {
@@ -3467,7 +4016,11 @@ fn load_root_preview(
 /// Relative include targets are resolved against the path recorded on the
 /// source revision that contains them, so a document's pinned closure stays
 /// resolvable after the document itself moves.
-fn source_origin_path(context: &DocumentContext, pin: SourcePin, fallback: Option<&str>) -> String {
+fn source_origin_path(
+    context: &TargetedContext<'_>,
+    pin: SourcePin,
+    fallback: Option<&str>,
+) -> String {
     context
         .source(pin)
         .ok()
@@ -3479,23 +4032,18 @@ fn source_origin_path(context: &DocumentContext, pin: SourcePin, fallback: Optio
 #[allow(unknown_lints, ambient_clock)] // preview deadline is the render shell
 fn render_preview_artifact(
     workspace: &mut mneme_store::Workspace,
-    context: &DocumentContext,
-    document: &DocumentView,
-    config: &RenderConfig,
+    input: PreviewRenderInput<'_>,
     mut sources: PreviewSources,
 ) -> Result<PreviewArtifact> {
-    let source_digest = context
-        .source(document.source)
-        .ok()
-        .and_then(|source| source.digest().or(source.prior_digest));
-    let metadata = document
-        .entity
-        .and_then(|entity| context.entities.get(&entity));
+    let document = input.document;
+    let config = input.config;
+    let source_digest = input.source_digest;
+    let metadata = input.metadata;
     let max_time_ms = u64::try_from(config.max_time_ms)
         .map_err(|_| DocumentError::Invalid("preview time budget exceeds u64 milliseconds"))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(max_time_ms);
-    let generation = context.generation;
-    let revision = context.view.revision();
+    let generation = input.generation;
+    let revision = input.revision;
     let scope = document.record.scope.clone();
     struct Host<'a> {
         workspace: &'a mut mneme_store::Workspace,
@@ -3536,7 +4084,7 @@ fn render_preview_artifact(
         preview::Renderer::new_with_host(&sources.sources, config, Some(deadline), &mut host)
             .render(root, metadata)
     });
-    host.workspace.recheck(context.view.snapshot())?;
+    host.workspace.recheck_generation(generation)?;
     if let Some(rendered) = &rendered {
         sources.diagnostics.extend(rendered.diagnostics.clone());
     }
@@ -3548,8 +4096,8 @@ fn render_preview_artifact(
     Ok(PreviewArtifact {
         document: document.record.record_id,
         document_revision: document.record.revision_id,
-        workspace_revision: context.view.revision(),
-        generation: context.generation,
+        workspace_revision: revision,
+        generation,
         path: document.path.clone().unwrap_or_default(),
         title: document.title.clone(),
         entity: document.entity,
@@ -3573,7 +4121,7 @@ fn render_preview_artifact(
 }
 
 fn load_extraction_sources(
-    context: &DocumentContext,
+    context: &TargetedContext<'_>,
     document: &DocumentView,
 ) -> Result<std::collections::BTreeMap<String, preview::RenderSource>> {
     if document.includes.len() > MAX_INCLUDE_ENTRIES {
@@ -3880,7 +4428,6 @@ fn render_config_fingerprint(config: &RenderConfig) -> String {
 type DocumentIndexes = (
     std::collections::BTreeMap<mneme_core::RecordId, DocumentView>,
     std::collections::BTreeMap<String, mneme_core::RecordId>,
-    std::collections::BTreeMap<mneme_core::RecordId, mneme_core::RecordEnvelope>,
 );
 
 /// The retained history a document context needs: the earlier revisions its
@@ -3966,56 +4513,44 @@ fn index_documents(
 ) -> Result<DocumentIndexes> {
     let mut documents = std::collections::BTreeMap::new();
     let mut paths = std::collections::BTreeMap::new();
-    let mut entities = std::collections::BTreeMap::new();
     for record in &snapshot.records {
-        match record.kind {
-            mneme_core::RecordKind::Document => {
-                let mut document = DocumentView::parse(record.clone())?;
-                if !document.source_is_pinned {
-                    let source = snapshot
-                        .records
-                        .iter()
-                        .find(|candidate| {
-                            candidate.record_id == document.source.source
-                                && candidate.kind == mneme_core::RecordKind::SourceRevision
-                        })
-                        .ok_or(DocumentError::Missing(document.source.source))?;
-                    document.source.revision = source.revision_id;
-                    document.source_is_pinned = true;
-                }
-                if let Some(path) = &document.path
-                    && !paths.contains_key(path)
-                    && paths.len() >= max_context_records
-                {
-                    return Err(DocumentError::Invalid(
-                        "document path index exceeds the 1M record bound",
-                    ));
-                }
-                if let Some(path) = &document.path
-                    && let Some(existing) = paths.insert(path.clone(), record.record_id)
-                    && existing != record.record_id
-                {
-                    return Err(DocumentError::Conflict(
-                        "two committed documents share one logical path",
-                    ));
-                }
-                if documents.len() >= max_context_records {
-                    return Err(DocumentError::Invalid(
-                        "document index exceeds the 1M record bound",
-                    ));
-                }
-                documents.insert(record.record_id, document);
+        if record.kind == mneme_core::RecordKind::Document {
+            let mut document = DocumentView::parse(record.clone())?;
+            if !document.source_is_pinned {
+                let source = snapshot
+                    .records
+                    .iter()
+                    .find(|candidate| {
+                        candidate.record_id == document.source.source
+                            && candidate.kind == mneme_core::RecordKind::SourceRevision
+                    })
+                    .ok_or(DocumentError::Missing(document.source.source))?;
+                document.source.revision = source.revision_id;
+                document.source_is_pinned = true;
             }
-            mneme_core::RecordKind::Entity => {
-                if entities.len() >= max_context_records {
-                    return Err(DocumentError::Invalid(
-                        "entity index exceeds the 1M record bound",
-                    ));
-                }
-                entities.insert(record.record_id, record.clone());
+            if let Some(path) = &document.path
+                && !paths.contains_key(path)
+                && paths.len() >= max_context_records
+            {
+                return Err(DocumentError::Invalid(
+                    "document path index exceeds the 1M record bound",
+                ));
             }
-            _ => {}
+            if let Some(path) = &document.path
+                && let Some(existing) = paths.insert(path.clone(), record.record_id)
+                && existing != record.record_id
+            {
+                return Err(DocumentError::Conflict(
+                    "two committed documents share one logical path",
+                ));
+            }
+            if documents.len() >= max_context_records {
+                return Err(DocumentError::Invalid(
+                    "document index exceeds the 1M record bound",
+                ));
+            }
+            documents.insert(record.record_id, document);
         }
     }
-    Ok((documents, paths, entities))
+    Ok((documents, paths))
 }

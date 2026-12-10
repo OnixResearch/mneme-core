@@ -865,7 +865,15 @@ fn a_corrupt_membership_row_fails_the_snapshot_load() {
     assert!(matches!(
         workspace
             .current_snapshot_handle()
-            .expect_err("pinning rebuilds the membership"),
+            .and_then(|handle| handle.get(entity))
+            .expect_err("targeted lookup checks membership against the Merkle record map"),
+        mneme_store::Failure::Integrity { .. }
+    ));
+    assert!(matches!(
+        workspace
+            .current_snapshot_handle()
+            .and_then(|handle| handle.record_count())
+            .expect_err("full membership check refuses the corrupt row"),
         mneme_store::Failure::Integrity { .. }
     ));
     let error = open(temp.path(), 2_000)
