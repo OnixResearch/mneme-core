@@ -86,6 +86,7 @@ pub fn validate_vault_alias(alias: &str) -> Result<(), Error> {
     Ok(())
 }
 
+pub mod causality;
 pub mod dualgraph;
 pub mod egraph;
 pub mod justification;
@@ -95,6 +96,13 @@ pub mod resolution;
 pub mod temporal;
 pub mod watch;
 pub mod zset;
+pub use causality::{
+    ADJUSTED_FOR_RELATION, ADJUSTED_FOR_RELATION_ALT, CAUSES_RELATION, CONFOUNDS_RELATION,
+    CausalAssessment, CausalError, CausalGraph, CausalPath, CausalStep,
+    DEFAULT_MAX_ADJUSTMENT_SETS, DEFAULT_MAX_BACKDOOR_PATHS, EdgeDirection, EvidenceRegime,
+    INTERVENES_ON_RELATION, INTERVENES_ON_RELATION_ALT, IdentifiabilityStatus,
+    UNOBSERVED_CONFOUNDER_RELATION, UNOBSERVED_CONFOUNDER_RELATION_ALT,
+};
 pub use dualgraph::{
     ANCHORED_TO_PREDICATE, ANCHORED_TO_RELATION, ASSET_ENTITY_TYPES, ASSET_PREDICATE, AssetKind,
     COVERED_ASSET_PREDICATE, DERIVED_FROM_RELATION, DUAL_GRAPH_BUNDLE_ID,
@@ -493,9 +501,9 @@ impl RuleBundle {
     /// any rule body contains negation or aggregation.
     pub fn calm_stratum(&self) -> mneme_kernel::calm::CalmStratum {
         let has_non_monotonic = self.rules.iter().any(|rule| {
-            rule.body.iter().any(|literal| {
-                matches!(literal, Literal::Negative(_) | Literal::Aggregate { .. })
-            })
+            rule.body
+                .iter()
+                .any(|literal| matches!(literal, Literal::Negative(_) | Literal::Aggregate { .. }))
         });
         let op = if has_non_monotonic {
             mneme_kernel::calm::DistributedOp::NegatedFederatedDatalog
