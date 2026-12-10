@@ -768,6 +768,7 @@ async fn multi_megabyte_encrypted_roundtrip_across_s3_and_iroh_blobs_remotes() {
     .expect("push to S3");
     assert!(push_s3.blobs_uploaded >= 4);
     assert_eq!(push_s3.blobs_deduplicated, 0);
+    assert!(!push_s3.already_present);
 
     // Verify canonical layout and ZERO sqlite ledger keys.
     let s3_keys = mock.stored_keys();
@@ -823,6 +824,8 @@ async fn multi_megabyte_encrypted_roundtrip_across_s3_and_iroh_blobs_remotes() {
     .expect("idempotent second push to S3");
     assert_eq!(push_s3_again.blobs_uploaded, 0);
     assert_eq!(push_s3_again.blobs_deduplicated, push_s3.blobs_uploaded);
+    assert!(push_s3_again.already_present);
+    assert_eq!(push_s3_again.manifest, push_s3.manifest);
 
     // Restore from S3 into a brand-new node workspace and verify every byte.
     let restore_s3 = mneme_sync::restore_workspace_archive(
@@ -1841,4 +1844,465 @@ async fn s3_rejects_virtual_hosted_http_or_ip_bad_akid_and_supports_zero_byte_pu
     assert!(fetched.is_empty());
 
     mock.shutdown().await;
+}
+
+#[cfg(feature = "iroh-blobs-remote")]
+#[tokio::test]
+async fn iroh_blobs_remote_persistent_dir_retains_blobs_and_manifests_and_detects_tampering() {
+    use mneme_sync::CaRemote;
+
+    const PERSIST_ISSUED_SECS: u64 = 1_700_000_123;
+    const PERSIST_MANIFEST_SEQ: u64 = 9;
+    const PERSIST_KEY_SEED: u8 = 0x55;
+    const TAMPER_FLIP_MASK: u8 = 0xff;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let persist_root = temp.path().join("iroh-persistent");
+    let vault_id = "vault-iroh-persistent-blobs";
+
+    let raw_blake3 = b"persistent untransformed blake3 blob bytes for restart test";
+    let raw_blake3_digest = mneme_core::ContentDigest::of_source_bytes_with(
+        raw_blake3,
+        mneme_core::HashAlgorithm::Blake3,
+    );
+    let raw_sha256 = b"persistent untransformed legacy sha256 blob bytes for restart test";
+    let raw_sha256_digest = mneme_core::ContentDigest::of_source_bytes_with(
+        raw_sha256,
+        mneme_core::HashAlgorithm::Sha256,
+    );
+    let enc_plain = b"persistent encrypted blob payload surviving drop and reopen.\n";
+    let enc_digest = mneme_core::ContentDigest::of_source_bytes(enc_plain);
+    let enc_cfg = mneme_sync::BlobTransformConfig::encrypted(test_encryption_key());
+    let enc_ct1 =
+        mneme_sync::encode_remote_blob(vault_id, &enc_digest, "text/plain", enc_plain, &enc_cfg)
+            .expect("encode ct1");
+    let enc_ct2 =
+        mneme_sync::encode_remote_blob(vault_id, &enc_digest, "text/plain", enc_plain, &enc_cfg)
+            .expect("encode ct2");
+    assert_ne!(enc_ct1, enc_ct2);
+
+    let signer = iroh::SecretKey::from_bytes(&[PERSIST_KEY_SEED; 32]);
+    let mut manifest = mneme_sync::SignedRemoteManifest {
+        schema: mneme_sync::REMOTE_MANIFEST_SCHEMA.to_owned(),
+        vault_id: vault_id.to_owned(),
+        scope: "project:cedar".to_owned(),
+        sequence: PERSIST_MANIFEST_SEQ,
+        revision: mneme_core::WorkspaceRevisionId::from_bytes([0xcd; 16]),
+        eligibility_generation: 1,
+        manifest_digest: String::new(),
+        exchange_bundle_digest: enc_digest,
+        suppression_ledger_digest: raw_blake3_digest,
+        blob_entries: vec![mneme_sync::RemoteBlobEntry {
+            digest: raw_sha256_digest,
+            blake3_digest: Some(blake3::hash(raw_sha256).to_hex().to_string()),
+            media_type: "application/octet-stream".to_owned(),
+            size_bytes: raw_sha256.len() as u64,
+            transformed: false,
+        }],
+        signer: signer.public(),
+        issued_at_unix_secs: PERSIST_ISSUED_SECS,
+        signature_hex: String::new(),
+    };
+    manifest.sign(&signer).expect("sign manifest");
+    let manifest_key = manifest.object_key().expect("manifest key");
+
+    // 1. Populate persistent IrohBlobsRemote and drop it completely.
+    {
+        let remote1 =
+            mneme_sync::IrohBlobsRemote::with_persistent_dir(&persist_root).expect("open r1");
+        assert_eq!(remote1.persistent_dir(), Some(persist_root.as_path()));
+        assert_eq!(
+            remote1
+                .put_blob(&raw_blake3_digest, raw_blake3)
+                .await
+                .expect("put b3"),
+            mneme_sync::PutBlobDisposition::Uploaded
+        );
+        assert_eq!(
+            remote1
+                .put_blob(&raw_sha256_digest, raw_sha256)
+                .await
+                .expect("put sha256"),
+            mneme_sync::PutBlobDisposition::Uploaded
+        );
+        assert_eq!(
+            remote1
+                .put_blob(&enc_digest, &enc_ct1)
+                .await
+                .expect("put enc"),
+            mneme_sync::PutBlobDisposition::Uploaded
+        );
+        remote1.put_manifest(&manifest).await.expect("put manifest");
+    }
+
+    // Verify canonical on-disk layout under <root>/blobs/ and <root>/manifests/.
+    let b3_path = persist_root.join(mneme_sync::blob_object_key(&raw_blake3_digest));
+    let sha_path = persist_root.join(mneme_sync::blob_object_key(&raw_sha256_digest));
+    let enc_path = persist_root.join(mneme_sync::blob_object_key(&enc_digest));
+    let manifest_path = persist_root.join(&manifest_key);
+    assert!(b3_path.is_file());
+    assert!(sha_path.is_file());
+    assert!(enc_path.is_file());
+    assert!(manifest_path.is_file());
+
+    // 2. Reopen from persistent dir and verify blobs, SHA-256 mappings, write-once semantics, and manifests survive!
+    {
+        let remote2 =
+            mneme_sync::IrohBlobsRemote::with_persistent_dir(&persist_root).expect("reopen r2");
+        assert!(remote2.has_blob(&raw_blake3_digest).await.expect("has b3"));
+        assert!(remote2.has_blob(&raw_sha256_digest).await.expect("has sha"));
+        assert!(remote2.has_blob(&enc_digest).await.expect("has enc"));
+
+        assert_eq!(
+            remote2
+                .get_blob(&raw_blake3_digest, TEST_MAX_BLOB_BYTES)
+                .await
+                .expect("get b3"),
+            raw_blake3
+        );
+        assert_eq!(
+            remote2
+                .get_blob(&raw_sha256_digest, TEST_MAX_BLOB_BYTES)
+                .await
+                .expect("get sha"),
+            raw_sha256
+        );
+        assert_eq!(
+            remote2
+                .digest_map()
+                .resolve_transport_hash(&raw_sha256_digest)
+                .expect("resolve sha")
+                .expect("sha mapped")
+                .as_bytes(),
+            blake3::hash(raw_sha256).as_bytes()
+        );
+        // Write-once: re-putting fresh encrypted ciphertext must return AlreadyPresent without overwriting ct1!
+        assert_eq!(
+            remote2
+                .put_blob(&enc_digest, &enc_ct2)
+                .await
+                .expect("write-once enc"),
+            mneme_sync::PutBlobDisposition::AlreadyPresent
+        );
+        let stored_enc = remote2
+            .get_blob(&enc_digest, TEST_MAX_BLOB_BYTES)
+            .await
+            .expect("get enc");
+        assert_eq!(stored_enc, enc_ct1);
+        let decoded = mneme_sync::decode_remote_blob(vault_id, &enc_digest, &stored_enc, &enc_cfg)
+            .expect("decode enc");
+        assert_eq!(decoded, enc_plain);
+
+        let listed = remote2.list_manifests(vault_id).await.expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].key, manifest_key);
+        let loaded = remote2
+            .get_manifest(vault_id, &manifest_key)
+            .await
+            .expect("get manifest");
+        assert_eq!(loaded, manifest);
+
+        // 3a. Tampering a persisted BLAKE3 blob on disk while open fails closed on get_blob.
+        let mut tampered_b3 = raw_blake3.to_vec();
+        tampered_b3[0] ^= TAMPER_FLIP_MASK;
+        std::fs::write(&b3_path, &tampered_b3).expect("tamper b3 on disk");
+        let get_tampered = remote2
+            .get_blob(&raw_blake3_digest, TEST_MAX_BLOB_BYTES)
+            .await;
+        assert!(matches!(
+            get_tampered,
+            Err(mneme_sync::Failure::VerificationFailed(_))
+        ));
+    }
+
+    // 3b. Reopening with tampered persisted BLAKE3 blob fails closed immediately!
+    let reopen_bad_b3 = mneme_sync::IrohBlobsRemote::with_persistent_dir(&persist_root);
+    assert!(matches!(
+        reopen_bad_b3,
+        Err(mneme_sync::Failure::VerificationFailed(_))
+    ));
+    std::fs::write(&b3_path, raw_blake3).expect("restore b3");
+
+    // 3c. Tampering a persisted legacy SHA-256 blob fails closed immediately on reopen!
+    let mut tampered_sha = raw_sha256.to_vec();
+    tampered_sha[0] ^= TAMPER_FLIP_MASK;
+    std::fs::write(&sha_path, &tampered_sha).expect("tamper sha on disk");
+    let reopen_bad_sha = mneme_sync::IrohBlobsRemote::with_persistent_dir(&persist_root);
+    assert!(matches!(
+        reopen_bad_sha,
+        Err(mneme_sync::Failure::VerificationFailed(_))
+    ));
+    std::fs::write(&sha_path, raw_sha256).expect("restore sha");
+
+    // 3d. Tampering a persisted encrypted blob fails closed during AEAD decode after reopen!
+    let mut tampered_enc = enc_ct1.clone();
+    let last_idx = tampered_enc.len() - 1;
+    tampered_enc[last_idx] ^= TAMPER_FLIP_MASK;
+    std::fs::write(&enc_path, &tampered_enc).expect("tamper enc on disk");
+    let remote3 =
+        mneme_sync::IrohBlobsRemote::with_persistent_dir(&persist_root).expect("reopen r3");
+    let fetched_tampered_enc = remote3
+        .get_blob(&enc_digest, TEST_MAX_BLOB_BYTES)
+        .await
+        .expect("raw get enc");
+    let decode_tampered =
+        mneme_sync::decode_remote_blob(vault_id, &enc_digest, &fetched_tampered_enc, &enc_cfg);
+    assert!(matches!(
+        decode_tampered,
+        Err(mneme_sync::Failure::VerificationFailed(_))
+    ));
+}
+
+#[cfg(all(feature = "s3", feature = "iroh-blobs-remote"))]
+#[tokio::test]
+async fn push_workspace_archive_idempotent_repush_on_timestamp_drift_and_rejects_conflicts() {
+    use mneme_sync::CaRemote;
+
+    const TIMESTAMP_DRIFT_SECS: u64 = 300;
+    const LATER_PUT_DRIFT_SECS: u64 = 600;
+    const CONFLICT_DRIFT_SECS: u64 = 900;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let source_root = temp.path().join("source");
+    let iroh_persist_root = temp.path().join("iroh-persist");
+    let restore_root = temp.path().join("restored-from-persist");
+
+    let (source_ws, vault_id) = create_base_workspace(&source_root);
+    let signer_key = secret_key(KEY_SEED_PRIMARY);
+    let rogue_key = secret_key(KEY_SEED_ROGUE);
+    let mut trusted = std::collections::BTreeSet::new();
+    trusted.insert(signer_key.public());
+    let enc_transform = mneme_sync::BlobTransformConfig::encrypted(test_encryption_key());
+    let plain_uncompressed_transform = mneme_sync::BlobTransformConfig {
+        encryption_key: None,
+        zstd_for_text: false,
+        max_decompressed_bytes: mneme_sync::DEFAULT_MAX_DECOMPRESSED_BYTES,
+    };
+
+    // --- Part A: S3CaRemote (mock S3) ---
+    let mock = mock_s3::MockS3Server::start(TWO_PER_PAGE).await;
+    let s3_remote = mock.client(Some("repush-prefix".to_owned()));
+
+    let s3_push1 = mneme_sync::push_workspace_archive(
+        &s3_remote,
+        &mneme_sync::ArchivePushRequest {
+            workspace: &source_ws,
+            vault_id: &vault_id,
+            scope: &scope(),
+            signing_key: &signer_key,
+            issued_at_unix_secs: TEST_ISSUED_SECS,
+            transform: &enc_transform,
+        },
+    )
+    .await
+    .expect("initial S3 push");
+    assert!(!s3_push1.already_present);
+    assert!(s3_push1.blobs_uploaded >= 3);
+
+    // Re-push unchanged revision at a later timestamp -> idempotent success, returns original manifest!
+    let s3_push2 = mneme_sync::push_workspace_archive(
+        &s3_remote,
+        &mneme_sync::ArchivePushRequest {
+            workspace: &source_ws,
+            vault_id: &vault_id,
+            scope: &scope(),
+            signing_key: &signer_key,
+            issued_at_unix_secs: TEST_ISSUED_SECS + TIMESTAMP_DRIFT_SECS,
+            transform: &enc_transform,
+        },
+    )
+    .await
+    .expect("idempotent S3 re-push with timestamp drift");
+    assert!(s3_push2.already_present);
+    assert_eq!(s3_push2.blobs_uploaded, 0);
+    assert_eq!(s3_push2.blobs_deduplicated, s3_push1.blobs_uploaded);
+    assert_eq!(s3_push2.manifest, s3_push1.manifest);
+    assert_eq!(s3_push2.manifest.issued_at_unix_secs, TEST_ISSUED_SECS);
+
+    // Direct put_manifest at an even later timestamp hits S3 412 and succeeds idempotently!
+    let mut later_manifest = s3_push1.manifest.clone();
+    later_manifest.issued_at_unix_secs = TEST_ISSUED_SECS + LATER_PUT_DRIFT_SECS;
+    later_manifest.sign(&signer_key).expect("re-sign later");
+    assert_ne!(
+        later_manifest.manifest_digest,
+        s3_push1.manifest.manifest_digest
+    );
+    s3_remote
+        .put_manifest(&later_manifest)
+        .await
+        .expect("direct put_manifest idempotent on 412 with timestamp drift");
+
+    // Conflict 1: different signer at same seq/rev MUST fail closed!
+    let s3_rogue = mneme_sync::push_workspace_archive(
+        &s3_remote,
+        &mneme_sync::ArchivePushRequest {
+            workspace: &source_ws,
+            vault_id: &vault_id,
+            scope: &scope(),
+            signing_key: &rogue_key,
+            issued_at_unix_secs: TEST_ISSUED_SECS + CONFLICT_DRIFT_SECS,
+            transform: &enc_transform,
+        },
+    )
+    .await;
+    assert!(matches!(
+        s3_rogue,
+        Err(mneme_sync::Failure::UnauthorizedPeer(_))
+    ));
+
+    // Conflict 2: different payload/transform (untransformed plaintext vs encrypted) at same seq/rev MUST fail closed!
+    let s3_plain_conflict = mneme_sync::push_workspace_archive(
+        &s3_remote,
+        &mneme_sync::ArchivePushRequest {
+            workspace: &source_ws,
+            vault_id: &vault_id,
+            scope: &scope(),
+            signing_key: &signer_key,
+            issued_at_unix_secs: TEST_ISSUED_SECS + CONFLICT_DRIFT_SECS,
+            transform: &plain_uncompressed_transform,
+        },
+    )
+    .await;
+    assert!(matches!(
+        s3_plain_conflict,
+        Err(mneme_sync::Failure::Protocol(_))
+    ));
+
+    // Conflict 3: same signer, same seq/rev, mutated exchange_bundle_digest MUST fail closed on put_manifest!
+    let mut conflicting_manifest = s3_push1.manifest.clone();
+    conflicting_manifest.exchange_bundle_digest =
+        mneme_core::ContentDigest::of_source_bytes(b"conflicting-archive-bundle");
+    conflicting_manifest.issued_at_unix_secs = TEST_ISSUED_SECS + CONFLICT_DRIFT_SECS;
+    conflicting_manifest
+        .sign(&signer_key)
+        .expect("sign conflicting");
+    let s3_conflict_put = s3_remote.put_manifest(&conflicting_manifest).await;
+    assert!(matches!(
+        s3_conflict_put,
+        Err(mneme_sync::Failure::Protocol(_))
+    ));
+
+    // Conflict 4: corrupted signature on stored S3 manifest MUST fail closed on re-push!
+    let full_s3_manifest_key = format!("repush-prefix/{}", s3_push1.manifest_key);
+    let mut bad_sig_manifest = s3_push1.manifest.clone();
+    bad_sig_manifest.signature_hex = "00".repeat(64);
+    mock.inject_raw_object(
+        full_s3_manifest_key,
+        serde_json::to_vec(&bad_sig_manifest).expect("encode bad sig"),
+    );
+    let s3_tampered_repush = mneme_sync::push_workspace_archive(
+        &s3_remote,
+        &mneme_sync::ArchivePushRequest {
+            workspace: &source_ws,
+            vault_id: &vault_id,
+            scope: &scope(),
+            signing_key: &signer_key,
+            issued_at_unix_secs: TEST_ISSUED_SECS + TIMESTAMP_DRIFT_SECS,
+            transform: &enc_transform,
+        },
+    )
+    .await;
+    assert!(matches!(
+        s3_tampered_repush,
+        Err(mneme_sync::Failure::CapabilityDenied(_))
+    ));
+
+    mock.shutdown().await;
+
+    // --- Part B: IrohBlobsRemote::with_persistent_dir (across drop + reopen!) ---
+    let iroh_push1 = {
+        let iroh_remote1 =
+            mneme_sync::IrohBlobsRemote::with_persistent_dir(&iroh_persist_root).expect("iroh r1");
+        let report = mneme_sync::push_workspace_archive(
+            &iroh_remote1,
+            &mneme_sync::ArchivePushRequest {
+                workspace: &source_ws,
+                vault_id: &vault_id,
+                scope: &scope(),
+                signing_key: &signer_key,
+                issued_at_unix_secs: TEST_ISSUED_SECS,
+                transform: &enc_transform,
+            },
+        )
+        .await
+        .expect("initial persistent iroh push");
+        assert!(!report.already_present);
+        assert!(report.blobs_uploaded >= 3);
+        report
+    };
+
+    // Reopen fresh IrohBlobsRemote from persistent dir and re-push at a later timestamp!
+    let iroh_remote2 =
+        mneme_sync::IrohBlobsRemote::with_persistent_dir(&iroh_persist_root).expect("iroh r2");
+    let iroh_push2 = mneme_sync::push_workspace_archive(
+        &iroh_remote2,
+        &mneme_sync::ArchivePushRequest {
+            workspace: &source_ws,
+            vault_id: &vault_id,
+            scope: &scope(),
+            signing_key: &signer_key,
+            issued_at_unix_secs: TEST_ISSUED_SECS + TIMESTAMP_DRIFT_SECS,
+            transform: &enc_transform,
+        },
+    )
+    .await
+    .expect("idempotent persistent iroh re-push after restart with timestamp drift");
+    assert!(iroh_push2.already_present);
+    assert_eq!(iroh_push2.blobs_uploaded, 0);
+    assert_eq!(iroh_push2.blobs_deduplicated, iroh_push1.blobs_uploaded);
+    assert_eq!(iroh_push2.manifest, iroh_push1.manifest);
+
+    // Direct put_manifest at a later timestamp succeeds idempotently on IrohBlobsRemote too!
+    let mut later_iroh = iroh_push1.manifest.clone();
+    later_iroh.issued_at_unix_secs = TEST_ISSUED_SECS + LATER_PUT_DRIFT_SECS;
+    later_iroh.sign(&signer_key).expect("sign later iroh");
+    iroh_remote2
+        .put_manifest(&later_iroh)
+        .await
+        .expect("direct put_manifest idempotent on IrohBlobsRemote");
+
+    // Conflicts on IrohBlobsRemote MUST still fail closed!
+    let iroh_rogue = mneme_sync::push_workspace_archive(
+        &iroh_remote2,
+        &mneme_sync::ArchivePushRequest {
+            workspace: &source_ws,
+            vault_id: &vault_id,
+            scope: &scope(),
+            signing_key: &rogue_key,
+            issued_at_unix_secs: TEST_ISSUED_SECS + CONFLICT_DRIFT_SECS,
+            transform: &enc_transform,
+        },
+    )
+    .await;
+    assert!(matches!(
+        iroh_rogue,
+        Err(mneme_sync::Failure::UnauthorizedPeer(_))
+    ));
+
+    let iroh_conflict_put = iroh_remote2.put_manifest(&conflicting_manifest).await;
+    assert!(matches!(
+        iroh_conflict_put,
+        Err(mneme_sync::Failure::Protocol(_))
+    ));
+
+    // Full restore from the reopened persistent IrohBlobsRemote succeeds cleanly!
+    let restored = mneme_sync::restore_workspace_archive(
+        &iroh_remote2,
+        &mneme_sync::ArchiveRestoreRequest {
+            vault_id: &vault_id,
+            manifest_key: None,
+            destination: &restore_root,
+            trusted_signers: &trusted,
+            transform: &enc_transform,
+            workspace_config: config_factory(),
+            max_blob_bytes: TEST_MAX_BLOB_BYTES,
+        },
+    )
+    .await
+    .expect("restore from reopened persistent IrohBlobsRemote");
+    assert!(restored.verify_report.is_healthy());
+    assert_eq!(
+        restored.manifest.manifest_digest,
+        iroh_push1.manifest.manifest_digest
+    );
 }

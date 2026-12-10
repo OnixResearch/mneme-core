@@ -669,13 +669,7 @@ impl super::CaRemote for S3CaRemote {
                                 "decode existing remote manifest after 412: {error}"
                             ))
                         })?;
-                    if existing == *manifest {
-                        Ok(())
-                    } else {
-                        Err(crate::error::Failure::Protocol(format!(
-                            "conflicting manifest already exists at {key}"
-                        )))
-                    }
+                    manifest.verify_idempotent_match(&existing)
                 }
                 other => Err(crate::error::Failure::Transport(format!(
                     "S3 PUT manifest returned HTTP {other} for {key}"

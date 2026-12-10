@@ -202,6 +202,45 @@ impl SignedRemoteManifest {
         Ok(())
     }
 
+    /// Whether `self` and `other` describe the exact same logical archived
+    /// revision from the same signer, ignoring `issued_at_unix_secs` and the
+    /// `manifest_digest` / `signature_hex` derived from it.
+    pub fn matches_logical_revision(&self, other: &Self) -> bool {
+        self.schema == other.schema
+            && self.vault_id == other.vault_id
+            && self.scope == other.scope
+            && self.sequence == other.sequence
+            && self.revision == other.revision
+            && self.eligibility_generation == other.eligibility_generation
+            && self.exchange_bundle_digest == other.exchange_bundle_digest
+            && self.suppression_ledger_digest == other.suppression_ledger_digest
+            && self.blob_entries == other.blob_entries
+            && self.signer == other.signer
+    }
+
+    /// Verify that `existing` (already stored on a remote) and `self` are both
+    /// cryptographically valid for `self.signer` and describe the exact same
+    /// logical revision.
+    ///
+    /// Fails closed on different/untrusted signers, tampered digests or
+    /// signatures, or any conflicting logical field (`vault_id`, `scope`,
+    /// `sequence`, `revision`, `eligibility_generation`,
+    /// `exchange_bundle_digest`, `suppression_ledger_digest`, or
+    /// `blob_entries`).
+    pub fn verify_idempotent_match(&self, existing: &Self) -> crate::error::Result<()> {
+        let mut expected_signer = std::collections::BTreeSet::new();
+        expected_signer.insert(self.signer);
+        self.verify(&expected_signer)?;
+        existing.verify(&expected_signer)?;
+        if !self.matches_logical_revision(existing) {
+            return Err(crate::error::Failure::Protocol(format!(
+                "conflicting manifest already exists at {}",
+                self.object_key()?
+            )));
+        }
+        Ok(())
+    }
+
     fn validate_structure(&self) -> crate::error::Result<()> {
         validate_vault_id(&self.vault_id)?;
         let _ = crate::protocol::parse_scope_id(&self.scope)?;
@@ -494,7 +533,11 @@ fn hex_nibble(byte: u8) -> crate::error::Result<u8> {
         .map_err(|_| crate::error::Failure::Protocol("hex digit out of range".to_owned()))
 }
 
-fn validate_lower_hex(hex: &str, expected_len: usize, label: &str) -> crate::error::Result<()> {
+pub(crate) fn validate_lower_hex(
+    hex: &str,
+    expected_len: usize,
+    label: &str,
+) -> crate::error::Result<()> {
     if hex.len() != expected_len
         || !hex
             .bytes()
