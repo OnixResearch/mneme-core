@@ -43,6 +43,20 @@
 //! the census never lists either sibling, so a reader's transient sidecars
 //! never move it. A served view is checked against the key files of its
 //! snapshot's scopes alone, so a scope outside its snapshot never moves it.
+//!
+//! A write stamps a file's change time from the current tick of the kernel's
+//! clock, cut to the filesystem's precision, so a rewrite of a key file at the
+//! same length within the tick of the write before it would keep its whole
+//! identity. A key file is therefore stamped only once its change time has
+//! settled: it is read again, after waiting out the tick, until that time
+//! lies before the clock's current tick, so any later write moves it. The
+//! precision is taken from the change time itself, since a time on a whole
+//! second may come from a filesystem that keeps whole or even seconds. A key
+//! file that does not settle within a few short waits (coarse filesystem
+//! times, a change time ahead of the clock, or a file that keeps changing) is
+//! identified by a digest of its content as well. That identity never equals
+//! a settled one, so a view made under it is dropped rather than trusted once
+//! the file settles.
 // Octet structural exception: domain-qualified names and macro-only imports are intentional
 
 /// The retained source digests a view requires, with each declared length.
@@ -81,8 +95,18 @@ pub(crate) struct KeyTreeStamp {
 /// the content of its write-ahead log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ScopeKeys {
-    tree: Option<Stamp>,
+    tree: Option<KeyFile>,
     log: LogContent,
+}
+
+/// The identity of one key file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyFile {
+    /// Read once its change time had settled, so any later write moves it.
+    Settled(Stamp),
+    /// Read before its change time settled, so a write in the same tick could
+    /// leave `stamp` unchanged; the digest of its content identifies it too.
+    Unsettled { stamp: Stamp, digest: [u8; 32] },
 }
 
 /// The content of one key file's write-ahead log. An absent log and an empty
@@ -102,6 +126,32 @@ const LOG_CHUNK_BYTES: usize = 64 * 1024;
 
 /// The file-name extension of a key file in `keytree/`.
 const KEY_FILE_EXTENSION: &str = "db";
+
+/// How many times a key file is read, each read after the first waiting for its
+/// change time to settle, before an unsettled one is identified by its content.
+const SETTLE_READS: usize = 4;
+
+/// The longest wait for a key file's change time to settle; a file that needs
+/// longer is identified by its content at once.
+const SETTLE_WAIT_LIMIT_NANOS: i128 = 50_000_000;
+
+const NANOS_PER_SECOND: i128 = 1_000_000_000;
+
+/// The precision of a filesystem that keeps even seconds (FAT).
+const EVEN_SECONDS_NANOS: i128 = 2_000_000_000;
+
+const DECIMAL_BASE: i128 = 10;
+
+/// How far behind the clock [`file_clock_now`] reads a write's change time can
+/// fall. That clock is the coarse one the kernel stamps file times from, so
+/// any later tick moves them.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const CLOCK_TICK_NANOS: i128 = 1;
+
+/// How far behind the clock [`file_clock_now`] reads a write's change time can
+/// fall: one kernel tick, at most 10 ms.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const CLOCK_TICK_NANOS: i128 = 10_000_000;
 
 impl ScopeKeys {
     /// Whether this scope holds no key material at all.
@@ -147,13 +197,14 @@ impl KeyTreeStamp {
             hasher.update(&(encoded.len() as u64).to_le_bytes());
             hasher.update(encoded);
             match keys.tree {
-                Some(stamp) => {
+                Some(KeyFile::Settled(stamp)) => {
                     hasher.update(&[1_u8]);
-                    hasher.update(&stamp.byte_length.to_le_bytes());
-                    hasher.update(&stamp.device.to_le_bytes());
-                    hasher.update(&stamp.inode.to_le_bytes());
-                    hasher.update(&stamp.changed_seconds.to_le_bytes());
-                    hasher.update(&stamp.changed_nanos.to_le_bytes());
+                    update_with_stamp(&mut hasher, &stamp);
+                }
+                Some(KeyFile::Unsettled { stamp, digest }) => {
+                    hasher.update(&[2_u8]);
+                    update_with_stamp(&mut hasher, &stamp);
+                    hasher.update(&digest);
                 }
                 None => hasher.update(&[0_u8]),
             }
@@ -171,6 +222,15 @@ impl KeyTreeStamp {
         }
         hasher.finish()
     }
+}
+
+/// Feed the identity fields of a key file's `stamp` to `hasher`.
+fn update_with_stamp(hasher: &mut mneme_core::hashing::StreamingHasher, stamp: &Stamp) {
+    hasher.update(&stamp.byte_length.to_le_bytes());
+    hasher.update(&stamp.device.to_le_bytes());
+    hasher.update(&stamp.inode.to_le_bytes());
+    hasher.update(&stamp.changed_seconds.to_le_bytes());
+    hasher.update(&stamp.changed_nanos.to_le_bytes());
 }
 
 /// The retained source blobs `snapshot`'s records require, exactly as a fresh
@@ -298,20 +358,170 @@ pub(crate) fn key_tree_census(
 
 /// The identity and log content of the key file at `tree`.
 fn file_keys(tree: &std::path::Path) -> mneme_store::Result<ScopeKeys> {
-    let stamp = match std::fs::symlink_metadata(tree) {
-        Ok(metadata) => Some(
-            file_stamp(&metadata)
-                .ok_or_else(|| foreign_key_entry(tree, "key file is not a regular file"))?,
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(mneme_store::Failure::io(tree, error)),
-    };
+    let file = key_file(tree, file_clock_now)?;
     let mut log = tree.as_os_str().to_os_string();
     log.push("-wal");
     Ok(ScopeKeys {
-        tree: stamp,
+        tree: file,
         log: log_content(std::path::Path::new(&log))?,
     })
+}
+
+/// The identity of the key file at `tree`, `None` when there is none, read once
+/// its change time has settled by the clock `now` reads. A file that has not
+/// settled in [`SETTLE_READS`] reads, or that would need a wait longer than
+/// [`SETTLE_WAIT_LIMIT_NANOS`], is identified by its content as well.
+fn key_file(tree: &std::path::Path, now: fn() -> i128) -> mneme_store::Result<Option<KeyFile>> {
+    for read in 1..=SETTLE_READS {
+        let Some(stamp) = key_file_stamp(tree)? else {
+            return Ok(None);
+        };
+        let unsettled = unsettled_nanos(changed_nanos(&stamp), now());
+        if unsettled <= 0 {
+            return Ok(Some(KeyFile::Settled(stamp)));
+        }
+        if read == SETTLE_READS || unsettled > SETTLE_WAIT_LIMIT_NANOS {
+            break;
+        }
+        // The coarse clock only reads a later time once it next steps.
+        let Ok(wait) = u64::try_from(unsettled.max(file_clock_resolution())) else {
+            break;
+        };
+        std::thread::sleep(std::time::Duration::from_nanos(wait));
+    }
+    key_file_content(tree)
+}
+
+/// The identity of the key file at `tree` with a digest of its content, read
+/// while the file kept that identity throughout; `None` when there is none.
+fn key_file_content(tree: &std::path::Path) -> mneme_store::Result<Option<KeyFile>> {
+    for _ in 0..LOG_READS {
+        let Some(stamp) = key_file_stamp(tree)? else {
+            return Ok(None);
+        };
+        let read = hash_linked(tree, (stamp.device, stamp.inode))
+            .map_err(|error| mneme_store::Failure::io(tree, error))?;
+        let Some((_, digest)) = read else {
+            continue;
+        };
+        if key_file_stamp(tree)? == Some(stamp) {
+            return Ok(Some(KeyFile::Unsettled { stamp, digest }));
+        }
+    }
+    Err(foreign_key_entry(
+        tree,
+        "key file kept changing while it was read",
+    ))
+}
+
+/// The file identity of the key file at `tree`, `None` when there is none; an
+/// entry that is not a regular file refuses.
+fn key_file_stamp(tree: &std::path::Path) -> mneme_store::Result<Option<Stamp>> {
+    match std::fs::symlink_metadata(tree) {
+        Ok(metadata) => file_stamp(&metadata)
+            .map(Some)
+            .ok_or_else(|| foreign_key_entry(tree, "key file is not a regular file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(mneme_store::Failure::io(tree, error)),
+    }
+}
+
+/// The nanoseconds from `now` until a file last changed at `changed` has
+/// settled, both in nanoseconds since the epoch: until a write landing then
+/// must give the file a later change time. Zero or less is settled.
+///
+/// A write stamps the clock's current tick cut to the filesystem's precision,
+/// which `changed` shows: see [`time_precision_nanos`].
+fn unsettled_nanos(changed: i128, now: i128) -> i128 {
+    let precision = time_precision_nanos(changed.rem_euclid(NANOS_PER_SECOND));
+    changed
+        .saturating_add(precision.max(CLOCK_TICK_NANOS))
+        .saturating_sub(now)
+}
+
+/// The coarsest precision a filesystem may keep a time to that lies `fraction`
+/// nanoseconds past its second: a whole second may come from one that keeps
+/// even seconds, and any other time is kept to at least the largest power of
+/// ten its fraction is a multiple of.
+fn time_precision_nanos(fraction: i128) -> i128 {
+    if fraction == 0 {
+        return EVEN_SECONDS_NANOS;
+    }
+    let mut precision = 1_i128;
+    loop {
+        let coarser = precision.saturating_mul(DECIMAL_BASE);
+        if fraction.checked_rem(coarser) != Some(0) {
+            return precision;
+        }
+        precision = coarser;
+    }
+}
+
+/// When the file `stamp` identifies last changed, in nanoseconds since the
+/// epoch: its change time, which every write and every timestamp reset sets
+/// from the clock and which no caller can set.
+#[cfg(unix)]
+fn changed_nanos(stamp: &Stamp) -> i128 {
+    i128::from(stamp.changed_seconds)
+        .saturating_mul(NANOS_PER_SECOND)
+        .saturating_add(i128::from(stamp.changed_nanos))
+}
+
+/// When the file `stamp` identifies last changed, in nanoseconds since the
+/// epoch: without a change time, its modification time.
+#[cfg(not(unix))]
+fn changed_nanos(stamp: &Stamp) -> i128 {
+    match stamp.modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(since) => duration_nanos(since),
+        Err(before) => duration_nanos(before.duration()).saturating_neg(),
+    }
+}
+
+/// The current tick of the coarse real-time clock the kernel stamps file times
+/// from, in nanoseconds since the epoch.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[allow(unknown_lints, ambient_clock)] // file times come from this kernel clock; no injected clock can settle them
+fn file_clock_now() -> i128 {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::RealtimeCoarse);
+    i128::from(now.tv_sec)
+        .saturating_mul(NANOS_PER_SECOND)
+        .saturating_add(i128::from(now.tv_nsec))
+}
+
+/// How long [`file_clock_now`]'s clock takes to step to a later time, in
+/// nanoseconds: one kernel tick.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn file_clock_resolution() -> i128 {
+    let step = rustix::time::clock_getres(rustix::time::ClockId::RealtimeCoarse);
+    i128::from(step.tv_sec)
+        .saturating_mul(NANOS_PER_SECOND)
+        .saturating_add(i128::from(step.tv_nsec))
+}
+
+/// The current real time, in nanoseconds since the epoch; file times may fall
+/// behind it by up to [`CLOCK_TICK_NANOS`].
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[allow(unknown_lints, ambient_clock)] // file times come from the system clock; no injected clock can settle them
+fn file_clock_now() -> i128 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(since) => duration_nanos(since),
+        Err(before) => duration_nanos(before.duration()).saturating_neg(),
+    }
+}
+
+/// How long [`file_clock_now`]'s clock takes to step to a later time, in
+/// nanoseconds: the real-time clock reads finer than the waits it settles.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const fn file_clock_resolution() -> i128 {
+    1
+}
+
+/// `duration` in nanoseconds.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn duration_nanos(duration: std::time::Duration) -> i128 {
+    i128::from(duration.as_secs())
+        .saturating_mul(NANOS_PER_SECOND)
+        .saturating_add(i128::from(duration.subsec_nanos()))
 }
 
 /// The content of the write-ahead log at `path`. A log removed or replaced
@@ -331,10 +541,17 @@ fn log_content(path: &std::path::Path) -> mneme_store::Result<LogContent> {
         if linked.len() == 0 {
             return Ok(LogContent::Empty);
         }
-        let read =
-            read_linked(path, &linked).map_err(|error| mneme_store::Failure::io(path, error))?;
-        if let Some(content) = read {
-            return Ok(content);
+        let read = hash_linked(path, device_and_inode(&linked))
+            .map_err(|error| mneme_store::Failure::io(path, error))?;
+        match read {
+            Some((0, _)) => return Ok(LogContent::Empty),
+            Some((byte_length, digest)) => {
+                return Ok(LogContent::Frames {
+                    byte_length,
+                    digest,
+                });
+            }
+            None => {}
         }
     }
     Err(foreign_key_entry(
@@ -343,19 +560,19 @@ fn log_content(path: &std::path::Path) -> mneme_store::Result<LogContent> {
     ))
 }
 
-/// The log content of the file at `path` when it is still the file `linked`
-/// describes, hashed [`LOG_CHUNK_BYTES`] at a time; `None` is a file removed
-/// or replaced since.
-fn read_linked(
+/// The length and digest of the file at `path` when it is still the file with
+/// `identity` (its device and inode), hashed [`LOG_CHUNK_BYTES`] at a time;
+/// `None` is a file removed or replaced since.
+fn hash_linked(
     path: &std::path::Path,
-    linked: &std::fs::Metadata,
-) -> std::io::Result<Option<LogContent>> {
+    identity: (u64, u64),
+) -> std::io::Result<Option<(u64, [u8; 32])>> {
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    if device_and_inode(&file.metadata()?) != device_and_inode(linked) {
+    if device_and_inode(&file.metadata()?) != identity {
         return Ok(None);
     }
     let mut hasher = mneme_core::hashing::StreamingHasher::new(mneme_core::HashAlgorithm::Blake3);
@@ -372,13 +589,7 @@ fn read_linked(
         hasher.update(bytes);
         byte_length = byte_length.saturating_add(bytes.len() as u64);
     }
-    if byte_length == 0 {
-        return Ok(Some(LogContent::Empty));
-    }
-    Ok(Some(LogContent::Frames {
-        byte_length,
-        digest: hasher.finish(),
-    }))
+    Ok(Some((byte_length, hasher.finish())))
 }
 
 #[cfg(unix)]
@@ -560,24 +771,6 @@ mod tests {
         std::path::PathBuf::from(path)
     }
 
-    /// Rewrite `path` with `bytes` in a later filesystem timestamp tick than its
-    /// last write, as any write that lands after a stamp was read does.
-    fn rewrite_in_a_later_tick(path: &std::path::Path, bytes: &[u8]) {
-        let modified = |path: &std::path::Path| {
-            std::fs::metadata(path)
-                .and_then(|metadata| metadata.modified())
-                .expect("modification time")
-        };
-        let before = modified(path);
-        loop {
-            std::fs::write(path, bytes).expect("rewrite");
-            if modified(path) != before {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    }
-
     #[test]
     fn every_key_material_change_moves_its_stamp_and_reader_sidecars_do_not() {
         let temp = tempfile::tempdir().expect("temp");
@@ -593,7 +786,7 @@ mod tests {
         std::fs::write(&key_file, b"keys").expect("key file");
         let keyed = stamp_now();
         assert_ne!(keyed, empty);
-        rewrite_in_a_later_tick(&key_file, b"KEYS");
+        std::fs::write(&key_file, b"KEYS").expect("same-length rewrite");
         let rewritten = stamp_now();
         assert_ne!(rewritten, keyed);
 
@@ -643,9 +836,83 @@ mod tests {
         assert!(!before.is_held_by(&keyed));
         let rewatched = super::key_tree_stamp(root, &both).expect("rewatched");
         assert!(keyed.is_held_by(&rewatched));
-        rewrite_in_a_later_tick(&sibling(root, &watched, ""), b"KEYS");
+        std::fs::write(sibling(root, &watched, ""), b"KEYS").expect("same-length rewrite");
         let moved = super::key_tree_stamp(root, &both).expect("moved");
         assert!(!keyed.is_held_by(&moved));
+    }
+
+    /// Rewrites, each straight after a stamp, that a stamp must see.
+    const REWRITES: usize = 8;
+
+    #[test]
+    fn a_same_length_rewrite_straight_after_a_stamp_moves_it() {
+        // File times advance in coarse ticks on many filesystems (ZFS among
+        // them), so without settling, a rewrite landing in the same tick as
+        // the write before it would keep the key file's whole identity.
+        let temp = tempfile::tempdir().expect("temp");
+        let root = temp.path();
+        let watched = scope("watched");
+        std::fs::create_dir(root.join(mneme_store::keytree::KEYTREE_DIRECTORY)).expect("tree");
+        let key_file = sibling(root, &watched, "");
+        let stamp_now = || super::key_tree_stamp(root, &watching(&watched)).expect("stamp");
+        for round in 0..REWRITES {
+            std::fs::write(&key_file, b"seed").expect("key file");
+            let stamped = stamp_now();
+            std::fs::write(&key_file, b"keys").expect("same-length rewrite");
+            assert_ne!(stamp_now(), stamped, "rewrite {round}");
+        }
+    }
+
+    #[test]
+    fn a_change_time_settles_once_a_later_write_must_move_it() {
+        let second = super::NANOS_PER_SECOND;
+        let tick = super::CLOCK_TICK_NANOS;
+        // A fine change time settles one clock tick on.
+        let fine = 7 * second + 123_456_789;
+        assert_eq!(super::time_precision_nanos(123_456_789), 1);
+        assert_eq!(super::unsettled_nanos(fine, fine), tick);
+        assert_eq!(super::unsettled_nanos(fine, fine + tick), 0);
+        // One on a multiple of 10 ms may come from a filesystem that keeps
+        // 10 ms (exFAT), so it settles 10 ms on.
+        let centi = 7 * second + 120_000_000;
+        assert_eq!(super::time_precision_nanos(120_000_000), 10_000_000);
+        assert_eq!(super::unsettled_nanos(centi, centi), tick.max(10_000_000));
+        // One on a whole second may come from one that keeps even seconds.
+        assert_eq!(super::time_precision_nanos(0), 2 * second);
+        assert_eq!(super::unsettled_nanos(7 * second, 8 * second), second);
+        assert!(super::unsettled_nanos(7 * second, 9 * second) <= 0);
+        // A change time ahead of the clock outlasts any wait.
+        assert!(super::unsettled_nanos(fine + second, fine) > super::SETTLE_WAIT_LIMIT_NANOS);
+    }
+
+    /// A clock behind every change time, under which no key file settles.
+    fn epoch() -> i128 {
+        0
+    }
+
+    #[test]
+    fn a_key_file_that_cannot_settle_is_identified_by_its_content() {
+        let temp = tempfile::tempdir().expect("temp");
+        let tree = temp.path().join("scope.db");
+        let unsettled = |tree: &std::path::Path| match super::key_file(tree, epoch).expect("read") {
+            Some(super::KeyFile::Unsettled { stamp, digest }) => Some((stamp, digest)),
+            Some(super::KeyFile::Settled(_)) | None => None,
+        };
+        std::fs::write(&tree, b"keys").expect("key file");
+        let (stamp, digest) = unsettled(&tree).expect("an unsettled key file");
+        // An unchanged file keeps the same content identity.
+        assert_eq!(unsettled(&tree), Some((stamp, digest)));
+        std::fs::write(&tree, b"KEYS").expect("same-length rewrite");
+        let (_, rewritten) = unsettled(&tree).expect("an unsettled rewrite");
+        assert_ne!(rewritten, digest);
+        // Under the real clock the same file settles once its tick has passed.
+        let settled = super::key_file(&tree, super::file_clock_now).expect("settled");
+        assert!(
+            matches!(settled, Some(super::KeyFile::Settled(_))),
+            "{settled:?}"
+        );
+        std::fs::remove_file(&tree).expect("remove key file");
+        assert_eq!(super::key_file(&tree, epoch).expect("absent"), None);
     }
 
     #[test]
