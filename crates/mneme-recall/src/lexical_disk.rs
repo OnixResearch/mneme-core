@@ -593,6 +593,7 @@ impl SegmentedBm25fIndex {
     }
 
     /// Number of immutable segments currently mounted.
+    #[allow(unknown_lints, usize_in_public_api)] // std-shaped collection length
     pub fn segment_count(&self) -> usize {
         self.segments.len()
     }
@@ -746,10 +747,8 @@ impl SegmentedBm25fIndex {
         }
 
         // Build complete set of doc IDs to retire (explicitly removed + updated).
-        let mut to_retire: std::collections::BTreeSet<&str> = removed_or_replaced_ids
-            .iter()
-            .map(String::as_str)
-            .collect();
+        let mut to_retire: std::collections::BTreeSet<&str> =
+            removed_or_replaced_ids.iter().map(String::as_str).collect();
         for doc in added_or_updated_docs {
             to_retire.insert(doc.doc_id.as_str());
         }
@@ -870,6 +869,7 @@ impl SegmentedBm25fIndex {
     /// Computes exact BM25F normalized scores `weighted / ceiling` matching
     /// `engine::bm25f`, sorted deterministically by `(score_desc, doc_id_asc)`.
     /// When `allowed_doc_ids` is `Some`, only documents in that set are scored.
+    #[allow(unknown_lints, usize_in_public_api)] // `top_k` bounds an in-memory result vector
     pub fn search_bm25f_wand(
         &self,
         query_terms: &[String],
@@ -1622,12 +1622,10 @@ fn build_immutable_segment(
                     pseudo_tf += f64::from(tf) * factors[f_idx];
                 }
             }
-            inverted.entry(term).or_default().push((
-                doc_ordinal,
-                mask,
-                tfs,
-                pseudo_tf as f32,
-            ));
+            inverted
+                .entry(term)
+                .or_default()
+                .push((doc_ordinal, mask, tfs, pseudo_tf as f32));
         }
     }
 
@@ -1841,8 +1839,9 @@ fn decode_immutable_segment(
     pos += 4;
     let mut build_avg_field_lengths = [0.0_f64; LEXICAL_FIELD_COUNT];
     for slot in &mut build_avg_field_lengths {
-        *slot = read_f64_at(&bytes, pos)
-            .ok_or_else(|| LexicalDiskError::InvalidFormat("missing avg field length".to_owned()))?;
+        *slot = read_f64_at(&bytes, pos).ok_or_else(|| {
+            LexicalDiskError::InvalidFormat("missing avg field length".to_owned())
+        })?;
         pos += 8;
     }
     let doc_id_blob_len = read_u32_at(&bytes, pos)
@@ -1863,19 +1862,21 @@ fn decode_immutable_segment(
 
     let doc_ordinals_offset = pos;
     pos = pos
-        .checked_add(d.checked_mul(4).ok_or_else(|| {
-            LexicalDiskError::InvalidFormat("doc_ordinals overflow".to_owned())
-        })?)
+        .checked_add(
+            d.checked_mul(4).ok_or_else(|| {
+                LexicalDiskError::InvalidFormat("doc_ordinals overflow".to_owned())
+            })?,
+        )
         .ok_or_else(|| LexicalDiskError::InvalidFormat("section offset overflow".to_owned()))?;
     let doc_field_lens_offset = pos;
-    pos = pos
-        .checked_add(d.checked_mul(LEXICAL_FIELD_COUNT * 4).ok_or_else(|| {
+    pos =
+        pos.checked_add(d.checked_mul(LEXICAL_FIELD_COUNT * 4).ok_or_else(|| {
             LexicalDiskError::InvalidFormat("doc_field_lens overflow".to_owned())
         })?)
         .ok_or_else(|| LexicalDiskError::InvalidFormat("section offset overflow".to_owned()))?;
     let doc_id_offsets_offset = pos;
-    pos = pos
-        .checked_add(d.saturating_add(1).checked_mul(4).ok_or_else(|| {
+    pos =
+        pos.checked_add(d.saturating_add(1).checked_mul(4).ok_or_else(|| {
             LexicalDiskError::InvalidFormat("doc_id_offsets overflow".to_owned())
         })?)
         .ok_or_else(|| LexicalDiskError::InvalidFormat("section offset overflow".to_owned()))?;
@@ -1886,9 +1887,11 @@ fn decode_immutable_segment(
 
     let term_offsets_offset = pos;
     pos = pos
-        .checked_add(t.saturating_add(1).checked_mul(4).ok_or_else(|| {
-            LexicalDiskError::InvalidFormat("term_offsets overflow".to_owned())
-        })?)
+        .checked_add(
+            t.saturating_add(1).checked_mul(4).ok_or_else(|| {
+                LexicalDiskError::InvalidFormat("term_offsets overflow".to_owned())
+            })?,
+        )
         .ok_or_else(|| LexicalDiskError::InvalidFormat("section offset overflow".to_owned()))?;
     let term_blob_offset = pos;
     pos = pos
@@ -1896,9 +1899,11 @@ fn decode_immutable_segment(
         .ok_or_else(|| LexicalDiskError::InvalidFormat("term_blob overflow".to_owned()))?;
     let term_entries_offset = pos;
     pos = pos
-        .checked_add(t.checked_mul(TERM_ENTRY_BYTES).ok_or_else(|| {
-            LexicalDiskError::InvalidFormat("term_entries overflow".to_owned())
-        })?)
+        .checked_add(
+            t.checked_mul(TERM_ENTRY_BYTES).ok_or_else(|| {
+                LexicalDiskError::InvalidFormat("term_entries overflow".to_owned())
+            })?,
+        )
         .ok_or_else(|| LexicalDiskError::InvalidFormat("section offset overflow".to_owned()))?;
     let postings_offset = pos;
     let expected_end = postings_offset
@@ -2271,7 +2276,9 @@ fn write_atomic_durable(path: &std::path::Path, bytes: &[u8]) -> Result<(), Lexi
         .write(true)
         .create_new(true)
         .open(&tmp_path)
-        .map_err(|err| LexicalDiskError::Io(format!("create temp {}: {err}", tmp_path.display())))?;
+        .map_err(|err| {
+            LexicalDiskError::Io(format!("create temp {}: {err}", tmp_path.display()))
+        })?;
     if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(LexicalDiskError::Io(format!(
@@ -2286,6 +2293,7 @@ fn write_atomic_durable(path: &std::path::Path, bytes: &[u8]) -> Result<(), Lexi
     })
 }
 
+#[allow(unknown_lints, fallible_int_fallback)] // files above MAX_INDEX_FILE_BYTES (512 MiB) are refused, so readable counts and offsets stay below u32::MAX
 fn saturating_u32(val: usize) -> u32 {
     u32::try_from(val).unwrap_or(u32::MAX)
 }
@@ -2456,9 +2464,21 @@ mod tests {
         let scope = test_scope("alpha");
         let fence = test_fence(&scope, 1, 0);
         let docs = vec![
-            doc_from_body("doc-1", "Rust Ownership", "borrow checker memory safety zero cost"),
-            doc_from_body("doc-2", "SQLite WAL", "write ahead log checkpoints durability"),
-            doc_from_body("doc-3", "BM25F WAND", "block max wand top k pruning inverted postings"),
+            doc_from_body(
+                "doc-1",
+                "Rust Ownership",
+                "borrow checker memory safety zero cost",
+            ),
+            doc_from_body(
+                "doc-2",
+                "SQLite WAL",
+                "write ahead log checkpoints durability",
+            ),
+            doc_from_body(
+                "doc-3",
+                "BM25F WAND",
+                "block max wand top k pruning inverted postings",
+            ),
             doc_from_body("doc-4", "Rust Async", "tokio runtime futures memory safety"),
         ];
         let built = SegmentedBm25fIndex::build(&fence, &docs);
@@ -2538,7 +2558,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let scope = test_scope("erasure");
         let fence0 = test_fence(&scope, 1, 0);
-        let docs = vec![doc_from_body("secret-doc", "Secret", "classified xylophone")];
+        let docs = vec![doc_from_body(
+            "secret-doc",
+            "Secret",
+            "classified xylophone",
+        )];
         let idx = SegmentedBm25fIndex::build(&fence0, &docs);
         idx.save_to_disk(dir.path()).expect("save");
         assert!(scope_index_dir(dir.path(), &scope).exists());

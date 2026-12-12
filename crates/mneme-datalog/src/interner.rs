@@ -202,6 +202,7 @@ impl SymbolTable {
 
     /// Number of distinct interned values.
     #[inline]
+    #[allow(unknown_lints, usize_in_public_api)] // std-shaped collection length
     pub fn len(&self) -> usize {
         self.values.len()
     }

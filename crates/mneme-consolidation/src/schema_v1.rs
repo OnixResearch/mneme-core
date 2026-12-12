@@ -395,20 +395,20 @@ pub fn verify_and_admit_schema_v1(
 
     for (idx, claim) in payload.claims.iter().enumerate() {
         // Gate 2: Exact UTF-8 byte-span + verbatim quote verification against SourceRevision bytes.
-        let verified_span = match verify_exact_span_and_quote(source_str, claim.source_span, &claim.quote)
-        {
-            Ok(span) => span,
-            Err(reason) => {
-                report.hallucinated_citation_count =
-                    report.hallucinated_citation_count.saturating_add(1);
-                report.rejections.push(ExtractionRejection {
-                    kind: ExtractionFailureKind::HallucinatedCitation,
-                    item_index: Some(idx),
-                    detail: reason,
-                });
-                continue;
-            }
-        };
+        let verified_span =
+            match verify_exact_span_and_quote(source_str, claim.source_span, &claim.quote) {
+                Ok(span) => span,
+                Err(reason) => {
+                    report.hallucinated_citation_count =
+                        report.hallucinated_citation_count.saturating_add(1);
+                    report.rejections.push(ExtractionRejection {
+                        kind: ExtractionFailureKind::HallucinatedCitation,
+                        item_index: Some(idx),
+                        detail: reason,
+                    });
+                    continue;
+                }
+            };
 
         // Gate 3: Wave 16 `check_warrant_conservation` anti-laundering check.
         let claimed_posture = match parse_epistemic_posture(&claim.posture) {
@@ -430,8 +430,7 @@ pub fn verify_and_admit_schema_v1(
             claimed_belief_denom: u128::from(CONFIDENCE_MILLI_SCALE),
             read_set: read_set.clone(),
         };
-        let decision =
-            mneme_memory::check_warrant_conservation(&ctx.premise_warrants, &candidate);
+        let decision = mneme_memory::check_warrant_conservation(&ctx.premise_warrants, &candidate);
 
         // Strict non-promotion: an extractor can NEVER emit `Accepted` claims;
         // any attempt to claim `Accepted` or escalate above premise warrant is
@@ -620,8 +619,8 @@ fn verify_exact_span_and_quote(
     if quote.trim().is_empty() {
         return Err("extracted claim quote is empty or whitespace-only".to_owned());
     }
-    let source_len = u64::try_from(source_str.len())
-        .map_err(|_| "source length exceeds u64".to_owned())?;
+    let source_len =
+        u64::try_from(source_str.len()).map_err(|_| "source length exceeds u64".to_owned())?;
     if !mneme_kernel::extent::span_in_text(span.start_byte, span.end_byte, source_len) {
         return Err(format!(
             "source_span [{}..{}) violates source extent (len={source_len})",
@@ -675,7 +674,11 @@ fn validate_payload_bounds(payload: &ExtractorSchemaV1Payload) -> Result<(), Str
         return Err("metric_bounds count exceeds MAX_SCHEMA_V1_METRIC_BOUNDS".to_owned());
     }
     for claim in &payload.claims {
-        check_nonempty_bounded(&claim.predicate, MAX_SCHEMA_V1_LABEL_BYTES, "claim.predicate")?;
+        check_nonempty_bounded(
+            &claim.predicate,
+            MAX_SCHEMA_V1_LABEL_BYTES,
+            "claim.predicate",
+        )?;
         check_nonempty_bounded(&claim.subject, MAX_SCHEMA_V1_LABEL_BYTES, "claim.subject")?;
         check_nonempty_bounded(&claim.object, MAX_SCHEMA_V1_OBJECT_BYTES, "claim.object")?;
         check_nonempty_bounded(&claim.quote, MAX_SCHEMA_V1_QUOTE_BYTES, "claim.quote")?;
@@ -701,7 +704,11 @@ fn validate_payload_bounds(payload: &ExtractorSchemaV1Payload) -> Result<(), Str
         }
     }
     for bound in &payload.metric_bounds {
-        check_nonempty_bounded(&bound.metric, MAX_SCHEMA_V1_LABEL_BYTES, "metric_bound.metric")?;
+        check_nonempty_bounded(
+            &bound.metric,
+            MAX_SCHEMA_V1_LABEL_BYTES,
+            "metric_bound.metric",
+        )?;
         check_nonempty_bounded(&bound.unit, MAX_SCHEMA_V1_LABEL_BYTES, "metric_bound.unit")?;
         if !matches!(
             bound.op.as_str(),

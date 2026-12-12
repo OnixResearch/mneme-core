@@ -137,6 +137,7 @@ impl PersistentStandingStore {
     /// `eligibility_generation != current_generation` (or that are corrupt/symlinks).
     ///
     /// Returns the number of stale or invalid files unlinked.
+    #[allow(unknown_lints, usize_in_public_api)] // counts entries of one directory scan
     pub fn purge_stale_generation(&self, current_generation: u64) -> Result<usize, crate::Error> {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return Ok(0);
@@ -340,6 +341,9 @@ impl PersistentStandingStore {
         db: &ColumnarDatabase,
     ) -> Result<std::path::PathBuf, crate::Error> {
         let projection_name = standing_projection_name(&key.scope);
+        let schema_version = u32::try_from(key.schema_version).map_err(|_| {
+            crate::Error::LimitExceeded("standing checkpoint schema version exceeds u32".to_owned())
+        })?;
         workspace.register_retention_participant(mneme_store::RetentionParticipant {
             name: projection_name.clone(),
             storage_role: STANDING_VIEW_STORAGE_ROLE.to_owned(),
@@ -353,7 +357,7 @@ impl PersistentStandingStore {
             name: projection_name,
             revision: key.revision_id,
             eligibility_generation: key.eligibility_generation,
-            schema_version: u32::try_from(key.schema_version).unwrap_or(u32::MAX),
+            schema_version,
             rule_version: key.rules_digest.clone(),
             index_version: format!("datalog-standing-v{FORMAT_VERSION}"),
             scope: key.scope.to_string(),
@@ -367,6 +371,7 @@ impl PersistentStandingStore {
     /// Load and verify an exact checkpoint for `key`, after checking visibility and purging stale generations.
     ///
     /// Returns `Ok(None)` on miss or corrupt file (unlinking the corrupt file fail-closed).
+    #[allow(unknown_lints, usize_in_public_api)] // counts files unlinked by the same directory scan
     pub fn load_exact(
         &self,
         workspace: &mneme_store::Workspace,
@@ -808,7 +813,13 @@ fn try_apply_additive_base_delta(
                 }) else {
                     return false;
                 };
-                let prem = CompactPremise::extra(kind_pred, extra_idx, ep, false, true);
+                let prem = CompactPremise::extra(
+                    kind_pred,
+                    extra_idx,
+                    ep,
+                    crate::provenance_arena::PremisePresence::Present,
+                    crate::NodeOrigin::Canonical,
+                );
                 let Some(seid) = db.provenance.push_support_extras(SupportExtras {
                     sources: vec![src_id],
                     temporal_parameters: Vec::new(),
@@ -821,7 +832,7 @@ fn try_apply_additive_base_delta(
                     Interner::CANONICAL_RULE_IDX,
                     ep,
                     crate::provenance_arena::PRIMARY_VAULT_SET_ID,
-                    false,
+                    crate::provenance_arena::SupportCompleteness::Complete,
                     &[prem],
                     seid,
                 ) else {
@@ -833,7 +844,7 @@ fn try_apply_additive_base_delta(
                         let _ = part.insert_new(
                             &[v0, v1, v2],
                             ep,
-                            true,
+                            crate::NodeOrigin::Canonical,
                             sid,
                             Some(RowExtras {
                                 canonical: Some(rec_idx),
@@ -866,7 +877,7 @@ fn insert_simple_delta_fact(
         Interner::CANONICAL_RULE_IDX,
         epistemic,
         crate::provenance_arena::PRIMARY_VAULT_SET_ID,
-        false,
+        crate::provenance_arena::SupportCompleteness::Complete,
         &[prem],
         0,
     ) else {
@@ -878,7 +889,7 @@ fn insert_simple_delta_fact(
             let _ = part.insert_new(
                 tuple,
                 epistemic,
-                true,
+                crate::NodeOrigin::Canonical,
                 sid,
                 Some(RowExtras {
                     canonical: Some(rec_idx),
@@ -980,7 +991,8 @@ fn load_and_verify_file(
         zstd::stream::read::Decoder::new(compressed).map_err(|_| LoadFileError::Corrupt)?;
     use std::io::Read as _;
     let limit = header.uncompressed_len.saturating_add(1);
-    let mut payload = Vec::with_capacity(usize::try_from(header.uncompressed_len).unwrap_or(0));
+    let capacity = usize::try_from(header.uncompressed_len).map_err(|_| LoadFileError::Corrupt)?;
+    let mut payload = Vec::with_capacity(capacity);
     decoder
         .take(limit)
         .read_to_end(&mut payload)
@@ -1667,7 +1679,7 @@ mod tests {
             Interner::CANONICAL_RULE_IDX,
             crate::EpistemicStatus::Accepted,
             crate::provenance_arena::PRIMARY_VAULT_SET_ID,
-            false,
+            crate::provenance_arena::SupportCompleteness::Complete,
             &[],
             0,
         ) {

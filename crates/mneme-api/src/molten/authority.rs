@@ -149,7 +149,10 @@ pub enum AuthorityError {
     #[error("UCAN grant expired at logical tick {expires_at_tick} (current: {now_tick})")]
     Expired { now_tick: u64, expires_at_tick: u64 },
     #[error("SO_PEERCRED UID mismatch: grant bound to {expected}, observed {observed:?}")]
-    UidMismatch { expected: u32, observed: Option<u32> },
+    UidMismatch {
+        expected: u32,
+        observed: Option<u32>,
+    },
     #[error("request targets port `{requested}`, but UCAN grant covers `{granted}`")]
     PortMismatch { requested: String, granted: String },
     #[error("port descriptor validation failed: {0}")]
@@ -162,7 +165,9 @@ pub enum AuthorityError {
         required: &'static str,
         granted: &'static str,
     },
-    #[error("strict non-promotion violation: `mneme.epistemic.v1::record` may only emit Proposed records")]
+    #[error(
+        "strict non-promotion violation: `mneme.epistemic.v1::record` may only emit Proposed records"
+    )]
     NonPromotionViolation,
     #[error("request or UCAN grant must specify at least one explicit scope")]
     EmptyScopes,
@@ -292,12 +297,13 @@ pub fn authorize_invocation(
         });
     }
 
-    let required = required_capability_for(&request.port_id, &request.operation).ok_or_else(
-        || AuthorityError::OperationDenied {
-            port_id: request.port_id.clone(),
-            operation: request.operation.clone(),
-        },
-    )?;
+    let required =
+        required_capability_for(&request.port_id, &request.operation).ok_or_else(|| {
+            AuthorityError::OperationDenied {
+                port_id: request.port_id.clone(),
+                operation: request.operation.clone(),
+            }
+        })?;
     if !grant.capability_class.satisfies(required) {
         return Err(AuthorityError::InsufficientCapability {
             operation: request.operation.clone(),

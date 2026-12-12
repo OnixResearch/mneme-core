@@ -158,7 +158,9 @@ pub enum ExtensionError {
     EligibilityRollback { live: u64, checkpoint: u64 },
     #[error("rollback detected: live head sequence {live} < checkpoint {checkpoint}")]
     HeadSequenceRollback { live: u64, checkpoint: u64 },
-    #[error("head digest divergence at sequence {sequence}: live {live} != checkpoint {checkpoint}")]
+    #[error(
+        "head digest divergence at sequence {sequence}: live {live} != checkpoint {checkpoint}"
+    )]
     HeadDigestDivergence {
         sequence: u64,
         live: String,

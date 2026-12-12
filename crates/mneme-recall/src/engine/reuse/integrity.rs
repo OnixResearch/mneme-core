@@ -8,7 +8,10 @@
 //! rewritten blob changes its identity, which drops the view so a fresh load
 //! reports the integrity failure itself. The identity includes the change time,
 //! which every write and every timestamp reset advances, so an in-place rewrite
-//! that keeps the length and restores the modification time is still seen.
+//! that keeps the length and restores the modification time is still seen. File
+//! times advance in the filesystem's timestamp ticks, which are coarse where it
+//! has no fine-grained timestamps (ZFS among them), so a same-length rewrite
+//! within the tick of the write before it keeps the identity.
 //!
 //! A key puncture destroys key material in `keytree/` without touching any
 //! ciphertext blob, and it may land without a recorded barrier row (a crash
@@ -557,6 +560,24 @@ mod tests {
         std::path::PathBuf::from(path)
     }
 
+    /// Rewrite `path` with `bytes` in a later filesystem timestamp tick than its
+    /// last write, as any write that lands after a stamp was read does.
+    fn rewrite_in_a_later_tick(path: &std::path::Path, bytes: &[u8]) {
+        let modified = |path: &std::path::Path| {
+            std::fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .expect("modification time")
+        };
+        let before = modified(path);
+        loop {
+            std::fs::write(path, bytes).expect("rewrite");
+            if modified(path) != before {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn every_key_material_change_moves_its_stamp_and_reader_sidecars_do_not() {
         let temp = tempfile::tempdir().expect("temp");
@@ -572,7 +593,7 @@ mod tests {
         std::fs::write(&key_file, b"keys").expect("key file");
         let keyed = stamp_now();
         assert_ne!(keyed, empty);
-        std::fs::write(&key_file, b"KEYS").expect("rewrite key file");
+        rewrite_in_a_later_tick(&key_file, b"KEYS");
         let rewritten = stamp_now();
         assert_ne!(rewritten, keyed);
 
@@ -622,7 +643,7 @@ mod tests {
         assert!(!before.is_held_by(&keyed));
         let rewatched = super::key_tree_stamp(root, &both).expect("rewatched");
         assert!(keyed.is_held_by(&rewatched));
-        std::fs::write(sibling(root, &watched, ""), b"KEYS").expect("rewrite key file");
+        rewrite_in_a_later_tick(&sibling(root, &watched, ""), b"KEYS");
         let moved = super::key_tree_stamp(root, &both).expect("moved");
         assert!(!keyed.is_held_by(&moved));
     }

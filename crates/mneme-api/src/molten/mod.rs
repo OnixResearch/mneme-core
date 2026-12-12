@@ -28,9 +28,9 @@ pub use dataspace::{
 pub use descriptors::{
     CanonicalPortDescriptor, DescriptorError, DeterminismClass, FABRIC_PORT_DESCRIPTOR_SCHEMA,
     FABRIC_PORT_REGISTRY_SCHEMA, FabricPortClass, FabricPortDescriptor, FabricPortKey,
-    FabricResource, MNEME_NATIVE_EXTENSION_PROFILE, MNEME_PORT_VERSION_V1,
-    MnemeFabricPortRegistry, PORT_DATALOG_V1, PORT_DOC_V1, PORT_EPISTEMIC_V1, PORT_RECALL_V1,
-    PORT_RETENTION_V1, ReplayClass, canonical_mneme_port_descriptors,
+    FabricResource, MNEME_NATIVE_EXTENSION_PROFILE, MNEME_PORT_VERSION_V1, MnemeFabricPortRegistry,
+    PORT_DATALOG_V1, PORT_DOC_V1, PORT_EPISTEMIC_V1, PORT_RECALL_V1, PORT_RETENTION_V1,
+    ReplayClass, canonical_mneme_port_descriptors,
 };
 pub use extension::{
     CHECKPOINT_RECEIPT_SCHEMA, CheckpointReceipt, EXTENSION_SCHEMA_VERSION, ExtensionError,

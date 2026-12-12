@@ -909,13 +909,7 @@ impl<'w> Service<'w> {
             language_hint: options.language_hint.clone(),
         };
         let index = if modes.needs_index() {
-            Some(self.take_index(
-                &key,
-                &served,
-                request,
-                options,
-                budget,
-            )?)
+            Some(self.take_index(&key, &served, request, options, budget)?)
         } else {
             None
         };
@@ -951,47 +945,49 @@ impl<'w> Service<'w> {
         )?;
         let fence = lexical_fence_for(key, served);
         let root = self.workspace.root();
-        let disk_index = match crate::lexical_disk::SegmentedBm25fIndex::load_from_disk(root, &fence)
-        {
-            Ok(crate::lexical_disk::LexicalLoadOutcome::Hit(loaded))
-                if loaded.total_docs() as usize == built.documents.len() =>
-            {
-                loaded
-            }
-            Ok(crate::lexical_disk::LexicalLoadOutcome::StaleRevision { mut index, .. }) => {
-                let inputs: Vec<crate::lexical_disk::LexicalDocInput> = built
-                    .documents
-                    .iter()
-                    .map(crate::lexical_disk::LexicalDocInput::from_indexed)
-                    .collect();
-                let current_ids: std::collections::BTreeSet<String> =
-                    inputs.iter().map(|d| d.doc_id.clone()).collect();
-                let updated = if inputs.len() <= 64 {
-                    crate::lexical_disk::SegmentedBm25fIndex::build(&fence, &inputs)
-                } else if index.apply_delta(&fence, &current_ids, &inputs).is_ok() {
-                    index
-                } else {
-                    crate::lexical_disk::SegmentedBm25fIndex::build(&fence, &inputs)
-                };
-                if options.persist_lexical_index {
-                    let _ = updated.save_to_workspace(self.workspace, &fence.scope);
+        let disk_index =
+            match crate::lexical_disk::SegmentedBm25fIndex::load_from_disk(root, &fence) {
+                Ok(crate::lexical_disk::LexicalLoadOutcome::Hit(loaded))
+                    if loaded.total_docs() as usize == built.documents.len() =>
+                {
+                    loaded
                 }
-                updated
-            }
-            _ => {
-                let inputs: Vec<crate::lexical_disk::LexicalDocInput> = built
-                    .documents
-                    .iter()
-                    .map(crate::lexical_disk::LexicalDocInput::from_indexed)
-                    .collect();
-                let fresh = crate::lexical_disk::SegmentedBm25fIndex::build(&fence, &inputs);
-                if options.persist_lexical_index {
-                    // Best-effort persistence: read-only workspaces operate cleanly in-memory.
-                    let _ = fresh.save_to_workspace(self.workspace, &fence.scope);
+                Ok(crate::lexical_disk::LexicalLoadOutcome::StaleRevision {
+                    mut index, ..
+                }) => {
+                    let inputs: Vec<crate::lexical_disk::LexicalDocInput> = built
+                        .documents
+                        .iter()
+                        .map(crate::lexical_disk::LexicalDocInput::from_indexed)
+                        .collect();
+                    let current_ids: std::collections::BTreeSet<String> =
+                        inputs.iter().map(|d| d.doc_id.clone()).collect();
+                    let updated = if inputs.len() <= 64 {
+                        crate::lexical_disk::SegmentedBm25fIndex::build(&fence, &inputs)
+                    } else if index.apply_delta(&fence, &current_ids, &inputs).is_ok() {
+                        index
+                    } else {
+                        crate::lexical_disk::SegmentedBm25fIndex::build(&fence, &inputs)
+                    };
+                    if options.persist_lexical_index {
+                        let _ = updated.save_to_workspace(self.workspace, &fence.scope);
+                    }
+                    updated
                 }
-                fresh
-            }
-        };
+                _ => {
+                    let inputs: Vec<crate::lexical_disk::LexicalDocInput> = built
+                        .documents
+                        .iter()
+                        .map(crate::lexical_disk::LexicalDocInput::from_indexed)
+                        .collect();
+                    let fresh = crate::lexical_disk::SegmentedBm25fIndex::build(&fence, &inputs);
+                    if options.persist_lexical_index {
+                        // Best-effort persistence: read-only workspaces operate cleanly in-memory.
+                        let _ = fresh.save_to_workspace(self.workspace, &fence.scope);
+                    }
+                    fresh
+                }
+            };
         built.disk_lexical = Some(disk_index);
         Ok(built)
     }

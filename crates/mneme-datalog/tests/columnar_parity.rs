@@ -1214,7 +1214,7 @@ fn benchmark_135k_code_index_blast_radius_kill_gate() {
                 mneme_datalog::interner::Interner::CANONICAL_RULE_IDX,
                 mneme_datalog::EpistemicStatus::Accepted,
                 mneme_datalog::provenance_arena::PRIMARY_VAULT_SET_ID,
-                false,
+                mneme_datalog::provenance_arena::SupportCompleteness::Complete,
                 &[prem],
                 0,
             )
@@ -1226,7 +1226,7 @@ fn benchmark_135k_code_index_blast_radius_kill_gate() {
             .insert_new(
                 &[vid, sym_fn, lbl],
                 mneme_datalog::EpistemicStatus::Accepted,
-                true,
+                mneme_datalog::NodeOrigin::Canonical,
                 sid,
                 None,
             );
@@ -1254,7 +1254,7 @@ fn benchmark_135k_code_index_blast_radius_kill_gate() {
                 mneme_datalog::interner::Interner::CANONICAL_RULE_IDX,
                 mneme_datalog::EpistemicStatus::Accepted,
                 mneme_datalog::provenance_arena::PRIMARY_VAULT_SET_ID,
-                false,
+                mneme_datalog::provenance_arena::SupportCompleteness::Complete,
                 &[prem],
                 0,
             )
@@ -1266,7 +1266,7 @@ fn benchmark_135k_code_index_blast_radius_kill_gate() {
             .insert_new(
                 &[sym_calls, node_vids[caller], node_vids[callee]],
                 mneme_datalog::EpistemicStatus::Accepted,
-                true,
+                mneme_datalog::NodeOrigin::Canonical,
                 sid,
                 None,
             );
@@ -1291,7 +1291,7 @@ fn benchmark_135k_code_index_blast_radius_kill_gate() {
                 mneme_datalog::interner::Interner::CANONICAL_RULE_IDX,
                 mneme_datalog::EpistemicStatus::Accepted,
                 mneme_datalog::provenance_arena::PRIMARY_VAULT_SET_ID,
-                false,
+                mneme_datalog::provenance_arena::SupportCompleteness::Complete,
                 &[prem],
                 0,
             )
@@ -1303,7 +1303,7 @@ fn benchmark_135k_code_index_blast_radius_kill_gate() {
             .insert_new(
                 &[sym_imports, node_vids[from_mod], node_vids[to_mod]],
                 mneme_datalog::EpistemicStatus::Accepted,
-                true,
+                mneme_datalog::NodeOrigin::Canonical,
                 sid,
                 None,
             );
@@ -1326,7 +1326,7 @@ fn benchmark_135k_code_index_blast_radius_kill_gate() {
                     mneme_datalog::interner::Interner::CANONICAL_RULE_IDX,
                     mneme_datalog::EpistemicStatus::Accepted,
                     mneme_datalog::provenance_arena::PRIMARY_VAULT_SET_ID,
-                    false,
+                    mneme_datalog::provenance_arena::SupportCompleteness::Complete,
                     &[prem],
                     0,
                 )
@@ -1338,7 +1338,7 @@ fn benchmark_135k_code_index_blast_radius_kill_gate() {
                 .insert_new(
                     &[sym_imports, node_vids[u], node_vids[v]],
                     mneme_datalog::EpistemicStatus::Accepted,
-                    true,
+                    mneme_datalog::NodeOrigin::Canonical,
                     sid,
                     None,
                 );
@@ -1361,7 +1361,7 @@ fn benchmark_135k_code_index_blast_radius_kill_gate() {
                 mneme_datalog::interner::Interner::CANONICAL_RULE_IDX,
                 mneme_datalog::EpistemicStatus::Accepted,
                 mneme_datalog::provenance_arena::PRIMARY_VAULT_SET_ID,
-                false,
+                mneme_datalog::provenance_arena::SupportCompleteness::Complete,
                 &[prem],
                 0,
             )
@@ -1373,7 +1373,7 @@ fn benchmark_135k_code_index_blast_radius_kill_gate() {
             .insert_new(
                 &[sym_tests, node_vids[0], node_vids[i]],
                 mneme_datalog::EpistemicStatus::Accepted,
-                true,
+                mneme_datalog::NodeOrigin::Canonical,
                 sid,
                 None,
             );

@@ -151,6 +151,10 @@
               "--lib"
             ];
             MNEME_SCRYER_PROLOG = "${pkgs.scryer-prolog}/bin/scryer-prolog";
+            # reqwest's platform verifier refuses to build a client without a
+            # CA root store, even for the loopback S3 and Iroh test endpoints,
+            # and the build sandbox has no /etc/ssl.
+            SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
             checkPhase = ''
               cargo clippy --offline --locked --workspace --all-targets --all-features -- -D warnings
               cargo test --offline --locked --workspace --all-targets --all-features --no-fail-fast

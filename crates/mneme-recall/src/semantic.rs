@@ -14,7 +14,8 @@ const DEFAULT_NOMIC_BATCH_ITEMS: usize = 16;
 const MAX_SEMANTIC_BATCH_ITEMS: usize = 256;
 const MAX_SEMANTIC_QUERY_BYTES: usize = 4096;
 const MAX_SEMANTIC_DIMENSIONS: usize = crate::shards::MAX_SHARD_DIMENSIONS as usize;
-const MAX_SEMANTIC_RAW_FLOAT_VALUES: usize = MAX_SEMANTIC_CHUNKS.saturating_mul(MAX_SEMANTIC_DIMENSIONS);
+const MAX_SEMANTIC_RAW_FLOAT_VALUES: usize =
+    MAX_SEMANTIC_CHUNKS.saturating_mul(MAX_SEMANTIC_DIMENSIONS);
 const INPUT_TEMPLATE: &str = "mneme-openai-embeddings-input-v1:model,input[],encoding_format=float";
 const OUTPUT_SCHEMA: &str = "mneme-openai-embeddings-output-v1:model,data[index,embedding][]";
 const _: () = assert!(usize::BITS <= u64::BITS);
@@ -507,7 +508,8 @@ pub(crate) fn rank(context: RankContext<'_>) -> Result<ModeRun, crate::engine::A
     // Plan a bounded salient query window within the embedding profile's
     // `max_query_bytes` so long prompts (> 1024 / > 4096 bytes) succeed
     // deterministically in hybrid semantic recall.
-    let bounded_query_owned: Option<String> = if query_text.len() > semantic.settings.max_query_bytes
+    let bounded_query_owned: Option<String> = if query_text.len()
+        > semantic.settings.max_query_bytes
         && semantic.settings.max_query_bytes > 0
     {
         let planned = crate::budget::select_query_budget_with_stats(

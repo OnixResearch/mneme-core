@@ -47,14 +47,15 @@ impl KeyTreeStamp {
             Err(error) => return Err(FenceError::Io(error.to_string())),
         };
 
-        let mut hasher = mneme_core::hashing::StreamingHasher::new(mneme_core::HashAlgorithm::Blake3);
+        let mut hasher =
+            mneme_core::hashing::StreamingHasher::new(mneme_core::HashAlgorithm::Blake3);
         hasher.update(b"onixresearch.mneme.keytree-stamp.v1\0");
         hasher.update(&[u8::from(dir_present)]);
 
         let mut keyed_scope_count: usize = 0;
         for scope in scopes {
             let scope_text = scope.to_string();
-            update_len_prefixed(&mut hasher, scope_text.as_bytes());
+            update_len_prefixed(&mut hasher, scope_text.as_bytes())?;
             if !dir_present {
                 hasher.update(&[0u8]);
                 continue;
@@ -82,11 +83,13 @@ impl KeyTreeStamp {
     }
 
     /// Number of watched scopes covered by this stamp.
+    #[allow(unknown_lints, usize_in_public_api)] // std-shaped collection length
     pub fn scope_count(&self) -> usize {
         self.scope_count
     }
 
     /// Number of watched scopes that currently hold key-tree material on disk.
+    #[allow(unknown_lints, usize_in_public_api)] // counts a subset of the same scope collection
     pub fn keyed_scope_count(&self) -> usize {
         self.keyed_scope_count
     }
@@ -210,7 +213,10 @@ impl Fence {
         mneme_core::Value::record_named(
             "mneme-pinned-fence-v1",
             vec![
-                mneme_core::Value::string(format!("blake3:{}", self.workspace_head_digest.to_hex())),
+                mneme_core::Value::string(format!(
+                    "blake3:{}",
+                    self.workspace_head_digest.to_hex()
+                )),
                 mneme_core::Value::integer(self.head_sequence),
                 mneme_core::Value::integer(self.eligibility_generation),
                 mneme_core::Value::string(self.key_tree_stamp.as_str()),
@@ -264,13 +270,20 @@ fn hash_regular_file(
         }
         let slice = buffer.get(..read).unwrap_or(&[]);
         hasher.update(slice);
-        remaining = remaining.saturating_sub(u64::try_from(read).unwrap_or(u64::MAX));
+        let read_bytes = u64::try_from(read)
+            .map_err(|_| FenceError::Io("keytree read length exceeds u64".to_owned()))?;
+        remaining = remaining.saturating_sub(read_bytes);
     }
     Ok(true)
 }
 
-fn update_len_prefixed(hasher: &mut mneme_core::hashing::StreamingHasher, bytes: &[u8]) {
-    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+fn update_len_prefixed(
+    hasher: &mut mneme_core::hashing::StreamingHasher,
+    bytes: &[u8],
+) -> Result<(), FenceError> {
+    let len = u64::try_from(bytes.len())
+        .map_err(|_| FenceError::Io("keytree stamp field length exceeds u64".to_owned()))?;
     hasher.update(&len.to_be_bytes());
     hasher.update(bytes);
+    Ok(())
 }

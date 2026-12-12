@@ -5,6 +5,7 @@
 //! hash index, O(1) projected CSR adjacency indices for binary/filtered-ternary
 //! joins, and flat sorted columnar tries for Worst-Case Optimal Free Join.
 // Octet structural exception: domain-qualified names and macro-only imports are intentional
+#![allow(unknown_lints, usize_in_public_api)] // arities, row positions and trie depths index in-memory slices
 
 use crate::interner::{Interner, PredId, RecordIdIdx, ValueId};
 use crate::provenance_arena::{
@@ -939,7 +940,7 @@ impl ArityPartition {
         &mut self,
         tuple: &[ValueId],
         epistemic: crate::EpistemicStatus,
-        is_canonical: bool,
+        origin: crate::NodeOrigin,
         support_id: SupportId,
         extras: Option<RowExtras>,
     ) -> Option<RowId> {
@@ -948,7 +949,7 @@ impl ArityPartition {
         if epistemic.is_active() {
             flags |= ROW_FLAG_ACTIVE;
         }
-        if is_canonical {
+        if matches!(origin, crate::NodeOrigin::Canonical) {
             flags |= ROW_FLAG_CANONICAL;
         }
         if let Some(row_extras) = extras {
@@ -1653,7 +1654,7 @@ mod tests {
             Interner::CANONICAL_RULE_IDX,
             crate::EpistemicStatus::Accepted,
             PRIMARY_VAULT_SET_ID,
-            false,
+            crate::provenance_arena::SupportCompleteness::Complete,
             &[],
             0,
         ) {
@@ -1666,21 +1667,21 @@ mod tests {
             let _ = part.insert_new(
                 &[calls, b, a],
                 crate::EpistemicStatus::Accepted,
-                true,
+                crate::NodeOrigin::Canonical,
                 sid,
                 None,
             );
             let _ = part.insert_new(
                 &[calls, c, a],
                 crate::EpistemicStatus::Accepted,
-                true,
+                crate::NodeOrigin::Canonical,
                 sid,
                 None,
             );
             let _ = part.insert_new(
                 &[imports, c, b],
                 crate::EpistemicStatus::Accepted,
-                true,
+                crate::NodeOrigin::Canonical,
                 sid,
                 None,
             );

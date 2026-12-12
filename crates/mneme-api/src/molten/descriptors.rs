@@ -36,7 +36,11 @@ const DESCRIPTOR_CHECKS: [&str; 4] = [
 ];
 
 /// Canonical Preserves checks emitted on every port registry.
-const REGISTRY_CHECKS: [&str; 3] = ["keys-unique", "versions-exact", "silent-substitution-denied"];
+const REGISTRY_CHECKS: [&str; 3] = [
+    "keys-unique",
+    "versions-exact",
+    "silent-substitution-denied",
+];
 
 /// Explicit non-claims required on every Molten fabric port descriptor,
 /// matching `brittonr/aspen` (`origin/molten`) `FabricNonClaim::as_str`.
@@ -273,7 +277,10 @@ impl FabricPortDescriptor {
                 mneme_core::Value::string(FABRIC_PORT_DESCRIPTOR_SCHEMA),
                 field("port-id", mneme_core::Value::string(&normalized.port_id)),
                 field("version", mneme_core::Value::string(&normalized.version)),
-                field("class", mneme_core::Value::string(normalized.class.as_str())),
+                field(
+                    "class",
+                    mneme_core::Value::string(normalized.class.as_str()),
+                ),
                 field(
                     "operations",
                     strings_value(normalized.operation_classes.iter().map(String::as_str)),
@@ -303,7 +310,10 @@ impl FabricPortDescriptor {
                     "determinism",
                     mneme_core::Value::string(normalized.determinism.as_str()),
                 ),
-                field("replay", mneme_core::Value::string(normalized.replay.as_str())),
+                field(
+                    "replay",
+                    mneme_core::Value::string(normalized.replay.as_str()),
+                ),
                 field(
                     "implementation-profile",
                     mneme_core::Value::string(&normalized.implementation_profile),
@@ -378,7 +388,10 @@ impl MnemeFabricPortRegistry {
             "fabric-port-registry-v1",
             vec![
                 mneme_core::Value::string(FABRIC_PORT_REGISTRY_SCHEMA),
-                field("descriptor-refs", strings_value(descriptor_refs.into_iter())),
+                field(
+                    "descriptor-refs",
+                    strings_value(descriptor_refs.into_iter()),
+                ),
                 field("checks", strings_value(REGISTRY_CHECKS.into_iter())),
             ],
         );
@@ -592,7 +605,8 @@ fn build_port(
     determinism: DeterminismClass,
     replay: ReplayClass,
 ) -> FabricPortDescriptor {
-    let conformance_input = format!("onixresearch.mneme.fabric-port-conformance.v1:{port_id}:{MNEME_PORT_VERSION_V1}");
+    let conformance_input =
+        format!("onixresearch.mneme.fabric-port-conformance.v1:{port_id}:{MNEME_PORT_VERSION_V1}");
     let conformance_ref = blake3_ref(conformance_input.as_bytes());
     FabricPortDescriptor {
         schema: FABRIC_PORT_DESCRIPTOR_SCHEMA.to_owned(),
@@ -608,7 +622,10 @@ fn build_port(
         replay,
         implementation_profile: MNEME_NATIVE_EXTENSION_PROFILE.to_owned(),
         conformance_refs: vec![conformance_ref],
-        non_claims: REQUIRED_NON_CLAIMS.iter().map(|s| (*s).to_owned()).collect(),
+        non_claims: REQUIRED_NON_CLAIMS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
         enabled: true,
     }
 }
@@ -630,7 +647,10 @@ pub(crate) fn is_valid_blake3_ref(value: &str) -> bool {
     let Some(hex) = value.strip_prefix("blake3:") else {
         return false;
     };
-    hex.len() == 64 && hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn sort_dedup(values: &mut Vec<String>) {

@@ -1246,6 +1246,17 @@ pub struct MixedScopeConflict {
     pub existing: Vec<(mneme_core::ScopeId, usize)>,
 }
 
+/// Whether a commit may introduce a second scope class for an existing local
+/// scope name (for example `workspace:foo` alongside active `project:foo`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MixedScopeClassPolicy {
+    /// Commits may mix scope classes for one local name.
+    #[default]
+    Allow,
+    /// Such commits are refused fail-closed inside the commit transaction.
+    Reject,
+}
+
 /// Current workspace status.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspaceStatus {
@@ -1518,10 +1529,9 @@ pub struct Workspace {
     /// Verified map nodes staged by `plan_incremental` and promoted only after
     /// the commit transaction commits at the expected sequence and roots.
     pending_map_nodes: std::cell::RefCell<Option<PendingMapNodes>>,
-    /// Whether commits that introduce a second scope class for an existing local
-    /// scope name (for example `workspace:foo` alongside active `project:foo`)
-    /// are rejected fail-closed inside the commit transaction.
-    reject_mixed_scope_classes: bool,
+    /// Whether commits that introduce a second scope class for an existing
+    /// local scope name are allowed or rejected inside the commit transaction.
+    mixed_scope_class_policy: MixedScopeClassPolicy,
 }
 
 impl std::fmt::Debug for Workspace {
@@ -1928,26 +1938,26 @@ impl Workspace {
             trace: std::cell::Cell::new(reads::ReadTrace::default()),
             map_cache_data_version: std::cell::Cell::new(None),
             pending_map_nodes: std::cell::RefCell::new(None),
-            reject_mixed_scope_classes: false,
+            mixed_scope_class_policy: MixedScopeClassPolicy::Allow,
         })
     }
 
     /// Whether commits introducing a second scope class for an existing local
     /// scope name are rejected fail-closed by this handle.
-    pub fn rejects_mixed_scope_classes(&self) -> bool {
-        self.reject_mixed_scope_classes
+    pub const fn rejects_mixed_scope_classes(&self) -> bool {
+        matches!(self.mixed_scope_class_policy, MixedScopeClassPolicy::Reject)
     }
 
     /// Configure whether commits introducing a second scope class for an
-    /// existing local scope name are rejected fail-closed.
-    pub fn set_reject_mixed_scope_classes(&mut self, reject: bool) {
-        self.reject_mixed_scope_classes = reject;
+    /// existing local scope name are allowed or rejected fail-closed.
+    pub fn set_mixed_scope_class_policy(&mut self, policy: MixedScopeClassPolicy) {
+        self.mixed_scope_class_policy = policy;
     }
 
-    /// Return this workspace handle configured to reject or allow mixed scope
+    /// Return this workspace handle configured to allow or reject mixed scope
     /// classes for the same local scope name.
-    pub fn with_reject_mixed_scope_classes(mut self, reject: bool) -> Self {
-        self.reject_mixed_scope_classes = reject;
+    pub fn with_mixed_scope_class_policy(mut self, policy: MixedScopeClassPolicy) -> Self {
+        self.mixed_scope_class_policy = policy;
         self
     }
 
@@ -2109,7 +2119,7 @@ impl Workspace {
             trace: std::cell::Cell::new(reads::ReadTrace::default()),
             map_cache_data_version: std::cell::Cell::new(None),
             pending_map_nodes: std::cell::RefCell::new(None),
-            reject_mixed_scope_classes: false,
+            mixed_scope_class_policy: MixedScopeClassPolicy::Allow,
         })
     }
 

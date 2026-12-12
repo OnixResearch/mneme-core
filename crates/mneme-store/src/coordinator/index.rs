@@ -1940,7 +1940,7 @@ mod tests {
         assert_eq!(conflict.local, "onix-engineering");
         assert_eq!(conflict.existing, vec![(proj_scope.clone(), 1)]);
 
-        workspace.set_reject_mixed_scope_classes(true);
+        workspace.set_mixed_scope_class_policy(crate::MixedScopeClassPolicy::Reject);
         let base = workspace.current_revision().expect("base");
         let err = workspace
             .commit(crate::CommitCommand {
@@ -1960,7 +1960,7 @@ mod tests {
         );
 
         // Opting out allows the commit explicitly.
-        workspace.set_reject_mixed_scope_classes(false);
+        workspace.set_mixed_scope_class_policy(crate::MixedScopeClassPolicy::Allow);
         let base = workspace.current_revision().expect("base");
         workspace
             .commit(crate::CommitCommand {

@@ -323,11 +323,13 @@ impl DataspaceHub {
     }
 
     /// Current active assertion count.
+    #[allow(unknown_lints, usize_in_public_api)] // std-shaped collection length
     pub fn active_count(&self) -> usize {
         self.active.len()
     }
 
     /// Active subscriber count.
+    #[allow(unknown_lints, usize_in_public_api)] // std-shaped collection length
     pub fn subscriber_count(&self) -> usize {
         self.subscriptions.len()
     }

@@ -107,7 +107,9 @@ fn canonical_descriptors_encode_all_five_ports_deterministically() {
         let decoded = mneme_core::binary::decode_canonical(&resolved.canonical_bytes)
             .expect("canonical preserves decode");
         assert_eq!(decoded, resolved.value);
-        let record = decoded.as_record().expect("descriptor is a Preserves record");
+        let record = decoded
+            .as_record()
+            .expect("descriptor is a Preserves record");
         assert_eq!(
             record.label().as_symbol().map(|sym| sym.as_str()),
             Some("fabric-port-descriptor-v1")
@@ -178,13 +180,17 @@ fn ucan_authorization_fails_closed_before_store_access() {
     // Not-yet-valid grant refused.
     assert!(matches!(
         ext.authorize_and_fence(&grant, &req, 9, Some(1000)),
-        Err(ExtensionError::Authority(AuthorityError::NotYetValid { .. }))
+        Err(ExtensionError::Authority(
+            AuthorityError::NotYetValid { .. }
+        ))
     ));
 
     // Wrong SO_PEERCRED UID refused.
     assert!(matches!(
         ext.authorize_and_fence(&grant, &req, 50, Some(1001)),
-        Err(ExtensionError::Authority(AuthorityError::UidMismatch { .. }))
+        Err(ExtensionError::Authority(
+            AuthorityError::UidMismatch { .. }
+        ))
     ));
 
     // Over-scoped request refused.
@@ -271,7 +277,9 @@ fn ucan_authorization_fails_closed_before_store_access() {
         .authorize_and_fence(&working_grant, &working_req, 50, None)
         .expect("working scope policy admitted");
     assert_eq!(
-        working_auth.scope_policies.policy_for(&scope("agent:scratch")),
+        working_auth
+            .scope_policies
+            .policy_for(&scope("agent:scratch")),
         working_policy
     );
 
@@ -443,8 +451,10 @@ fn sam_dataspace_projections_are_ucan_scoped_and_retract_on_revocation() {
     let revoked_events = ext.revoke_grant(&grant.grant_ref);
     let sub_retractions = revoked_events.get("sub-alpha").expect("retractions");
     assert_eq!(sub_retractions.len(), 3);
-    assert!(sub_retractions
-        .iter()
-        .all(|ev| matches!(ev, DataspaceEvent::Retracted { .. })));
+    assert!(
+        sub_retractions
+            .iter()
+            .all(|ev| matches!(ev, DataspaceEvent::Retracted { .. }))
+    );
     assert_eq!(ext.dataspace().subscriber_count(), 0);
 }

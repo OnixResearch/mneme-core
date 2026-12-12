@@ -1085,7 +1085,9 @@ impl super::Workspace {
         if let Some(guard) = merge_guard {
             verify_branch_merge_guard(&self.root, &transaction, guard, generation_now)?;
         }
-        if self.reject_mixed_scope_classes && !prepared.new_records.is_empty() {
+        if self.mixed_scope_class_policy == super::MixedScopeClassPolicy::Reject
+            && !prepared.new_records.is_empty()
+        {
             let mut checked_scopes = std::collections::BTreeSet::new();
             checked_scopes.insert(command.scope.clone());
             for record in &prepared.new_records {

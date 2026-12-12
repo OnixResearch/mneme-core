@@ -10,7 +10,7 @@
     "profile_hash": "b3:c2dde83cf9d9a07e31e137df6db33ed749739d41f8079a9c37a0fbfe40855576",
     "config_hash": "b3:4fcf56f78265e5e468520293d94da306281cb534c2d708c9d0bd710e7770eb84"
   },
-  "baseline_hash": "b3:0983c50ce9099fb72a50d9f26af9039039153292b373b6984067d4b243e78b78",
+  "baseline_hash": "b3:858d4b41b76857706ee3f234a25f91ebf7f2959b2fd2d47f0443953365b4618a",
   "findings": [
     {
       "stable_id": "b3:0180858cc4e2017d",
@@ -189,7 +189,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-doc/src/images.rs",
-      "line": 539,
+      "line": 524,
       "column": 9,
       "message": "foreign enum `image::ImageFormat` uses a `_` catch-all arm; handle new variants explicitly or document the fallback",
       "crate_name": "mneme_doc"
@@ -351,6 +351,19 @@
       "crate_name": "mneme_doc"
     },
     {
+      "stable_id": "b3:34022291d6082da3",
+      "semantic_id": "b3:34022291d6082da3",
+      "identity_status": "computed",
+      "lint": "ignored_result",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-doc/src/lib.rs",
+      "line": 824,
+      "column": 9,
+      "message": "`Result` value silently discarded with `let _ = ...`",
+      "crate_name": "mneme_doc"
+    },
+    {
       "stable_id": "b3:358f9d91b0684709",
       "semantic_id": "b3:358f9d91b0684709",
       "identity_status": "computed",
@@ -362,19 +375,6 @@
       "column": 1,
       "message": "`#[allow(...)]` without justification comment",
       "crate_name": "documents"
-    },
-    {
-      "stable_id": "b3:36776a208622e14e",
-      "semantic_id": "b3:36776a208622e14e",
-      "identity_status": "computed",
-      "lint": "type_accumulation",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "crates/mneme-doc/src/lib.rs",
-      "line": 1,
-      "column": 1,
-      "message": "module exposes 44 public items (limit: 12) — split unrelated public surface into focused modules",
-      "crate_name": "mneme_doc"
     },
     {
       "stable_id": "b3:3f3f1ff92cac2881",
@@ -426,6 +426,19 @@
       "line": 123,
       "column": 21,
       "message": "unprotected unsigned addition may overflow",
+      "crate_name": "mneme_doc"
+    },
+    {
+      "stable_id": "b3:44ea73d4fdf7dd94",
+      "semantic_id": "b3:44ea73d4fdf7dd94",
+      "identity_status": "computed",
+      "lint": "explicit_defaults",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-doc/src/lib.rs",
+      "line": 449,
+      "column": 48,
+      "message": "implicit default on external type — construct with explicit values",
       "crate_name": "mneme_doc"
     },
     {
@@ -504,6 +517,32 @@
       "line": 1407,
       "column": 41,
       "message": "unprotected unsigned addition may overflow",
+      "crate_name": "mneme_doc"
+    },
+    {
+      "stable_id": "b3:55fa6ac5700e1686",
+      "semantic_id": "b3:55fa6ac5700e1686",
+      "identity_status": "computed",
+      "lint": "explicit_defaults",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-doc/src/lib.rs",
+      "line": 2944,
+      "column": 44,
+      "message": "implicit default on external type — construct with explicit values",
+      "crate_name": "mneme_doc"
+    },
+    {
+      "stable_id": "b3:580b8fd3f440cde3",
+      "semantic_id": "b3:580b8fd3f440cde3",
+      "identity_status": "computed",
+      "lint": "type_accumulation",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-doc/src/lib.rs",
+      "line": 1,
+      "column": 1,
+      "message": "module exposes 45 public items (limit: 12) — split unrelated public surface into focused modules",
       "crate_name": "mneme_doc"
     },
     {
@@ -657,7 +696,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-doc/src/lib.rs",
-      "line": 3850,
+      "line": 4521,
       "column": 18,
       "message": "unprotected unsigned subtraction may overflow",
       "crate_name": "mneme_doc"
@@ -670,7 +709,7 @@
       "group": "tigerstyle::performance",
       "severity": "warning",
       "file": "crates/mneme-doc/src/lib.rs",
-      "line": 991,
+      "line": 1547,
       "column": 49,
       "message": "String allocation constructor runs inside a loop",
       "crate_name": "mneme_doc"
@@ -715,6 +754,19 @@
       "crate_name": "mneme_doc"
     },
     {
+      "stable_id": "b3:798e4c58f008ee94",
+      "semantic_id": "b3:798e4c58f008ee94",
+      "identity_status": "computed",
+      "lint": "ignored_result",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-doc/src/lib.rs",
+      "line": 811,
+      "column": 9,
+      "message": "`Result` value silently discarded with `let _ = ...`",
+      "crate_name": "mneme_doc"
+    },
+    {
       "stable_id": "b3:7bab763a19e21ba3",
       "semantic_id": "b3:7bab763a19e21ba3",
       "identity_status": "computed",
@@ -722,7 +774,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-doc/src/images.rs",
-      "line": 555,
+      "line": 540,
       "column": 8,
       "message": "condition has 4 boolean operators",
       "crate_name": "mneme_doc"
@@ -739,6 +791,19 @@
       "column": 1,
       "message": "module exposes 15 public items (limit: 12) — split unrelated public surface into focused modules",
       "crate_name": "mneme_doc"
+    },
+    {
+      "stable_id": "b3:7cb3c962643e0135",
+      "semantic_id": "b3:7cb3c962643e0135",
+      "identity_status": "computed",
+      "lint": "function_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-doc/tests/documents.rs",
+      "line": 3790,
+      "column": 55,
+      "message": "function `measure_tier` is 113 lines (limit: 70)",
+      "crate_name": "documents"
     },
     {
       "stable_id": "b3:7da255f9a539a208",
@@ -767,6 +832,19 @@
       "crate_name": "mneme_doc"
     },
     {
+      "stable_id": "b3:8046a74b7b5512cc",
+      "semantic_id": "b3:8046a74b7b5512cc",
+      "identity_status": "computed",
+      "lint": "function_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-doc/src/lib.rs",
+      "line": 4171,
+      "column": 30,
+      "message": "function `render_preview_artifact` is 82 lines (limit: 70)",
+      "crate_name": "mneme_doc"
+    },
+    {
       "stable_id": "b3:82d6e51ede3a023a",
       "semantic_id": "b3:82d6e51ede3a023a",
       "identity_status": "computed",
@@ -774,7 +852,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-doc/src/lib.rs",
-      "line": 938,
+      "line": 1494,
       "column": 13,
       "message": "foreign enum `mneme_core::Reference` uses a `_` catch-all arm; handle new variants explicitly or document the fallback",
       "crate_name": "mneme_doc"
@@ -858,6 +936,19 @@
       "crate_name": "mneme_doc"
     },
     {
+      "stable_id": "b3:95c96b05cc469c48",
+      "semantic_id": "b3:95c96b05cc469c48",
+      "identity_status": "computed",
+      "lint": "unchecked_division",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-doc/tests/scaleprofile.rs",
+      "line": 286,
+      "column": 44,
+      "message": "division by `expression` without zero check",
+      "crate_name": "scaleprofile"
+    },
+    {
       "stable_id": "b3:974cd9c4552654e2",
       "semantic_id": "b3:974cd9c4552654e2",
       "identity_status": "computed",
@@ -865,10 +956,36 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-doc/src/lib.rs",
-      "line": 714,
+      "line": 719,
       "column": 13,
       "message": "foreign enum `mneme_memory::SourceStatus` uses a `_` catch-all arm; handle new variants explicitly or document the fallback",
       "crate_name": "mneme_doc"
+    },
+    {
+      "stable_id": "b3:99e6659d176f8418",
+      "semantic_id": "b3:99e6659d176f8418",
+      "identity_status": "computed",
+      "lint": "compound_condition",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-doc/src/lib.rs",
+      "line": 997,
+      "column": 20,
+      "message": "condition has 3 boolean operators",
+      "crate_name": "mneme_doc"
+    },
+    {
+      "stable_id": "b3:9db62fba4a07c23d",
+      "semantic_id": "b3:9db62fba4a07c23d",
+      "identity_status": "computed",
+      "lint": "unchecked_division",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-doc/tests/scaleprofile.rs",
+      "line": 173,
+      "column": 18,
+      "message": "division by `expression` without zero check",
+      "crate_name": "scaleprofile"
     },
     {
       "stable_id": "b3:9f30a661a7303634",
@@ -878,7 +995,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-doc/src/images.rs",
-      "line": 499,
+      "line": 484,
       "column": 31,
       "message": "unprotected unsigned subtraction may overflow",
       "crate_name": "mneme_doc"
@@ -917,7 +1034,7 @@
       "group": "tigerstyle::performance",
       "severity": "warning",
       "file": "crates/mneme-doc/src/lib.rs",
-      "line": 1006,
+      "line": 1562,
       "column": 13,
       "message": "String allocation constructor runs inside a loop",
       "crate_name": "mneme_doc"
@@ -1001,6 +1118,19 @@
       "crate_name": "mneme_doc"
     },
     {
+      "stable_id": "b3:b7e9dbf8f712b13b",
+      "semantic_id": "b3:b7e9dbf8f712b13b",
+      "identity_status": "computed",
+      "lint": "bool_naming",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-doc/tests/scaleprofile.rs",
+      "line": 257,
+      "column": 17,
+      "message": "boolean binding `seen_clock` should have a predicate prefix",
+      "crate_name": "scaleprofile"
+    },
+    {
       "stable_id": "b3:bfe35db6c1405e38",
       "semantic_id": "b3:bfe35db6c1405e38",
       "identity_status": "computed",
@@ -1053,6 +1183,19 @@
       "crate_name": "mneme_doc"
     },
     {
+      "stable_id": "b3:c872c3f3bbe58c80",
+      "semantic_id": "b3:c872c3f3bbe58c80",
+      "identity_status": "computed",
+      "lint": "nested_conditionals",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-doc/src/lib.rs",
+      "line": 930,
+      "column": 21,
+      "message": "conditional nesting is 4 levels deep (limit: 3)",
+      "crate_name": "mneme_doc"
+    },
+    {
       "stable_id": "b3:ca42acfbc75341cf",
       "semantic_id": "b3:ca42acfbc75341cf",
       "identity_status": "computed",
@@ -1089,6 +1232,32 @@
       "line": 995,
       "column": 44,
       "message": "String allocation constructor runs inside a loop",
+      "crate_name": "mneme_doc"
+    },
+    {
+      "stable_id": "b3:cf637c01861cc5d5",
+      "semantic_id": "b3:cf637c01861cc5d5",
+      "identity_status": "computed",
+      "lint": "nested_conditionals",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-doc/src/lib.rs",
+      "line": 892,
+      "column": 21,
+      "message": "conditional nesting is 4 levels deep (limit: 3)",
+      "crate_name": "mneme_doc"
+    },
+    {
+      "stable_id": "b3:d0bd494628372d2e",
+      "semantic_id": "b3:d0bd494628372d2e",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-doc/src/lib.rs",
+      "line": 4697,
+      "column": 5,
+      "message": "item name `import_replays_identical_content_committed_with_legacy_sha256_fingerprint` repeats `legacy` from ancestor path segment `legacy_idempotency_tests`",
       "crate_name": "mneme_doc"
     },
     {
@@ -1144,6 +1313,19 @@
       "crate_name": "mneme_doc"
     },
     {
+      "stable_id": "b3:da5d546a7ee38266",
+      "semantic_id": "b3:da5d546a7ee38266",
+      "identity_status": "computed",
+      "lint": "foreign_enum_catch_all",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-doc/src/lib.rs",
+      "line": 1140,
+      "column": 17,
+      "message": "foreign enum `mneme_memory::SourceAvailability` uses a `_` catch-all arm; handle new variants explicitly or document the fallback",
+      "crate_name": "mneme_doc"
+    },
+    {
       "stable_id": "b3:da60f7d9f9bd11c3",
       "semantic_id": "b3:da60f7d9f9bd11c3",
       "identity_status": "computed",
@@ -1157,6 +1339,19 @@
       "crate_name": "mneme_doc"
     },
     {
+      "stable_id": "b3:dceb6c96fa99c8ae",
+      "semantic_id": "b3:dceb6c96fa99c8ae",
+      "identity_status": "computed",
+      "lint": "compound_condition",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-doc/src/lib.rs",
+      "line": 1022,
+      "column": 20,
+      "message": "condition has 3 boolean operators",
+      "crate_name": "mneme_doc"
+    },
+    {
       "stable_id": "b3:e05921c520547810",
       "semantic_id": "b3:e05921c520547810",
       "identity_status": "computed",
@@ -1164,10 +1359,23 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-doc/src/lib.rs",
-      "line": 1385,
+      "line": 1929,
       "column": 46,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "mneme_doc"
+    },
+    {
+      "stable_id": "b3:e30e8ba75a55dfc3",
+      "semantic_id": "b3:e30e8ba75a55dfc3",
+      "identity_status": "computed",
+      "lint": "unjustified_allow",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-doc/tests/scaleprofile.rs",
+      "line": 15,
+      "column": 1,
+      "message": "`#[allow(...)]` without justification comment",
+      "crate_name": "scaleprofile"
     },
     {
       "stable_id": "b3:e419d9e9ebf391a5",
@@ -1177,7 +1385,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-doc/src/lib.rs",
-      "line": 3758,
+      "line": 4429,
       "column": 17,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "mneme_doc"
@@ -1209,17 +1417,17 @@
       "crate_name": "mneme_doc"
     },
     {
-      "stable_id": "b3:ef8dc21dad344755",
-      "semantic_id": "b3:ef8dc21dad344755",
+      "stable_id": "b3:ef1540ccd1bc231c",
+      "semantic_id": "b3:ef1540ccd1bc231c",
       "identity_status": "computed",
-      "lint": "function_length",
-      "group": "tigerstyle::structure",
+      "lint": "unchecked_division",
+      "group": "tigerstyle::safety",
       "severity": "warning",
-      "file": "crates/mneme-doc/src/lib.rs",
-      "line": 3497,
-      "column": 30,
-      "message": "function `render_preview_artifact` is 85 lines (limit: 70)",
-      "crate_name": "mneme_doc"
+      "file": "crates/mneme-doc/tests/scaleprofile.rs",
+      "line": 174,
+      "column": 52,
+      "message": "division by `note_count` without zero check",
+      "crate_name": "scaleprofile"
     },
     {
       "stable_id": "b3:f39e706986d483bb",

@@ -1227,8 +1227,13 @@ fn parse_scope_text_at(
             "unknown scope class",
         )
     })?;
-    mneme_core::ScopeId::new(class, local)
-        .map_err(|message| crate::error::ApiError::invalid_envelope(path.clone(), mneme_core::ErrorCode::InvalidScope, message))
+    mneme_core::ScopeId::new(class, local).map_err(|message| {
+        crate::error::ApiError::invalid_envelope(
+            path.clone(),
+            mneme_core::ErrorCode::InvalidScope,
+            message,
+        )
+    })
 }
 
 fn structured_path() -> mneme_core::Path {

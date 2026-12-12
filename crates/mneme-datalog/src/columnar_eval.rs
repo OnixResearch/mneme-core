@@ -522,7 +522,7 @@ fn insert_magic_seed(
         Interner::CANONICAL_RULE_IDX,
         crate::EpistemicStatus::Accepted,
         PRIMARY_VAULT_SET_ID,
-        false,
+        crate::provenance_arena::SupportCompleteness::Complete,
         &[],
         0,
     ) else {
@@ -532,7 +532,13 @@ fn insert_magic_seed(
     if let Some(rel) = eval.db.relation_mut(pred_id) {
         let part = rel.partition_mut(ids.len());
         if part.lookup(&ids).is_none() {
-            let _ = part.insert_new(&ids, crate::EpistemicStatus::Accepted, false, sid, None);
+            let _ = part.insert_new(
+                &ids,
+                crate::EpistemicStatus::Accepted,
+                crate::NodeOrigin::Derived,
+                sid,
+                None,
+            );
         }
     }
     true
@@ -825,7 +831,13 @@ fn insert_canonical_columnar(
             eval.budget.stop(crate::ExecutionStatus::Partial);
             return;
         };
-        CompactPremise::extra(kind_pred_id, extra_idx, meta.epistemic, false, true)
+        CompactPremise::extra(
+            kind_pred_id,
+            extra_idx,
+            meta.epistemic,
+            crate::provenance_arena::PremisePresence::Present,
+            crate::NodeOrigin::Canonical,
+        )
     };
 
     let validity_id = eval.db.provenance.intern_validity(meta.validity.clone());
@@ -855,7 +867,7 @@ fn insert_canonical_columnar(
             Interner::CANONICAL_RULE_IDX,
             meta.epistemic,
             ctx.vault_set_id,
-            false,
+            crate::provenance_arena::SupportCompleteness::Complete,
             &[premise],
             extras_id,
         ) else {
@@ -871,7 +883,13 @@ fn insert_canonical_columnar(
         };
         if let Some(rel) = eval.db.relation_mut(pred_id) {
             let part = rel.partition_mut(terms.len());
-            let _ = part.insert_new(terms, meta.epistemic, true, support_id, Some(row_extras));
+            let _ = part.insert_new(
+                terms,
+                meta.epistemic,
+                crate::NodeOrigin::Canonical,
+                support_id,
+                Some(row_extras),
+            );
         }
     } else {
         let _ = merge_existing_columnar(
@@ -2246,7 +2264,7 @@ fn run_ultra_fast_binary_reachability(
                         rule_idx,
                         combined_epistemic,
                         PRIMARY_VAULT_SET_ID,
-                        false,
+                        crate::provenance_arena::SupportCompleteness::Complete,
                         &premises,
                         0,
                     ) else {
@@ -3319,8 +3337,8 @@ fn build_binding_premises(
                 pos.pred_id,
                 extra_idx,
                 p_ep,
-                false,
-                false,
+                crate::provenance_arena::PremisePresence::Present,
+                crate::NodeOrigin::Derived,
             ));
         } else {
             premises.push(CompactPremise::positive_row(pos.pred_id, prow.0, p_ep));
@@ -3367,8 +3385,8 @@ fn build_binding_premises(
             neg.pred_id,
             extra_idx,
             neg_ep,
-            true,
-            false,
+            crate::provenance_arena::PremisePresence::Absent,
+            crate::NodeOrigin::Derived,
         ));
     }
 
@@ -3443,7 +3461,7 @@ fn materialize_binding(
             rule.rule_idx,
             crate::EpistemicStatus::Accepted,
             PRIMARY_VAULT_SET_ID,
-            false,
+            crate::provenance_arena::SupportCompleteness::Complete,
             &[],
             0,
         ) else {
@@ -3454,7 +3472,7 @@ fn materialize_binding(
             r.partition_mut(head_terms.len()).insert_new(
                 &head_terms,
                 crate::EpistemicStatus::Accepted,
-                false,
+                crate::NodeOrigin::Derived,
                 sid,
                 None,
             )
@@ -3543,7 +3561,7 @@ fn insert_or_merge_derived(
             input.rule_idx,
             input.epistemic,
             input.vault_set_id,
-            input.support_truncated,
+            crate::provenance_arena::SupportCompleteness::of_truncation(input.support_truncated),
             input.premises,
             input.support_extras_id,
         ) else {
@@ -3563,8 +3581,13 @@ fn insert_or_merge_derived(
             local_roots: input.local_roots.to_vec(),
         });
         let Some(new_row) = eval.db.relation_mut(pred_id).and_then(|r| {
-            r.partition_mut(arity)
-                .insert_new(terms, input.epistemic, false, sid, row_extras)
+            r.partition_mut(arity).insert_new(
+                terms,
+                input.epistemic,
+                crate::NodeOrigin::Derived,
+                sid,
+                row_extras,
+            )
         }) else {
             eval.budget.stop(crate::ExecutionStatus::Partial);
             return false;
@@ -3680,7 +3703,7 @@ fn merge_existing_columnar(
             sid,
             incoming.premises,
             incoming.epistemic,
-            incoming.support_truncated,
+            crate::provenance_arena::SupportCompleteness::of_truncation(incoming.support_truncated),
         );
         should_merge_vaults = true;
     } else if existing_sids.len() >= incoming.max_supports {
@@ -3690,7 +3713,7 @@ fn merge_existing_columnar(
         incoming.rule_idx,
         incoming.epistemic,
         incoming.vault_set_id,
-        incoming.support_truncated,
+        crate::provenance_arena::SupportCompleteness::of_truncation(incoming.support_truncated),
         incoming.premises,
         incoming.support_extras_id,
     ) {
@@ -4005,8 +4028,16 @@ fn assemble_wfs_databases(under: &mut ColumnarDatabase, over: &ColumnarDatabase)
                                 p_pred,
                                 ex,
                                 p.epistemic,
-                                p.absent,
-                                p.canonical.is_some() && p.terms.is_empty(),
+                                if p.absent {
+                                    crate::provenance_arena::PremisePresence::Absent
+                                } else {
+                                    crate::provenance_arena::PremisePresence::Present
+                                },
+                                if p.canonical.is_some() && p.terms.is_empty() {
+                                    crate::NodeOrigin::Canonical
+                                } else {
+                                    crate::NodeOrigin::Derived
+                                },
                             ));
                         }
                     }
@@ -4014,7 +4045,7 @@ fn assemble_wfs_databases(under: &mut ColumnarDatabase, over: &ColumnarDatabase)
                         rule_idx,
                         sup_ep,
                         vsid,
-                        sup.truncated,
+                        crate::provenance_arena::SupportCompleteness::of_truncation(sup.truncated),
                         &prems,
                         0,
                     ) {
@@ -4045,9 +4076,13 @@ fn assemble_wfs_databases(under: &mut ColumnarDatabase, over: &ColumnarDatabase)
                         });
                     if let Some(rel) = under.relation_mut(target_pred) {
                         let part = rel.partition_mut(arity);
-                        if let Some(new_row) =
-                            part.insert_new(&mapped_ids, attenuated_ep, false, fsid, row_extras)
-                        {
+                        if let Some(new_row) = part.insert_new(
+                            &mapped_ids,
+                            attenuated_ep,
+                            crate::NodeOrigin::Derived,
+                            fsid,
+                            row_extras,
+                        ) {
                             for sid in extra_sids {
                                 part.push_extra_support(new_row, sid);
                             }

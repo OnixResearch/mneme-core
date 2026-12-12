@@ -54,6 +54,36 @@ pub const PREMISE_FLAG_HAS_EXTRA: u8 = 1 << 2;
 pub const SUPPORT_FLAG_TRUNCATED: u8 = 1 << 0;
 pub const SUPPORT_FLAG_HAS_EXTRA: u8 = 1 << 1;
 
+/// Whether a premise names a fact that held or, for a negated literal, a fact
+/// that was absent when the support was derived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PremisePresence {
+    /// The premise fact held.
+    Present,
+    /// The premise is a negated literal whose fact was absent.
+    Absent,
+}
+
+/// Whether a support recorded every premise or was cut short by a provenance limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SupportCompleteness {
+    /// Every premise was recorded.
+    Complete,
+    /// A provenance limit truncated the premise list.
+    Truncated,
+}
+
+impl SupportCompleteness {
+    /// The completeness recorded by an evaluator's `truncated` flag.
+    pub(crate) const fn of_truncation(truncated: bool) -> Self {
+        if truncated {
+            SupportCompleteness::Truncated
+        } else {
+            SupportCompleteness::Complete
+        }
+    }
+}
+
 /// One 8-byte compact premise entry stored in [`ProvenanceArena::premises`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompactPremise {
@@ -104,14 +134,14 @@ impl CompactPremise {
         pred_id: PredId,
         extra_idx: u32,
         epistemic: crate::EpistemicStatus,
-        absent: bool,
-        is_canonical_leaf: bool,
+        presence: PremisePresence,
+        origin: crate::NodeOrigin,
     ) -> Self {
         let mut flags = PREMISE_FLAG_HAS_EXTRA;
-        if absent {
+        if matches!(presence, PremisePresence::Absent) {
             flags |= PREMISE_FLAG_ABSENT;
         }
-        if is_canonical_leaf {
+        if matches!(origin, crate::NodeOrigin::Canonical) {
             flags |= PREMISE_FLAG_CANONICAL_LEAF;
         }
         Self {
@@ -389,7 +419,7 @@ impl ProvenanceArena {
         rule_idx: RuleIdx,
         epistemic: crate::EpistemicStatus,
         vault_set_id: u16,
-        truncated: bool,
+        completeness: SupportCompleteness,
         premises: &[CompactPremise],
         extras_id: u32,
     ) -> Option<SupportId> {
@@ -401,7 +431,7 @@ impl ProvenanceArena {
         }
         self.premises.extend_from_slice(premises);
         let mut flags = 0_u8;
-        if truncated {
+        if matches!(completeness, SupportCompleteness::Truncated) {
             flags |= SUPPORT_FLAG_TRUNCATED;
         }
         if extras_id != 0 {
@@ -521,7 +551,7 @@ impl ProvenanceArena {
         existing_id: SupportId,
         incoming_premises: &[CompactPremise],
         incoming_epistemic: crate::EpistemicStatus,
-        incoming_truncated: bool,
+        incoming_completeness: SupportCompleteness,
     ) {
         let Some(support) = self.supports.get_mut(existing_id.0 as usize) else {
             return;
@@ -544,7 +574,7 @@ impl ProvenanceArena {
             combined_epistemic
         };
         support.epistemic = epistemic_to_u8(final_epistemic);
-        if incoming_truncated {
+        if matches!(incoming_completeness, SupportCompleteness::Truncated) {
             support.flags |= SUPPORT_FLAG_TRUNCATED;
         }
     }
@@ -573,7 +603,7 @@ mod tests {
             RuleIdx(1),
             crate::EpistemicStatus::Proposed,
             PRIMARY_VAULT_SET_ID,
-            false,
+            crate::provenance_arena::SupportCompleteness::Complete,
             &[p0, p1],
             0,
         );

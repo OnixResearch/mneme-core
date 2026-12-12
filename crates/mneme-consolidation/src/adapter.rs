@@ -1788,13 +1788,14 @@ fn assertion_draft(
             extractor.prompt_digest.as_str(),
         )
     });
-    let producer_owned: Option<String> = match (request.extractor.as_ref(), model_provenance.as_ref()) {
-        (Some(extractor), Some(provenance)) => Some(crate::schema_v1::extractor_producer_id(
-            extractor_model_digest(extractor),
-            &provenance.grammar_digest,
-        )),
-        _ => None,
-    };
+    let producer_owned: Option<String> =
+        match (request.extractor.as_ref(), model_provenance.as_ref()) {
+            (Some(extractor), Some(provenance)) => Some(crate::schema_v1::extractor_producer_id(
+                extractor_model_digest(extractor),
+                &provenance.grammar_digest,
+            )),
+            _ => None,
+        };
     let asserted_by = producer_owned.as_deref().unwrap_or(request.actor.as_str());
     let mut draft = mneme_memory::build_proposed_assertion(
         identities.assertion.record_id,

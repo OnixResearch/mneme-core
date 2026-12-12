@@ -10,7 +10,7 @@
     "profile_hash": "b3:a6bcf2f3a7565ef4016fdfeb8d758f5806d6678a3206b8357f46404eafe3df41",
     "config_hash": "b3:fb92952d4b5deb1436fb2332f5ffd83e1bc34aa0e1376dbe17a874fa755d9102"
   },
-  "baseline_hash": "b3:293894f75e70a4ed5a48934d77e5ad1e8d47cb4936f28b34c4f1e338c5c7a9ef",
+  "baseline_hash": "b3:aef660c1e962dd8e57c8f572c71d705ca7513b0022aa3bd629ce9ae8856802d6",
   "findings": [
     {
       "stable_id": "b3:039e2a51f9321a27",
@@ -50,6 +50,45 @@
       "column": 13,
       "message": "boolean binding `found` should have a predicate prefix",
       "crate_name": "mneme_kernel"
+    },
+    {
+      "stable_id": "b3:093fe819f3cd9885",
+      "semantic_id": "b3:093fe819f3cd9885",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-kernel/src/scopepolicy.rs",
+      "line": 27,
+      "column": 1,
+      "message": "item name `AdmissionPolicy` repeats `policy` from ancestor path segment `scope_policy`",
+      "crate_name": "mneme_kernel"
+    },
+    {
+      "stable_id": "b3:0ad3bf57d6841dfd",
+      "semantic_id": "b3:0ad3bf57d6841dfd",
+      "identity_status": "computed",
+      "lint": "fragile_exhaustive_enum_match",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-kernel/src/scopepolicy.rs",
+      "line": 98,
+      "column": 34,
+      "message": "same-crate enum `scope_policy::AdmissionPolicy` is matched exhaustively without a fallback; adding a variant will force this site to change",
+      "crate_name": "mneme_kernel"
+    },
+    {
+      "stable_id": "b3:0fdffa73004cd340",
+      "semantic_id": "b3:0fdffa73004cd340",
+      "identity_status": "computed",
+      "lint": "non_trait_imports",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-kernel/tests/scope_policy.rs",
+      "line": 5,
+      "column": 5,
+      "message": "non-trait import `can_promote_across_tiers` hides the owner path; prefer the qualified path at the use site",
+      "crate_name": "scope_policy"
     },
     {
       "stable_id": "b3:101ee8a9cebad503",
@@ -104,6 +143,19 @@
       "crate_name": "mneme_kernel"
     },
     {
+      "stable_id": "b3:21f0a51590807c59",
+      "semantic_id": "b3:21f0a51590807c59",
+      "identity_status": "computed",
+      "lint": "nested_conditionals",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-kernel/src/scopepolicy.rs",
+      "line": 123,
+      "column": 21,
+      "message": "conditional nesting is 4 levels deep (limit: 3)",
+      "crate_name": "mneme_kernel"
+    },
+    {
       "stable_id": "b3:294a9e8a9b26e2b1",
       "semantic_id": "b3:294a9e8a9b26e2b1",
       "identity_status": "computed",
@@ -114,6 +166,19 @@
       "line": 341,
       "column": 9,
       "message": "unprotected unsigned addition may overflow",
+      "crate_name": "mneme_kernel"
+    },
+    {
+      "stable_id": "b3:295f357d225e9f72",
+      "semantic_id": "b3:295f357d225e9f72",
+      "identity_status": "computed",
+      "lint": "bool_naming",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-kernel/src/scopepolicy.rs",
+      "line": 121,
+      "column": 25,
+      "message": "boolean binding `roots_ok` should have a predicate prefix",
       "crate_name": "mneme_kernel"
     },
     {
@@ -156,6 +221,19 @@
       "crate_name": "mneme_kernel"
     },
     {
+      "stable_id": "b3:379f3c9a20cf5d13",
+      "semantic_id": "b3:379f3c9a20cf5d13",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-kernel/src/scopepolicy.rs",
+      "line": 64,
+      "column": 1,
+      "message": "item name `ScopeAdmissionOutcome` repeats `scope` from ancestor path segment `scope_policy`",
+      "crate_name": "mneme_kernel"
+    },
+    {
       "stable_id": "b3:388486f5c897bdfe",
       "semantic_id": "b3:388486f5c897bdfe",
       "identity_status": "computed",
@@ -182,6 +260,32 @@
       "crate_name": "mneme_kernel"
     },
     {
+      "stable_id": "b3:3af14dabec116a4d",
+      "semantic_id": "b3:3af14dabec116a4d",
+      "identity_status": "computed",
+      "lint": "non_trait_imports",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-kernel/tests/scope_policy.rs",
+      "line": 4,
+      "column": 75,
+      "message": "non-trait import `TierPromotionFacts` hides the owner path; prefer the qualified path at the use site",
+      "crate_name": "scope_policy"
+    },
+    {
+      "stable_id": "b3:3bda992207e10f6c",
+      "semantic_id": "b3:3bda992207e10f6c",
+      "identity_status": "computed",
+      "lint": "non_trait_imports",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-kernel/tests/scope_policy.rs",
+      "line": 4,
+      "column": 64,
+      "message": "non-trait import `ScopeTier` hides the owner path; prefer the qualified path at the use site",
+      "crate_name": "scope_policy"
+    },
+    {
       "stable_id": "b3:3c4eed6c336173e6",
       "semantic_id": "b3:3c4eed6c336173e6",
       "identity_status": "computed",
@@ -205,6 +309,19 @@
       "line": 26,
       "column": 5,
       "message": "same-crate enum `capability::Authority` is matched exhaustively without a fallback; adding a variant will force this site to change",
+      "crate_name": "mneme_kernel"
+    },
+    {
+      "stable_id": "b3:3f8ee7bb9265ad83",
+      "semantic_id": "b3:3f8ee7bb9265ad83",
+      "identity_status": "computed",
+      "lint": "fragile_exhaustive_enum_match",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-kernel/src/scopepolicy.rs",
+      "line": 97,
+      "column": 5,
+      "message": "same-crate enum `scope_policy::ScopeTier` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_kernel"
     },
     {
@@ -258,6 +375,19 @@
       "column": 49,
       "message": "non-trait import `ScopeMode` hides the owner path; prefer the qualified path at the use site",
       "crate_name": "kernel"
+    },
+    {
+      "stable_id": "b3:454516876c126e49",
+      "semantic_id": "b3:454516876c126e49",
+      "identity_status": "computed",
+      "lint": "bool_naming",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-kernel/src/scopepolicy.rs",
+      "line": 118,
+      "column": 25,
+      "message": "boolean binding `deterministic_ok` should have a predicate prefix",
+      "crate_name": "mneme_kernel"
     },
     {
       "stable_id": "b3:487954657ab31916",
@@ -403,6 +533,19 @@
       "crate_name": "mneme_kernel"
     },
     {
+      "stable_id": "b3:7af322aa455cf3ba",
+      "semantic_id": "b3:7af322aa455cf3ba",
+      "identity_status": "computed",
+      "lint": "non_trait_imports",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-kernel/tests/scope_policy.rs",
+      "line": 4,
+      "column": 41,
+      "message": "non-trait import `ScopeAdmissionOutcome` hides the owner path; prefer the qualified path at the use site",
+      "crate_name": "scope_policy"
+    },
+    {
       "stable_id": "b3:7bb242c86870ef90",
       "semantic_id": "b3:7bb242c86870ef90",
       "identity_status": "computed",
@@ -468,6 +611,19 @@
       "crate_name": "kernel"
     },
     {
+      "stable_id": "b3:8b0bfeda5010d4b4",
+      "semantic_id": "b3:8b0bfeda5010d4b4",
+      "identity_status": "computed",
+      "lint": "non_trait_imports",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-kernel/tests/scope_policy.rs",
+      "line": 4,
+      "column": 24,
+      "message": "non-trait import `AdmissionPolicy` hides the owner path; prefer the qualified path at the use site",
+      "crate_name": "scope_policy"
+    },
+    {
       "stable_id": "b3:9065fec8b6ad4997",
       "semantic_id": "b3:9065fec8b6ad4997",
       "identity_status": "computed",
@@ -478,6 +634,32 @@
       "line": 115,
       "column": 1,
       "message": "private helper appears const-compatible; consider declaring it `const fn` if that does not freeze public API",
+      "crate_name": "mneme_kernel"
+    },
+    {
+      "stable_id": "b3:9315f111079d7e04",
+      "semantic_id": "b3:9315f111079d7e04",
+      "identity_status": "computed",
+      "lint": "non_trait_imports",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-kernel/tests/scope_policy.rs",
+      "line": 5,
+      "column": 31,
+      "message": "non-trait import `decide_scope_admission` hides the owner path; prefer the qualified path at the use site",
+      "crate_name": "scope_policy"
+    },
+    {
+      "stable_id": "b3:93eca1883016a552",
+      "semantic_id": "b3:93eca1883016a552",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-kernel/src/scopepolicy.rs",
+      "line": 92,
+      "column": 1,
+      "message": "item name `decide_scope_admission` repeats `scope` from ancestor path segment `scope_policy`",
       "crate_name": "mneme_kernel"
     },
     {
@@ -598,6 +780,19 @@
       "crate_name": "mneme_kernel"
     },
     {
+      "stable_id": "b3:add80807711ccaba",
+      "semantic_id": "b3:add80807711ccaba",
+      "identity_status": "computed",
+      "lint": "bool_naming",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-kernel/src/scopepolicy.rs",
+      "line": 120,
+      "column": 25,
+      "message": "boolean binding `tool_ok` should have a predicate prefix",
+      "crate_name": "mneme_kernel"
+    },
+    {
       "stable_id": "b3:b475d9f56d57c304",
       "semantic_id": "b3:b475d9f56d57c304",
       "identity_status": "computed",
@@ -702,6 +897,32 @@
       "crate_name": "mneme_kernel"
     },
     {
+      "stable_id": "b3:d8429e10916294b7",
+      "semantic_id": "b3:d8429e10916294b7",
+      "identity_status": "computed",
+      "lint": "non_trait_imports",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-kernel/tests/scope_policy.rs",
+      "line": 4,
+      "column": 5,
+      "message": "non-trait import `AdmissionEvidence` hides the owner path; prefer the qualified path at the use site",
+      "crate_name": "scope_policy"
+    },
+    {
+      "stable_id": "b3:d8889fa5133561ed",
+      "semantic_id": "b3:d8889fa5133561ed",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-kernel/src/scopepolicy.rs",
+      "line": 16,
+      "column": 1,
+      "message": "item name `ScopeTier` repeats `scope` from ancestor path segment `scope_policy`",
+      "crate_name": "mneme_kernel"
+    },
+    {
       "stable_id": "b3:d96c36a4b45015da",
       "semantic_id": "b3:d96c36a4b45015da",
       "identity_status": "computed",
@@ -752,6 +973,19 @@
       "column": 79,
       "message": "non-trait import `authority_attenuates` hides the owner path; prefer the qualified path at the use site",
       "crate_name": "kernel"
+    },
+    {
+      "stable_id": "b3:f052b77e18fee939",
+      "semantic_id": "b3:f052b77e18fee939",
+      "identity_status": "computed",
+      "lint": "fragile_exhaustive_enum_match",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-kernel/src/scopepolicy.rs",
+      "line": 102,
+      "column": 36,
+      "message": "same-crate enum `scope_policy::AdmissionPolicy` is matched exhaustively without a fallback; adding a variant will force this site to change",
+      "crate_name": "mneme_kernel"
     },
     {
       "stable_id": "b3:f6c9a8a3e9fe7ae0",

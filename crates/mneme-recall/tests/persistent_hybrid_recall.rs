@@ -223,7 +223,13 @@ fn erasure_isolation_forget_and_key_puncture_leave_zero_leaked_stats_or_vectors(
     // Build and persist lexical index on disk via Service with persistent lexical option.
     let req = Request::lexical("tester", sc.clone(), rev, now, "xylophoneplutonium");
     let planned = Service::new(&mut workspace)
-        .recall_with_options(req, RecallOptions::default().with_persistent_lexical_index(true))
+        .recall_with_options(
+            req,
+            RecallOptions {
+                persist_lexical_index: true,
+                ..RecallOptions::default()
+            },
+        )
         .expect("initial recall");
     assert_eq!(planned.response.candidates.len(), 1);
     assert!(planned.diagnostics.lexical_wand.is_some());
@@ -291,17 +297,14 @@ fn erasure_isolation_forget_and_key_puncture_leave_zero_leaked_stats_or_vectors(
 
     // Post-forget cold recall MUST purge stale disk lexical index and return zero secret hits.
     let head_after = workspace.current_revision().expect("head after forget");
-    let post_req = Request::lexical(
-        "tester",
-        sc.clone(),
-        head_after,
-        now,
-        "xylophoneplutonium",
-    );
+    let post_req = Request::lexical("tester", sc.clone(), head_after, now, "xylophoneplutonium");
     let post_planned = Service::new(&mut workspace)
         .recall_with_options(
             post_req,
-            RecallOptions::default().with_persistent_lexical_index(true),
+            RecallOptions {
+                persist_lexical_index: true,
+                ..RecallOptions::default()
+            },
         )
         .expect("post-forget recall");
     assert!(
@@ -345,7 +348,12 @@ fn crash_recovery_tombstone_tamper_and_symlink_fail_closed() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let sc = scope("crash-recovery");
     let fence = fence_for(&sc, 1, 0, 0x33);
-    let docs = vec![doc_input("d1", "Title", "a.rs", "crash recovery verification")];
+    let docs = vec![doc_input(
+        "d1",
+        "Title",
+        "a.rs",
+        "crash recovery verification",
+    )];
 
     // 1. Interrupted tombstone left on disk -> purged fail-closed.
     let idx = SegmentedBm25fIndex::build(&fence, &docs);
@@ -485,7 +493,8 @@ fn long_query_salient_planning_exceeding_4096_bytes_up_to_64_kib_and_diagnostics
     for target_kb in [8_usize, 32_usize, 64_usize] {
         let mut query = String::new();
         let needle = "Need details on hypergraph_compactor::flush_epoch and BLAKE3 custody.\n";
-        let filler = "This is repeated generic boilerplate context describing standard assistant rules.\n";
+        let filler =
+            "This is repeated generic boilerplate context describing standard assistant rules.\n";
         while query.len() + needle.len() + filler.len() <= target_kb * 1024 {
             query.push_str(filler);
         }
@@ -626,10 +635,10 @@ fn hybrid_bm25f_dense_semantic_and_catalytic_fusion_suppresses_trigram_noise() {
 #[test]
 fn benchmark_10k_and_100k_warm_and_cold_bm25f_wand_latency() {
     let vocab = [
-        "storage", "ledger", "merkle", "sqlite", "index", "vector", "shard", "custody",
-        "erasure", "prompt", "schema", "grammar", "rust", "kernel", "memory", "epoch",
-        "snapshot", "delta", "compact", "search", "ranking", "hybrid", "dense", "lexical",
-        "network", "sync", "policy", "scope", "claim", "entity", "source", "span",
+        "storage", "ledger", "merkle", "sqlite", "index", "vector", "shard", "custody", "erasure",
+        "prompt", "schema", "grammar", "rust", "kernel", "memory", "epoch", "snapshot", "delta",
+        "compact", "search", "ranking", "hybrid", "dense", "lexical", "network", "sync", "policy",
+        "scope", "claim", "entity", "source", "span",
     ];
     for &doc_count in &[10_000_usize, 100_000_usize] {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -680,11 +689,11 @@ fn benchmark_10k_and_100k_warm_and_cold_bm25f_wand_latency() {
         let mut cold_us = Vec::new();
         for _ in 0..5 {
             let t0 = Instant::now();
-            let loaded = match SegmentedBm25fIndex::load_from_disk(tmp.path(), &fence).expect("cold")
-            {
-                LexicalLoadOutcome::Hit(idx) => idx,
-                other => panic!("expected Hit, got {other:?}"),
-            };
+            let loaded =
+                match SegmentedBm25fIndex::load_from_disk(tmp.path(), &fence).expect("cold") {
+                    LexicalLoadOutcome::Hit(idx) => idx,
+                    other => panic!("expected Hit, got {other:?}"),
+                };
             let (hits, _) = loaded.search_bm25f_wand(&q_terms, 10, None);
             cold_us.push(t0.elapsed().as_micros());
             assert_eq!(hits[0].doc_id, format!("note-{:06}", doc_count / 2));

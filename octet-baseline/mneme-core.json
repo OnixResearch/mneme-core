@@ -10,7 +10,7 @@
     "profile_hash": "b3:b76bf5f08c531c8c6a5f9ecef19a105bd34a1abd9cc17c77137703574e940353",
     "config_hash": "b3:dfa01341a27533a74234fe8a623204cef035dd2ac53798646aadf12dee925ff0"
   },
-  "baseline_hash": "b3:bc1e1646bd59de118c224d3f2cdee2550d5006a9ac0679fa10b8e9366ef22157",
+  "baseline_hash": "b3:9bd5558bc04540f5c8aa4e58dd1d2d748368f01b0a282f66c32ced734cf7fdbc",
   "findings": [
     {
       "stable_id": "b3:00038df0ab9460b7",
@@ -39,6 +39,19 @@
       "crate_name": "mneme_core"
     },
     {
+      "stable_id": "b3:00897c31c7be693a",
+      "semantic_id": "b3:00897c31c7be693a",
+      "identity_status": "computed",
+      "lint": "platform_dependent_cast",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-core/src/fields.rs",
+      "line": 1911,
+      "column": 45,
+      "message": "`as usize` from `u32` is platform-dependent",
+      "crate_name": "mneme_core"
+    },
+    {
       "stable_id": "b3:01d87c97fb3750df",
       "semantic_id": "b3:01d87c97fb3750df",
       "identity_status": "computed",
@@ -46,7 +59,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-core/src/miner.rs",
-      "line": 523,
+      "line": 538,
       "column": 25,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_core"
@@ -85,7 +98,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-core/src/fields.rs",
-      "line": 766,
+      "line": 990,
       "column": 34,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_core"
@@ -98,7 +111,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-core/src/lineage.rs",
-      "line": 559,
+      "line": 562,
       "column": 9,
       "message": "same-crate enum `lineage::CoordinateFrame` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_core"
@@ -111,7 +124,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-core/src/fields.rs",
-      "line": 179,
+      "line": 193,
       "column": 9,
       "message": "same-crate enum `fields::Lifecycle` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_core"
@@ -143,6 +156,19 @@
       "crate_name": "mneme_core"
     },
     {
+      "stable_id": "b3:0fb7457eb36515a7",
+      "semantic_id": "b3:0fb7457eb36515a7",
+      "identity_status": "computed",
+      "lint": "platform_dependent_cast",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-core/src/attestation.rs",
+      "line": 316,
+      "column": 33,
+      "message": "`as usize` from `u32` is platform-dependent",
+      "crate_name": "mneme_core"
+    },
+    {
       "stable_id": "b3:0fbe05fcff890bce",
       "semantic_id": "b3:0fbe05fcff890bce",
       "identity_status": "computed",
@@ -166,19 +192,6 @@
       "line": 144,
       "column": 13,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
-      "crate_name": "mneme_core"
-    },
-    {
-      "stable_id": "b3:134346fb8a949aa8",
-      "semantic_id": "b3:134346fb8a949aa8",
-      "identity_status": "computed",
-      "lint": "type_accumulation",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "crates/mneme-core/src/lib.rs",
-      "line": 1,
-      "column": 1,
-      "message": "module exposes 120 public items (limit: 12) — split unrelated public surface into focused modules",
       "crate_name": "mneme_core"
     },
     {
@@ -228,7 +241,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-core/src/fields.rs",
-      "line": 1360,
+      "line": 1597,
       "column": 13,
       "message": "foreign enum `std::option::Option` uses a `_` catch-all arm; handle new variants explicitly or document the fallback",
       "crate_name": "mneme_core"
@@ -254,7 +267,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-core/src/fields.rs",
-      "line": 841,
+      "line": 1066,
       "column": 21,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_core"
@@ -364,19 +377,6 @@
       "crate_name": "mneme_core"
     },
     {
-      "stable_id": "b3:265108c63c74b900",
-      "semantic_id": "b3:265108c63c74b900",
-      "identity_status": "computed",
-      "lint": "type_accumulation",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "crates/mneme-core/src/lib.rs",
-      "line": 22,
-      "column": 1,
-      "message": "module exposes 16 public items (limit: 12) — split unrelated public surface into focused modules",
-      "crate_name": "mneme_core"
-    },
-    {
       "stable_id": "b3:2668eff5e2bca1f3",
       "semantic_id": "b3:2668eff5e2bca1f3",
       "identity_status": "computed",
@@ -423,7 +423,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-core/src/fields.rs",
-      "line": 202,
+      "line": 216,
       "column": 9,
       "message": "same-crate enum `fields::Origin` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_core"
@@ -501,7 +501,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-core/src/lineage.rs",
-      "line": 791,
+      "line": 794,
       "column": 9,
       "message": "same-crate enum `lineage::MediaLocation` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_core"
@@ -559,6 +559,19 @@
       "crate_name": "mneme_core"
     },
     {
+      "stable_id": "b3:3dfc37ba13cedb30",
+      "semantic_id": "b3:3dfc37ba13cedb30",
+      "identity_status": "computed",
+      "lint": "type_accumulation",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-core/src/lib.rs",
+      "line": 22,
+      "column": 1,
+      "message": "module exposes 18 public items (limit: 12) — split unrelated public surface into focused modules",
+      "crate_name": "mneme_core"
+    },
+    {
       "stable_id": "b3:3e6b0f9a0115058a",
       "semantic_id": "b3:3e6b0f9a0115058a",
       "identity_status": "computed",
@@ -611,6 +624,19 @@
       "crate_name": "mneme_core"
     },
     {
+      "stable_id": "b3:4142f103747f998c",
+      "semantic_id": "b3:4142f103747f998c",
+      "identity_status": "computed",
+      "lint": "platform_dependent_cast",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-core/src/fields.rs",
+      "line": 385,
+      "column": 42,
+      "message": "`as usize` from `u32` is platform-dependent",
+      "crate_name": "mneme_core"
+    },
+    {
       "stable_id": "b3:419d30d03a8d5dd5",
       "semantic_id": "b3:419d30d03a8d5dd5",
       "identity_status": "computed",
@@ -635,6 +661,19 @@
       "column": 25,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_core"
+    },
+    {
+      "stable_id": "b3:43a98269d12de798",
+      "semantic_id": "b3:43a98269d12de798",
+      "identity_status": "computed",
+      "lint": "platform_dependent_cast",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-core/tests/attestation.rs",
+      "line": 258,
+      "column": 24,
+      "message": "`as usize` from `u32` is platform-dependent",
+      "crate_name": "attestation"
     },
     {
       "stable_id": "b3:4453ccd93f14c228",
@@ -800,7 +839,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-core/src/lineage.rs",
-      "line": 1234,
+      "line": 1243,
       "column": 12,
       "message": "condition has 4 boolean operators",
       "crate_name": "mneme_core"
@@ -813,7 +852,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-core/src/lineage.rs",
-      "line": 1383,
+      "line": 1394,
       "column": 9,
       "message": "same-crate enum `lineage::RecognitionStatus` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_core"
@@ -826,7 +865,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-core/src/miner.rs",
-      "line": 487,
+      "line": 488,
       "column": 18,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_core"
@@ -855,6 +894,32 @@
       "line": 821,
       "column": 69,
       "message": "unprotected unsigned addition may overflow",
+      "crate_name": "mneme_core"
+    },
+    {
+      "stable_id": "b3:5f7c68212aee7d61",
+      "semantic_id": "b3:5f7c68212aee7d61",
+      "identity_status": "computed",
+      "lint": "fragile_exhaustive_enum_match",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-core/src/fields.rs",
+      "line": 1118,
+      "column": 5,
+      "message": "same-crate enum `fields::FieldType` is matched exhaustively without a fallback; adding a variant will force this site to change",
+      "crate_name": "mneme_core"
+    },
+    {
+      "stable_id": "b3:60c0ad567c7cd60c",
+      "semantic_id": "b3:60c0ad567c7cd60c",
+      "identity_status": "computed",
+      "lint": "type_accumulation",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-core/src/lib.rs",
+      "line": 1,
+      "column": 1,
+      "message": "module exposes 129 public items (limit: 12) — split unrelated public surface into focused modules",
       "crate_name": "mneme_core"
     },
     {
@@ -969,7 +1034,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-core/src/fields.rs",
-      "line": 694,
+      "line": 918,
       "column": 34,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_core"
@@ -988,6 +1053,19 @@
       "crate_name": "scenarios"
     },
     {
+      "stable_id": "b3:6c29eaa267f89218",
+      "semantic_id": "b3:6c29eaa267f89218",
+      "identity_status": "computed",
+      "lint": "function_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-core/src/fields.rs",
+      "line": 1117,
+      "column": 38,
+      "message": "function `validate_field` is 71 lines (limit: 70)",
+      "crate_name": "mneme_core"
+    },
+    {
       "stable_id": "b3:6c98f95b3a96a825",
       "semantic_id": "b3:6c98f95b3a96a825",
       "identity_status": "computed",
@@ -995,9 +1073,22 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-core/src/fields.rs",
-      "line": 130,
+      "line": 144,
       "column": 9,
       "message": "same-crate enum `fields::Lifecycle` is matched exhaustively without a fallback; adding a variant will force this site to change",
+      "crate_name": "mneme_core"
+    },
+    {
+      "stable_id": "b3:6caf308fd995db25",
+      "semantic_id": "b3:6caf308fd995db25",
+      "identity_status": "computed",
+      "lint": "fragile_exhaustive_enum_match",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-core/src/fields.rs",
+      "line": 258,
+      "column": 9,
+      "message": "same-crate enum `fields::OracleVerdictOutcome` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_core"
     },
     {
@@ -1008,7 +1099,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-core/src/lineage.rs",
-      "line": 682,
+      "line": 685,
       "column": 20,
       "message": "condition has 6 boolean operators",
       "crate_name": "mneme_core"
@@ -1053,6 +1144,19 @@
       "crate_name": "mneme_core"
     },
     {
+      "stable_id": "b3:7282ddb315e71695",
+      "semantic_id": "b3:7282ddb315e71695",
+      "identity_status": "computed",
+      "lint": "type_accumulation",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-core/src/lib.rs",
+      "line": 21,
+      "column": 1,
+      "message": "module exposes 19 public items (limit: 12) — split unrelated public surface into focused modules",
+      "crate_name": "mneme_core"
+    },
+    {
       "stable_id": "b3:7404f10558b42c16",
       "semantic_id": "b3:7404f10558b42c16",
       "identity_status": "computed",
@@ -1086,7 +1190,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-core/src/miner.rs",
-      "line": 741,
+      "line": 756,
       "column": 13,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_core"
@@ -1125,7 +1229,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-core/src/lineage.rs",
-      "line": 1251,
+      "line": 1260,
       "column": 16,
       "message": "condition has 5 boolean operators",
       "crate_name": "mneme_core"
@@ -1248,6 +1352,19 @@
       "crate_name": "mneme_core"
     },
     {
+      "stable_id": "b3:8547bfe7b058526f",
+      "semantic_id": "b3:8547bfe7b058526f",
+      "identity_status": "computed",
+      "lint": "function_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-core/src/attestation.rs",
+      "line": 281,
+      "column": 51,
+      "message": "function `from_payload` is 92 lines (limit: 70)",
+      "crate_name": "mneme_core"
+    },
+    {
       "stable_id": "b3:895bd412d91916f3",
       "semantic_id": "b3:895bd412d91916f3",
       "identity_status": "computed",
@@ -1268,9 +1385,22 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-core/src/fixtures.rs",
-      "line": 172,
+      "line": 177,
       "column": 15,
       "message": "unprotected unsigned addition may overflow",
+      "crate_name": "mneme_core"
+    },
+    {
+      "stable_id": "b3:8fa3afad0feaf19b",
+      "semantic_id": "b3:8fa3afad0feaf19b",
+      "identity_status": "computed",
+      "lint": "fragile_exhaustive_enum_match",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-core/src/fields.rs",
+      "line": 249,
+      "column": 9,
+      "message": "same-crate enum `fields::OracleVerdictOutcome` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_core"
     },
     {
@@ -1352,6 +1482,19 @@
       "crate_name": "mneme_core"
     },
     {
+      "stable_id": "b3:9cecd3cf7f78e738",
+      "semantic_id": "b3:9cecd3cf7f78e738",
+      "identity_status": "computed",
+      "lint": "fragile_exhaustive_enum_match",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-core/src/fields.rs",
+      "line": 69,
+      "column": 9,
+      "message": "same-crate enum `fields::RecordKind` is matched exhaustively without a fallback; adding a variant will force this site to change",
+      "crate_name": "mneme_core"
+    },
+    {
       "stable_id": "b3:9dd0a04c20d853f7",
       "semantic_id": "b3:9dd0a04c20d853f7",
       "identity_status": "computed",
@@ -1417,19 +1560,6 @@
       "crate_name": "mneme_core"
     },
     {
-      "stable_id": "b3:a4bfc17e38dc3848",
-      "semantic_id": "b3:a4bfc17e38dc3848",
-      "identity_status": "computed",
-      "lint": "fragile_exhaustive_enum_match",
-      "group": "tigerstyle::safety",
-      "severity": "warning",
-      "file": "crates/mneme-core/src/fields.rs",
-      "line": 56,
-      "column": 9,
-      "message": "same-crate enum `fields::RecordKind` is matched exhaustively without a fallback; adding a variant will force this site to change",
-      "crate_name": "mneme_core"
-    },
-    {
       "stable_id": "b3:a71b60ee6296dbb2",
       "semantic_id": "b3:a71b60ee6296dbb2",
       "identity_status": "computed",
@@ -1450,7 +1580,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-core/src/lineage.rs",
-      "line": 1695,
+      "line": 1706,
       "column": 13,
       "message": "foreign enum `std::option::Option` uses a `_` catch-all arm; handle new variants explicitly or document the fallback",
       "crate_name": "mneme_core"
@@ -1463,7 +1593,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-core/src/fields.rs",
-      "line": 750,
+      "line": 974,
       "column": 34,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_core"
@@ -1476,7 +1606,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-core/src/lineage.rs",
-      "line": 1647,
+      "line": 1658,
       "column": 12,
       "message": "condition has 3 boolean operators",
       "crate_name": "mneme_core"
@@ -1547,6 +1677,19 @@
       "crate_name": "mneme_core"
     },
     {
+      "stable_id": "b3:aeddd32b6476b646",
+      "semantic_id": "b3:aeddd32b6476b646",
+      "identity_status": "computed",
+      "lint": "unjustified_allow",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-core/tests/ephyra_pbt.rs",
+      "line": 16,
+      "column": 1,
+      "message": "`#[allow(...)]` without justification comment",
+      "crate_name": "ephyra_pbt"
+    },
+    {
       "stable_id": "b3:af48b3dee0c1f2a1",
       "semantic_id": "b3:af48b3dee0c1f2a1",
       "identity_status": "computed",
@@ -1554,9 +1697,22 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-core/src/lineage.rs",
-      "line": 1406,
+      "line": 1417,
       "column": 9,
       "message": "same-crate enum `lineage::RecognitionStatus` is matched exhaustively without a fallback; adding a variant will force this site to change",
+      "crate_name": "mneme_core"
+    },
+    {
+      "stable_id": "b3:b084bf4a843fa264",
+      "semantic_id": "b3:b084bf4a843fa264",
+      "identity_status": "computed",
+      "lint": "fragile_exhaustive_enum_match",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-core/src/fields.rs",
+      "line": 323,
+      "column": 9,
+      "message": "same-crate enum `fields::OracleVerdictStatus` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_core"
     },
     {
@@ -1606,7 +1762,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-core/src/fields.rs",
-      "line": 730,
+      "line": 954,
       "column": 35,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_core"
@@ -1632,7 +1788,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-core/src/fixtures.rs",
-      "line": 172,
+      "line": 177,
       "column": 15,
       "message": "unprotected unsigned subtraction may overflow",
       "crate_name": "mneme_core"
@@ -1684,7 +1840,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-core/src/typed.rs",
-      "line": 422,
+      "line": 437,
       "column": 9,
       "message": "same-crate enum `typed::Value` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_core"
@@ -1697,7 +1853,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-core/src/lineage.rs",
-      "line": 979,
+      "line": 982,
       "column": 22,
       "message": "same-crate enum `lineage::CapturePart` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_core"
@@ -1762,7 +1918,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-core/src/lineage.rs",
-      "line": 698,
+      "line": 701,
       "column": 20,
       "message": "condition has 3 boolean operators",
       "crate_name": "mneme_core"
@@ -1775,7 +1931,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-core/src/typed.rs",
-      "line": 441,
+      "line": 456,
       "column": 13,
       "message": "same-crate enum `typed::Value` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_core"
@@ -1814,7 +1970,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-core/src/lineage.rs",
-      "line": 766,
+      "line": 769,
       "column": 9,
       "message": "same-crate enum `lineage::MediaLocation` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_core"
@@ -1830,19 +1986,6 @@
       "line": 44,
       "column": 41,
       "message": "unprotected unsigned multiplication may overflow",
-      "crate_name": "mneme_core"
-    },
-    {
-      "stable_id": "b3:d184863d5e2f1f7d",
-      "semantic_id": "b3:d184863d5e2f1f7d",
-      "identity_status": "computed",
-      "lint": "fragile_exhaustive_enum_match",
-      "group": "tigerstyle::safety",
-      "severity": "warning",
-      "file": "crates/mneme-core/src/fields.rs",
-      "line": 893,
-      "column": 5,
-      "message": "same-crate enum `fields::FieldType` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_core"
     },
     {
@@ -1879,7 +2022,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-core/src/lineage.rs",
-      "line": 892,
+      "line": 895,
       "column": 9,
       "message": "same-crate enum `lineage::CapturePart` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_core"
@@ -1905,7 +2048,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-core/src/fields.rs",
-      "line": 672,
+      "line": 896,
       "column": 32,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_core"
@@ -2061,7 +2204,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-core/src/miner.rs",
-      "line": 654,
+      "line": 669,
       "column": 24,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_core"
@@ -2074,7 +2217,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-core/src/wire.rs",
-      "line": 770,
+      "line": 786,
       "column": 9,
       "message": "same-crate enum `fields::ExtensionPolicy` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_core"
@@ -2139,7 +2282,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-core/src/lineage.rs",
-      "line": 568,
+      "line": 571,
       "column": 9,
       "message": "same-crate enum `lineage::CoordinateFrame` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_core"
@@ -2152,7 +2295,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-core/src/lineage.rs",
-      "line": 1664,
+      "line": 1675,
       "column": 45,
       "message": "same-crate enum `lineage::AlignmentDisposition` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_core"
@@ -2243,7 +2386,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-core/src/lineage.rs",
-      "line": 659,
+      "line": 662,
       "column": 9,
       "message": "same-crate enum `lineage::MediaLocation` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_core"

@@ -10,8 +10,47 @@
     "profile_hash": "b3:2c28999e174354907cd8aea392a5d419ba69fdeaf1198a5c0697e97d4dea5eae",
     "config_hash": "b3:d1d8b60d0ad34df373f403d8fd94a4295c8349b4e9aecab846ad4b72a5635440"
   },
-  "baseline_hash": "b3:098de63328d8ab16774866142d15a456bf38c149e5289b1da41e83d3d4efb6c9",
+  "baseline_hash": "b3:3d4ec11f68cfc40f16288d408396b566abcba6ed4dd18367343c8143cb5bbe14",
   "findings": [
+    {
+      "stable_id": "b3:02d557859f0744ee",
+      "semantic_id": "b3:02d557859f0744ee",
+      "identity_status": "computed",
+      "lint": "module_file_count",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/abduce.rs",
+      "line": 1,
+      "column": 1,
+      "message": "module directory `crates/mneme-prolog/src` contains 8 Rust source files (limit: 7)",
+      "crate_name": "mneme_prolog"
+    },
+    {
+      "stable_id": "b3:0334b26e9f04d467",
+      "semantic_id": "b3:0334b26e9f04d467",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/induce.rs",
+      "line": 242,
+      "column": 1,
+      "message": "item name `induce_horn_rules` repeats `induce` from ancestor path segment `induce`",
+      "crate_name": "mneme_prolog"
+    },
+    {
+      "stable_id": "b3:069d48935940d815",
+      "semantic_id": "b3:069d48935940d815",
+      "identity_status": "computed",
+      "lint": "unbounded_collection_growth",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/induce.rs",
+      "line": 665,
+      "column": 21,
+      "message": "collection grows in loop without a prior reservation or explicit local bound",
+      "crate_name": "mneme_prolog"
+    },
     {
       "stable_id": "b3:0f2a4f62cca76616",
       "semantic_id": "b3:0f2a4f62cca76616",
@@ -33,9 +72,22 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/snapshot.rs",
-      "line": 1139,
+      "line": 1121,
       "column": 8,
       "message": "condition has 3 boolean operators",
+      "crate_name": "mneme_prolog"
+    },
+    {
+      "stable_id": "b3:1bf3b5b92ac17297",
+      "semantic_id": "b3:1bf3b5b92ac17297",
+      "identity_status": "computed",
+      "lint": "unbounded_collection_growth",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/induce.rs",
+      "line": 418,
+      "column": 9,
+      "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "mneme_prolog"
     },
     {
@@ -52,6 +104,32 @@
       "crate_name": "mneme_prolog"
     },
     {
+      "stable_id": "b3:1d160c13275a9d8d",
+      "semantic_id": "b3:1d160c13275a9d8d",
+      "identity_status": "computed",
+      "lint": "non_trait_imports",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/tests/induce.rs",
+      "line": 8,
+      "column": 1,
+      "message": "non-trait import `BTreeSet` hides the owner path; prefer the qualified path at the use site",
+      "crate_name": "induce"
+    },
+    {
+      "stable_id": "b3:1fcac4a241fa7565",
+      "semantic_id": "b3:1fcac4a241fa7565",
+      "identity_status": "computed",
+      "lint": "allocation_in_loop",
+      "group": "tigerstyle::performance",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/induce.rs",
+      "line": 503,
+      "column": 56,
+      "message": "String allocation constructor runs inside a loop",
+      "crate_name": "mneme_prolog"
+    },
+    {
       "stable_id": "b3:2138d0d6356f842e",
       "semantic_id": "b3:2138d0d6356f842e",
       "identity_status": "computed",
@@ -59,7 +137,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 483,
+      "line": 493,
       "column": 13,
       "message": "same-crate enum `Literal` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_prolog"
@@ -78,6 +156,32 @@
       "crate_name": "mneme_prolog"
     },
     {
+      "stable_id": "b3:262c416f1eacfaf3",
+      "semantic_id": "b3:262c416f1eacfaf3",
+      "identity_status": "computed",
+      "lint": "unjustified_allow",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/induce.rs",
+      "line": 732,
+      "column": 1,
+      "message": "`#[allow(...)]` without justification comment",
+      "crate_name": "mneme_prolog"
+    },
+    {
+      "stable_id": "b3:287f29cc875acae6",
+      "semantic_id": "b3:287f29cc875acae6",
+      "identity_status": "computed",
+      "lint": "fragile_exhaustive_enum_match",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/lib.rs",
+      "line": 1098,
+      "column": 9,
+      "message": "same-crate enum `ExecutionStatus` is matched exhaustively without a fallback; adding a variant will force this site to change",
+      "crate_name": "mneme_prolog"
+    },
+    {
       "stable_id": "b3:2a25bb87a2185a03",
       "semantic_id": "b3:2a25bb87a2185a03",
       "identity_status": "computed",
@@ -85,7 +189,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 2010,
+      "line": 2061,
       "column": 5,
       "message": "same-crate enum `QueryMode` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_prolog"
@@ -98,7 +202,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 2453,
+      "line": 2504,
       "column": 13,
       "message": "foreign enum `std::option::Option` uses a `_` catch-all arm; handle new variants explicitly or document the fallback",
       "crate_name": "mneme_prolog"
@@ -111,7 +215,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 1941,
+      "line": 1992,
       "column": 17,
       "message": "same-crate enum `process::WorkerStatus` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_prolog"
@@ -124,7 +228,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 2905,
+      "line": 2956,
       "column": 9,
       "message": "same-crate enum `Certification` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_prolog"
@@ -137,7 +241,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 281,
+      "line": 291,
       "column": 9,
       "message": "same-crate enum `CapabilityState` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_prolog"
@@ -150,7 +254,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 1972,
+      "line": 2023,
       "column": 5,
       "message": "same-crate enum `process::WorkerStatus` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_prolog"
@@ -163,10 +267,23 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 451,
+      "line": 461,
       "column": 12,
       "message": "condition has 5 boolean operators",
       "crate_name": "mneme_prolog"
+    },
+    {
+      "stable_id": "b3:36d911ca7ea4bfcd",
+      "semantic_id": "b3:36d911ca7ea4bfcd",
+      "identity_status": "computed",
+      "lint": "unjustified_allow",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/tests/induce.rs",
+      "line": 6,
+      "column": 1,
+      "message": "`#[allow(...)]` without justification comment",
+      "crate_name": "induce"
     },
     {
       "stable_id": "b3:36dfe3309486f67f",
@@ -176,9 +293,22 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 897,
+      "line": 907,
       "column": 9,
       "message": "same-crate enum `Term` is matched exhaustively without a fallback; adding a variant will force this site to change",
+      "crate_name": "mneme_prolog"
+    },
+    {
+      "stable_id": "b3:38895de4b27f9dc9",
+      "semantic_id": "b3:38895de4b27f9dc9",
+      "identity_status": "computed",
+      "lint": "non_trait_imports",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/induce.rs",
+      "line": 11,
+      "column": 34,
+      "message": "non-trait import `BTreeSet` hides the owner path; prefer the qualified path at the use site",
       "crate_name": "mneme_prolog"
     },
     {
@@ -189,7 +319,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 775,
+      "line": 785,
       "column": 41,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "mneme_prolog"
@@ -202,7 +332,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 950,
+      "line": 960,
       "column": 9,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "mneme_prolog"
@@ -215,9 +345,35 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 327,
+      "line": 337,
       "column": 12,
       "message": "condition has 4 boolean operators",
+      "crate_name": "mneme_prolog"
+    },
+    {
+      "stable_id": "b3:44d20b092d1b7117",
+      "semantic_id": "b3:44d20b092d1b7117",
+      "identity_status": "computed",
+      "lint": "function_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/induce.rs",
+      "line": 247,
+      "column": 46,
+      "message": "function `induce_horn_rules` is 204 lines (limit: 70)",
+      "crate_name": "mneme_prolog"
+    },
+    {
+      "stable_id": "b3:48288b7a25e56c2f",
+      "semantic_id": "b3:48288b7a25e56c2f",
+      "identity_status": "computed",
+      "lint": "allocation_in_loop",
+      "group": "tigerstyle::performance",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/induce.rs",
+      "line": 936,
+      "column": 25,
+      "message": "Vec allocation constructor runs inside a loop",
       "crate_name": "mneme_prolog"
     },
     {
@@ -228,9 +384,22 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 1883,
+      "line": 1934,
       "column": 18,
       "message": "same-crate enum `OutputClassification` is matched exhaustively without a fallback; adding a variant will force this site to change",
+      "crate_name": "mneme_prolog"
+    },
+    {
+      "stable_id": "b3:4ecd5d6a9dfbe691",
+      "semantic_id": "b3:4ecd5d6a9dfbe691",
+      "identity_status": "computed",
+      "lint": "type_accumulation",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/lib.rs",
+      "line": 1,
+      "column": 1,
+      "message": "module exposes 84 public items (limit: 12) — split unrelated public surface into focused modules",
       "crate_name": "mneme_prolog"
     },
     {
@@ -241,9 +410,22 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 3183,
+      "line": 3234,
       "column": 9,
       "message": "same-crate enum `QueryResult` is matched exhaustively without a fallback; adding a variant will force this site to change",
+      "crate_name": "mneme_prolog"
+    },
+    {
+      "stable_id": "b3:5234f030f6ba03ff",
+      "semantic_id": "b3:5234f030f6ba03ff",
+      "identity_status": "computed",
+      "lint": "too_many_parameters",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/induce.rs",
+      "line": 597,
+      "column": 1,
+      "message": "function has 6 parameters (limit: 5) — consider an options struct",
       "crate_name": "mneme_prolog"
     },
     {
@@ -267,7 +449,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 1029,
+      "line": 1039,
       "column": 9,
       "message": "same-crate enum `QueryMode` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_prolog"
@@ -280,9 +462,22 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 2945,
+      "line": 2996,
       "column": 12,
       "message": "condition has 5 boolean operators",
+      "crate_name": "mneme_prolog"
+    },
+    {
+      "stable_id": "b3:6a8f381149269f7e",
+      "semantic_id": "b3:6a8f381149269f7e",
+      "identity_status": "computed",
+      "lint": "fragile_exhaustive_enum_match",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/lib.rs",
+      "line": 1182,
+      "column": 9,
+      "message": "same-crate enum `SearchStop` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_prolog"
     },
     {
@@ -293,7 +488,7 @@
       "group": "tigerstyle::performance",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 2778,
+      "line": 2829,
       "column": 54,
       "message": "String allocation constructor runs inside a loop",
       "crate_name": "mneme_prolog"
@@ -319,7 +514,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 2162,
+      "line": 2213,
       "column": 59,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "mneme_prolog"
@@ -345,7 +540,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 1519,
+      "line": 1570,
       "column": 51,
       "message": "same-crate enum `VariableRole` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_prolog"
@@ -358,7 +553,7 @@
       "group": "tigerstyle::performance",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/snapshot.rs",
-      "line": 739,
+      "line": 719,
       "column": 35,
       "message": "Vec allocation constructor runs inside a loop",
       "crate_name": "mneme_prolog"
@@ -371,7 +566,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 754,
+      "line": 764,
       "column": 9,
       "message": "same-crate enum `Term` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_prolog"
@@ -397,9 +592,22 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 2224,
+      "line": 2275,
       "column": 24,
       "message": "same-crate enum `QueryMode` is matched exhaustively without a fallback; adding a variant will force this site to change",
+      "crate_name": "mneme_prolog"
+    },
+    {
+      "stable_id": "b3:8039307800e276fd",
+      "semantic_id": "b3:8039307800e276fd",
+      "identity_status": "computed",
+      "lint": "allocation_in_loop",
+      "group": "tigerstyle::performance",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/induce.rs",
+      "line": 786,
+      "column": 29,
+      "message": "String allocation constructor runs inside a loop",
       "crate_name": "mneme_prolog"
     },
     {
@@ -410,7 +618,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/snapshot.rs",
-      "line": 718,
+      "line": 698,
       "column": 9,
       "message": "same-crate enum `snapshot::ConversionStep` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_prolog"
@@ -423,7 +631,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 2975,
+      "line": 3026,
       "column": 25,
       "message": "same-crate enum `QueryResult` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_prolog"
@@ -449,7 +657,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 736,
+      "line": 746,
       "column": 9,
       "message": "foreign enum `std::option::Option` uses a `_` catch-all arm; handle new variants explicitly or document the fallback",
       "crate_name": "mneme_prolog"
@@ -462,9 +670,22 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 116,
+      "line": 126,
       "column": 9,
       "message": "same-crate enum `Feature` is matched exhaustively without a fallback; adding a variant will force this site to change",
+      "crate_name": "mneme_prolog"
+    },
+    {
+      "stable_id": "b3:8b587f2478a1a4d5",
+      "semantic_id": "b3:8b587f2478a1a4d5",
+      "identity_status": "computed",
+      "lint": "unbounded_collection_growth",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/induce.rs",
+      "line": 411,
+      "column": 9,
+      "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "mneme_prolog"
     },
     {
@@ -481,6 +702,19 @@
       "crate_name": "prolog"
     },
     {
+      "stable_id": "b3:8d5fd48981cf3b9b",
+      "semantic_id": "b3:8d5fd48981cf3b9b",
+      "identity_status": "computed",
+      "lint": "function_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/induce.rs",
+      "line": 604,
+      "column": 18,
+      "message": "function `evaluate_program` is 72 lines (limit: 70)",
+      "crate_name": "mneme_prolog"
+    },
+    {
       "stable_id": "b3:8eeb8356b23b52a7",
       "semantic_id": "b3:8eeb8356b23b52a7",
       "identity_status": "computed",
@@ -488,7 +722,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 2029,
+      "line": 2080,
       "column": 5,
       "message": "same-crate enum `QueryMode` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_prolog"
@@ -501,7 +735,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 2474,
+      "line": 2525,
       "column": 13,
       "message": "foreign enum `std::option::Option` uses a `_` catch-all arm; handle new variants explicitly or document the fallback",
       "crate_name": "mneme_prolog"
@@ -514,7 +748,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 1360,
+      "line": 1411,
       "column": 53,
       "message": "same-crate enum `QueryTruth` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_prolog"
@@ -527,7 +761,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 2777,
+      "line": 2828,
       "column": 9,
       "message": "same-crate enum `Term` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_prolog"
@@ -540,7 +774,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 1712,
+      "line": 1763,
       "column": 36,
       "message": "same-crate enum `Literal` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_prolog"
@@ -553,9 +787,22 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 1984,
+      "line": 2035,
       "column": 5,
       "message": "same-crate enum `process::WorkerStatus` is matched exhaustively without a fallback; adding a variant will force this site to change",
+      "crate_name": "mneme_prolog"
+    },
+    {
+      "stable_id": "b3:b4828a5ae3926e06",
+      "semantic_id": "b3:b4828a5ae3926e06",
+      "identity_status": "computed",
+      "lint": "platform_dependent_cast",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/induce.rs",
+      "line": 1020,
+      "column": 9,
+      "message": "`as usize` from `u32` is platform-dependent",
       "crate_name": "mneme_prolog"
     },
     {
@@ -566,7 +813,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 786,
+      "line": 796,
       "column": 40,
       "message": "unprotected unsigned addition may overflow",
       "crate_name": "mneme_prolog"
@@ -592,9 +839,74 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 933,
+      "line": 943,
       "column": 9,
       "message": "same-crate enum `Literal` is matched exhaustively without a fallback; adding a variant will force this site to change",
+      "crate_name": "mneme_prolog"
+    },
+    {
+      "stable_id": "b3:bca9cdd14e0fde69",
+      "semantic_id": "b3:bca9cdd14e0fde69",
+      "identity_status": "computed",
+      "lint": "function_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/induce.rs",
+      "line": 743,
+      "column": 3,
+      "message": "function `expand_seed_candidates` is 72 lines (limit: 70)",
+      "crate_name": "mneme_prolog"
+    },
+    {
+      "stable_id": "b3:bcf78cd61fbcb5ed",
+      "semantic_id": "b3:bcf78cd61fbcb5ed",
+      "identity_status": "computed",
+      "lint": "non_trait_imports",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/induce.rs",
+      "line": 11,
+      "column": 24,
+      "message": "non-trait import `BTreeMap` hides the owner path; prefer the qualified path at the use site",
+      "crate_name": "mneme_prolog"
+    },
+    {
+      "stable_id": "b3:c0aac479f8d97002",
+      "semantic_id": "b3:c0aac479f8d97002",
+      "identity_status": "computed",
+      "lint": "unchecked_narrowing",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/induce.rs",
+      "line": 1028,
+      "column": 9,
+      "message": "narrowing cast from `usize` to `u32` without bounds check",
+      "crate_name": "mneme_prolog"
+    },
+    {
+      "stable_id": "b3:c41b34afa3410b32",
+      "semantic_id": "b3:c41b34afa3410b32",
+      "identity_status": "computed",
+      "lint": "bool_naming",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/induce.rs",
+      "line": 844,
+      "column": 13,
+      "message": "boolean binding `touches_active` should have a predicate prefix",
+      "crate_name": "mneme_prolog"
+    },
+    {
+      "stable_id": "b3:c81b0253959c5da6",
+      "semantic_id": "b3:c81b0253959c5da6",
+      "identity_status": "computed",
+      "lint": "type_accumulation",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/lib.rs",
+      "line": 59,
+      "column": 1,
+      "message": "module exposes 22 public items (limit: 12) — split unrelated public surface into focused modules",
       "crate_name": "mneme_prolog"
     },
     {
@@ -618,22 +930,22 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 1995,
+      "line": 2046,
       "column": 5,
       "message": "same-crate enum `process::WorkerStatus` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_prolog"
     },
     {
-      "stable_id": "b3:d5442c737775fcad",
-      "semantic_id": "b3:d5442c737775fcad",
+      "stable_id": "b3:d87ec9fc14dfd4e9",
+      "semantic_id": "b3:d87ec9fc14dfd4e9",
       "identity_status": "computed",
-      "lint": "type_accumulation",
-      "group": "tigerstyle::structure",
+      "lint": "bool_naming",
+      "group": "tigerstyle::naming",
       "severity": "warning",
-      "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 1,
-      "column": 1,
-      "message": "module exposes 61 public items (limit: 12) — split unrelated public surface into focused modules",
+      "file": "crates/mneme-prolog/src/induce.rs",
+      "line": 608,
+      "column": 13,
+      "message": "boolean binding `hit_budget` should have a predicate prefix",
       "crate_name": "mneme_prolog"
     },
     {
@@ -663,6 +975,19 @@
       "crate_name": "admission_parity"
     },
     {
+      "stable_id": "b3:df915019aa1ab263",
+      "semantic_id": "b3:df915019aa1ab263",
+      "identity_status": "computed",
+      "lint": "bool_naming",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/induce.rs",
+      "line": 278,
+      "column": 13,
+      "message": "boolean binding `budget_exhausted` should have a predicate prefix",
+      "crate_name": "mneme_prolog"
+    },
+    {
       "stable_id": "b3:dfabbabc21e5675d",
       "semantic_id": "b3:dfabbabc21e5675d",
       "identity_status": "computed",
@@ -670,9 +995,22 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 2770,
+      "line": 2821,
       "column": 20,
       "message": "same-crate enum `RenderStep` is matched exhaustively without a fallback; adding a variant will force this site to change",
+      "crate_name": "mneme_prolog"
+    },
+    {
+      "stable_id": "b3:e24992ee799a6c36",
+      "semantic_id": "b3:e24992ee799a6c36",
+      "identity_status": "computed",
+      "lint": "too_many_parameters",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/induce.rs",
+      "line": 733,
+      "column": 1,
+      "message": "function has 9 parameters (limit: 5) — consider an options struct",
       "crate_name": "mneme_prolog"
     },
     {
@@ -696,7 +1034,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/snapshot.rs",
-      "line": 519,
+      "line": 499,
       "column": 12,
       "message": "condition has 3 boolean operators",
       "crate_name": "mneme_prolog"
@@ -728,6 +1066,19 @@
       "crate_name": "mneme_prolog"
     },
     {
+      "stable_id": "b3:f988c41fd7196bac",
+      "semantic_id": "b3:f988c41fd7196bac",
+      "identity_status": "computed",
+      "lint": "allocation_in_loop",
+      "group": "tigerstyle::performance",
+      "severity": "warning",
+      "file": "crates/mneme-prolog/src/induce.rs",
+      "line": 787,
+      "column": 34,
+      "message": "String allocation constructor runs inside a loop",
+      "crate_name": "mneme_prolog"
+    },
+    {
       "stable_id": "b3:fa58748e6081c856",
       "semantic_id": "b3:fa58748e6081c856",
       "identity_status": "computed",
@@ -735,7 +1086,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-prolog/src/lib.rs",
-      "line": 1739,
+      "line": 1790,
       "column": 5,
       "message": "same-crate enum `Term` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_prolog"

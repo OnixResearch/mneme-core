@@ -757,11 +757,6 @@ impl RecallOptions {
         self.hybrid_fusion = Some(config);
         self
     }
-
-    pub const fn with_persistent_lexical_index(mut self, enabled: bool) -> Self {
-        self.persist_lexical_index = enabled;
-        self
-    }
 }
 
 /// Inspectable planner, analyzer, and query-budget diagnostics for one recall.
@@ -912,6 +907,7 @@ impl LexicalField {
         Self::Metadata,
     ];
 
+    #[allow(unknown_lints, usize_in_public_api)] // indexes per-field arrays
     pub const fn index(self) -> usize {
         self as usize
     }
