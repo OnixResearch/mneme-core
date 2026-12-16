@@ -22,6 +22,7 @@ pub mod payload;
 pub mod portability;
 pub mod requests;
 pub mod timekeeper;
+pub mod vault_derivation;
 #[cfg(feature = "trace-spec")]
 pub mod trace;
 
@@ -79,3 +80,12 @@ pub use requests::{
     CommitCommand, ImportCandidateDraft, PublicationDraft, RecordDraft, SourceBlobDraft,
 };
 pub use timekeeper::{Clock, FixedClock, SystemClock};
+pub use vault_derivation::{
+    ARTIFACT_BELIEF_PROJECTION_TREE, ARTIFACT_BOUNDED_SUMMARIES,
+    ARTIFACT_CANONICAL_FACTS_PRESERVES, ARTIFACT_HYPOTHESES_AND_CONFLICTS, BLAKE3_HEX_LENGTH,
+    COMMIT_DERIVATION_DOMAIN_V1, COMMIT_DERIVATION_SCHEMA_V1, MAXIMUM_FOD_SAMPLER_PARAMS,
+    MAXIMUM_FOD_SAMPLER_PARAM_BYTES, MAXIMUM_VAULT_DERIVATION_PARENTS, SNAPSHOT_TREE_DOMAIN_V1,
+    TREE_DIGEST_DOMAIN_V1, VaultDerivationEnvelopeV1, VaultDerivationError, VaultDerivationKind,
+    VaultDerivationStage, VaultFodProvenance, canonical_tree_digest, is_canonical_blake3_hex,
+    snapshot_tree_id,
+};

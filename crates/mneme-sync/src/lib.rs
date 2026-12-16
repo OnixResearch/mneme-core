@@ -15,6 +15,7 @@
 pub mod blobstore;
 pub mod bundle;
 pub mod capability;
+pub mod derivation_bundle;
 pub mod discovery;
 pub mod error;
 pub mod node;
@@ -34,6 +35,11 @@ pub use blobstore::{DiskBlobEntry, DiskBlobStore, DiskBlobsProtocol, DownloadedB
 pub use bundle::{
     ExportedSyncBundle, IngestedWorkspace, PullDisposition, collect_local_rbsr_set,
     export_scope_to_store, ingest_delta_to_workspace, ingest_downloaded_archive,
+};
+pub use derivation_bundle::{
+    DerivationBundleError, MAXIMUM_SYNC_BUNDLE_CHUNKS, MAXIMUM_SYNC_DERIVATION_CHAIN,
+    SYNC_BUNDLE_ROOT_DOMAIN_V1, SyncBundleChunkRef, SyncDerivationBundleV1,
+    SyncDerivationRecordV1, SyncFodProvenanceV1, compute_bundle_root_blake3,
 };
 pub use capability::{
     CAPABILITY_SCHEMA, CAPABILITY_STORE_SCHEMA, CapabilityAuthority, CapabilityLink,

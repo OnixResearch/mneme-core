@@ -89,6 +89,7 @@ pub fn validate_vault_alias(alias: &str) -> Result<(), Error> {
 pub mod abduction;
 pub mod bounds;
 pub mod causality;
+pub mod counterfactual_rebase;
 pub mod dualgraph;
 pub mod egraph;
 pub mod envelopes;
@@ -125,6 +126,12 @@ pub use causality::{
     DEFAULT_MAX_ADJUSTMENT_SETS, DEFAULT_MAX_BACKDOOR_PATHS, EdgeDirection, EvidenceRegime,
     INTERVENES_ON_RELATION, INTERVENES_ON_RELATION_ALT, IdentifiabilityStatus,
     UNOBSERVED_CONFOUNDER_RELATION, UNOBSERVED_CONFOUNDER_RELATION_ALT,
+};
+pub use counterfactual_rebase::{
+    BitemporalPoint, CounterfactualRebaseError, CounterfactualRebaseReport,
+    CounterfactualRetraction, DEFAULT_MAX_REBASE_FACTS, DEFAULT_MAX_REBASE_ROUNDS,
+    PARTITION_FACTS_DOMAIN_V1, RebaseLimits, RebasedBelief, VAULT_STATE_DOMAIN_V1,
+    VaultEventKind, VaultHistoryEvent, rebase_counterfactual_retraction,
 };
 pub use dualgraph::{
     ANCHORED_TO_PREDICATE, ANCHORED_TO_RELATION, ASSET_ENTITY_TYPES, ASSET_PREDICATE, AssetKind,
