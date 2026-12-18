@@ -234,7 +234,10 @@ pub fn snapshot_tree_id(snapshot: &crate::Snapshot) -> String {
         }
         None => frame.bytes("has_parent", &[0]),
     }
-    frame.text("manifest_algorithm", snapshot.manifest_digest.algorithm().symbol());
+    frame.text(
+        "manifest_algorithm",
+        snapshot.manifest_digest.algorithm().symbol(),
+    );
     frame.text("manifest_digest", &snapshot.manifest_digest.to_hex());
     frame.bytes(
         "eligibility_generation",
@@ -425,7 +428,11 @@ impl VaultDerivationEnvelopeV1 {
                 field: "output_tree_id",
             });
         }
-        validate_fod_provenance(self.kind, &self.output_tree_id, self.fod_provenance.as_ref())
+        validate_fod_provenance(
+            self.kind,
+            &self.output_tree_id,
+            self.fod_provenance.as_ref(),
+        )
     }
 
     /// Validate and compute the deterministic canonical `derivation_id` (64-char lowercase
@@ -717,7 +724,10 @@ fn validate_fod_provenance(
     }
 }
 
-fn expect_string(value: &mneme_core::Value, field: &'static str) -> Result<String, VaultDerivationError> {
+fn expect_string(
+    value: &mneme_core::Value,
+    field: &'static str,
+) -> Result<String, VaultDerivationError> {
     value
         .as_string()
         .map(ToOwned::to_owned)
@@ -735,9 +745,9 @@ fn expect_symbol<'a>(
 }
 
 fn expect_u64(value: &mneme_core::Value, field: &'static str) -> Result<u64, VaultDerivationError> {
-    let integer = value
-        .as_integer()
-        .ok_or_else(|| VaultDerivationError::InvalidEncoding(format!("{field} must be an integer")))?;
+    let integer = value.as_integer().ok_or_else(|| {
+        VaultDerivationError::InvalidEncoding(format!("{field} must be an integer"))
+    })?;
     integer
         .to_string()
         .parse::<u64>()
@@ -816,14 +826,23 @@ impl CanonicalFrame {
         self.bytes(label, value.as_bytes());
     }
 
+    fn encode_len_le(value: usize) -> [u8; 8] {
+        const { assert!(usize::BITS <= u64::BITS) };
+        let mut bytes = [0u8; 8];
+        for (dst, src) in bytes.iter_mut().zip(value.to_le_bytes()) {
+            *dst = src;
+        }
+        bytes
+    }
+
     fn count(&mut self, label: &str, count: usize) {
-        let encoded = u64::try_from(count).unwrap_or(u64::MAX);
-        self.bytes(label, &encoded.to_le_bytes());
+        let encoded = Self::encode_len_le(count);
+        self.bytes(label, &encoded);
     }
 
     fn part(&mut self, value: &[u8]) {
-        let length = u64::try_from(value.len()).unwrap_or(u64::MAX);
-        self.0.update(&length.to_le_bytes());
+        let length = Self::encode_len_le(value.len());
+        self.0.update(&length);
         self.0.update(value);
     }
 
@@ -882,7 +901,10 @@ mod tests {
         )
         .expect("doc_extract envelope should validate");
         assert_eq!(doc_drv.kind, VaultDerivationKind::HermeticRecipe);
-        assert_eq!(doc_drv.output_artifact_name, ARTIFACT_CANONICAL_FACTS_PRESERVES);
+        assert_eq!(
+            doc_drv.output_artifact_name,
+            ARTIFACT_CANONICAL_FACTS_PRESERVES
+        );
         assert!(doc_drv.verify_output_bytes(&facts_bytes).is_ok());
 
         let beliefs_bytes = mneme_core::encode(&mneme_core::Value::record_named(
@@ -898,8 +920,14 @@ mod tests {
         )
         .expect("datalog_projection envelope should validate");
         assert_eq!(datalog_drv.kind, VaultDerivationKind::HermeticRecipe);
-        assert_eq!(datalog_drv.parent_tree_ids, vec![doc_drv.output_tree_id.clone()]);
-        assert_eq!(datalog_drv.output_artifact_name, ARTIFACT_BELIEF_PROJECTION_TREE);
+        assert_eq!(
+            datalog_drv.parent_tree_ids,
+            vec![doc_drv.output_tree_id.clone()]
+        );
+        assert_eq!(
+            datalog_drv.output_artifact_name,
+            ARTIFACT_BELIEF_PROJECTION_TREE
+        );
         assert!(datalog_drv.verify_output_bytes(&beliefs_bytes).is_ok());
 
         let doc_id_1 = doc_drv.derivation_id().expect("doc drv_id");
@@ -1059,15 +1087,13 @@ mod tests {
         let encoded_a = fod.to_preserves_bytes().expect("encode A");
         let encoded_b = fod.to_preserves_bytes().expect("encode B");
         assert_eq!(encoded_a, encoded_b);
-        let decoded = VaultDerivationEnvelopeV1::from_preserves_bytes(&encoded_a)
-            .expect("decode Preserves");
+        let decoded =
+            VaultDerivationEnvelopeV1::from_preserves_bytes(&encoded_a).expect("decode Preserves");
         assert_eq!(decoded, fod);
         assert_eq!(decoded.derivation_id(), fod.derivation_id());
 
         // Mantle commit-derivation.v1 JSON projection check
-        let json = fod
-            .to_mantle_commit_derivation_json()
-            .expect("mantle json");
+        let json = fod.to_mantle_commit_derivation_json().expect("mantle json");
         assert!(json.contains("\"schema_version\":\"mantle.vcs.commit-derivation.v1\""));
         assert!(json.contains("\"mode\":\"fod_inference\""));
         assert!(json.contains(&format!("\"expected_tree_id\":\"{expected_tree}\"")));

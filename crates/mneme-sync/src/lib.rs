@@ -36,11 +36,6 @@ pub use bundle::{
     ExportedSyncBundle, IngestedWorkspace, PullDisposition, collect_local_rbsr_set,
     export_scope_to_store, ingest_delta_to_workspace, ingest_downloaded_archive,
 };
-pub use derivation_bundle::{
-    DerivationBundleError, MAXIMUM_SYNC_BUNDLE_CHUNKS, MAXIMUM_SYNC_DERIVATION_CHAIN,
-    SYNC_BUNDLE_ROOT_DOMAIN_V1, SyncBundleChunkRef, SyncDerivationBundleV1,
-    SyncDerivationRecordV1, SyncFodProvenanceV1, compute_bundle_root_blake3,
-};
 pub use capability::{
     CAPABILITY_SCHEMA, CAPABILITY_STORE_SCHEMA, CapabilityAuthority, CapabilityLink,
     CapabilityScope, CapabilitySignature, CapabilityStore, CapabilityToken, DelegateRequest,
@@ -57,6 +52,11 @@ pub use capability::{
     canonical_token_digest, decode_and_verify_rcan_bridge, decode_rcan_bridge_token,
     encode_to_rcan_bridge, generate_token_id, generate_tombstone_id, timestamp_to_epoch_secs,
     verify_capability, verify_capability_with_policy,
+};
+pub use derivation_bundle::{
+    DerivationBundleError, MAXIMUM_SYNC_BUNDLE_CHUNKS, MAXIMUM_SYNC_DERIVATION_CHAIN,
+    SYNC_BUNDLE_ROOT_DOMAIN_V1, SyncBundleChunkRef, SyncDerivationBundleV1, SyncDerivationRecordV1,
+    SyncFodProvenanceV1, compute_bundle_root_blake3,
 };
 pub use discovery::{
     BLINDED_ANNOUNCEMENT_VERSION, BlindedAnnouncement, BlindedDhtConfig, BlindedDiscoveryStore,

@@ -145,7 +145,10 @@ pub enum CounterfactualRebaseError {
     #[error("rule bundle is not stratifiable due to negative cycle involving predicate {0}")]
     UnstratifiableProgram(String),
     #[error("unsupported rule literal in counterfactual rebase for rule {rule_id}: {reason}")]
-    UnsupportedRuleLiteral { rule_id: String, reason: &'static str },
+    UnsupportedRuleLiteral {
+        rule_id: String,
+        reason: &'static str,
+    },
     #[error("rule {rule_id} has unsafe head variable {variable}")]
     UnsafeRuleVariable { rule_id: String, variable: String },
     #[error("retraction target claim_id must be non-empty")]
@@ -1132,8 +1135,16 @@ mod tests {
         );
         assert!(before_window.invalidated_partitions.is_empty());
         assert!(before_window.retracted_transitive.is_empty());
-        assert!(before_window.early_cutoff_partitions.contains("partition-a"));
-        assert!(before_window.early_cutoff_partitions.contains("partition-b"));
+        assert!(
+            before_window
+                .early_cutoff_partitions
+                .contains("partition-a")
+        );
+        assert!(
+            before_window
+                .early_cutoff_partitions
+                .contains("partition-b")
+        );
 
         // Valid-time 700 is inside retracted window [600, 1000) -> transitive retraction fires!
         let inside_window = rebase_counterfactual_retraction(

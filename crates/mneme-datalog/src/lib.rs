@@ -130,8 +130,8 @@ pub use causality::{
 pub use counterfactual_rebase::{
     BitemporalPoint, CounterfactualRebaseError, CounterfactualRebaseReport,
     CounterfactualRetraction, DEFAULT_MAX_REBASE_FACTS, DEFAULT_MAX_REBASE_ROUNDS,
-    PARTITION_FACTS_DOMAIN_V1, RebaseLimits, RebasedBelief, VAULT_STATE_DOMAIN_V1,
-    VaultEventKind, VaultHistoryEvent, rebase_counterfactual_retraction,
+    PARTITION_FACTS_DOMAIN_V1, RebaseLimits, RebasedBelief, VAULT_STATE_DOMAIN_V1, VaultEventKind,
+    VaultHistoryEvent, rebase_counterfactual_retraction,
 };
 pub use dualgraph::{
     ANCHORED_TO_PREDICATE, ANCHORED_TO_RELATION, ASSET_ENTITY_TYPES, ASSET_PREDICATE, AssetKind,

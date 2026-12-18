@@ -273,9 +273,12 @@ impl SyncDerivationBundleV1 {
             });
         }
 
-        let computed_archive_hash = iroh_blobs::Hash::from_bytes(*full_hasher.finalize().as_bytes());
+        let computed_archive_hash =
+            iroh_blobs::Hash::from_bytes(*full_hasher.finalize().as_bytes());
         let declared_archive_hash = info.parsed_bundle_hash().map_err(|error| {
-            DerivationBundleError::InvalidMetadata(format!("invalid VaultSnapshotInfo hash: {error}"))
+            DerivationBundleError::InvalidMetadata(format!(
+                "invalid VaultSnapshotInfo hash: {error}"
+            ))
         })?;
         if computed_archive_hash != declared_archive_hash {
             return Err(DerivationBundleError::ArchiveHashMismatch {
@@ -359,14 +362,12 @@ impl SyncDerivationBundleV1 {
         crate::protocol::parse_scope_id(&self.scope).map_err(|error| {
             DerivationBundleError::InvalidMetadata(format!("invalid scope: {error}"))
         })?;
-        let snapshot_revision =
-            mneme_core::WorkspaceRevisionId::from_hex(&self.snapshot_revision).map_err(
-                |reason| {
-                    DerivationBundleError::InvalidMetadata(format!(
-                        "invalid snapshot_revision: {reason}"
-                    ))
-                },
-            )?;
+        let snapshot_revision = mneme_core::WorkspaceRevisionId::from_hex(&self.snapshot_revision)
+            .map_err(|reason| {
+                DerivationBundleError::InvalidMetadata(format!(
+                    "invalid snapshot_revision: {reason}"
+                ))
+            })?;
         if !mneme_store::is_canonical_blake3_hex(&self.snapshot_tree_id) {
             return Err(DerivationBundleError::InvalidDigest {
                 field: "snapshot_tree_id",
@@ -689,9 +690,11 @@ mod tests {
         let decoded: SyncDerivationBundleV1 =
             serde_json::from_str(&json).expect("deserialize bundle");
         assert_eq!(decoded, bundle);
-        assert!(decoded
-            .verify_with_chunks(&chunk_slices, Some(&trusted_tools))
-            .is_ok());
+        assert!(
+            decoded
+                .verify_with_chunks(&chunk_slices, Some(&trusted_tools))
+                .is_ok()
+        );
     }
 
     #[test]
