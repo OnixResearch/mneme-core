@@ -10,7 +10,7 @@
     "profile_hash": "b3:d6892204653c6bee4fb75d4ef72b10909294f65ee5030a4d053f12dbd7869631",
     "config_hash": "b3:c92c8bf080c84dc916d7f94150099c575058d2d74b7bf0fd2c4dd6acdf6c2abb"
   },
-  "baseline_hash": "b3:f0f22d5b7ea2fbcc038a0ed9d9bcda8ccdfc6037d7ea205115b698d78686d29e",
+  "baseline_hash": "b3:c24b0d6704cca28c1b06895202a122534337efaebc4cbee8f19d779a57b7e02a",
   "findings": [
     {
       "stable_id": "b3:016ce720b69fea18",
@@ -182,6 +182,19 @@
       "crate_name": "mneme_sync"
     },
     {
+      "stable_id": "b3:0bb1f24585c48336",
+      "semantic_id": "b3:0bb1f24585c48336",
+      "identity_status": "computed",
+      "lint": "function_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-sync/src/derivation_bundle.rs",
+      "line": 593,
+      "column": 7,
+      "message": "function `build_fixture` is 81 lines (limit: 70)",
+      "crate_name": "mneme_sync"
+    },
+    {
       "stable_id": "b3:0c70475aab84d5a9",
       "semantic_id": "b3:0c70475aab84d5a9",
       "identity_status": "computed",
@@ -325,6 +338,19 @@
       "crate_name": "mneme_sync"
     },
     {
+      "stable_id": "b3:180a4dccf78948be",
+      "semantic_id": "b3:180a4dccf78948be",
+      "identity_status": "computed",
+      "lint": "function_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-sync/src/derivation_bundle.rs",
+      "line": 351,
+      "column": 85,
+      "message": "function `verify_metadata` is 127 lines (limit: 70)",
+      "crate_name": "mneme_sync"
+    },
+    {
       "stable_id": "b3:180c8c95879432de",
       "semantic_id": "b3:180c8c95879432de",
       "identity_status": "computed",
@@ -334,6 +360,19 @@
       "file": "crates/mneme-sync/src/remote/archive.rs",
       "line": 632,
       "column": 40,
+      "message": "String allocation constructor runs inside a loop",
+      "crate_name": "mneme_sync"
+    },
+    {
+      "stable_id": "b3:18ea13bddd8ad413",
+      "semantic_id": "b3:18ea13bddd8ad413",
+      "identity_status": "computed",
+      "lint": "allocation_in_loop",
+      "group": "tigerstyle::performance",
+      "severity": "warning",
+      "file": "crates/mneme-sync/src/derivation_bundle.rs",
+      "line": 267,
+      "column": 54,
       "message": "String allocation constructor runs inside a loop",
       "crate_name": "mneme_sync"
     },
@@ -362,6 +401,32 @@
       "column": 66,
       "message": "String allocation constructor runs inside a loop",
       "crate_name": "ca_remote"
+    },
+    {
+      "stable_id": "b3:1b6511ef8d4c2ebd",
+      "semantic_id": "b3:1b6511ef8d4c2ebd",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-sync/src/derivation_bundle.rs",
+      "line": 682,
+      "column": 5,
+      "message": "item name `valid_bundle_verifies_and_matches_mneme_store_derivation_ids` repeats `bundle` from ancestor path segment `derivation_bundle`",
+      "crate_name": "mneme_sync"
+    },
+    {
+      "stable_id": "b3:1e706482acb70439",
+      "semantic_id": "b3:1e706482acb70439",
+      "identity_status": "computed",
+      "lint": "function_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-sync/src/derivation_bundle.rs",
+      "line": 246,
+      "column": 46,
+      "message": "function `from_snapshot_and_chunks` is 79 lines (limit: 70)",
+      "crate_name": "mneme_sync"
     },
     {
       "stable_id": "b3:1eddb304352de6bf",
@@ -741,6 +806,19 @@
       "crate_name": "mneme_sync"
     },
     {
+      "stable_id": "b3:3a6f2ee314decfe5",
+      "semantic_id": "b3:3a6f2ee314decfe5",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-sync/src/derivation_bundle.rs",
+      "line": 170,
+      "column": 1,
+      "message": "item name `DerivationBundleError` repeats `derivation` from ancestor path segment `derivation_bundle`",
+      "crate_name": "mneme_sync"
+    },
+    {
       "stable_id": "b3:3b74a9a5aff68d50",
       "semantic_id": "b3:3b74a9a5aff68d50",
       "identity_status": "computed",
@@ -894,6 +972,19 @@
       "line": 670,
       "column": 1,
       "message": "item name `BlindedReplayGuard` repeats `blinded` from ancestor path segment `blinded`",
+      "crate_name": "mneme_sync"
+    },
+    {
+      "stable_id": "b3:470fe4381bc4375a",
+      "semantic_id": "b3:470fe4381bc4375a",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-sync/src/derivation_bundle.rs",
+      "line": 23,
+      "column": 1,
+      "message": "item name `SyncBundleChunkRef` repeats `sync` from ancestor path segment `mneme_sync`",
       "crate_name": "mneme_sync"
     },
     {
@@ -1181,6 +1272,19 @@
       "column": 28,
       "message": "`.expect()` in production code will panic on failure",
       "crate_name": "ca_remote"
+    },
+    {
+      "stable_id": "b3:575ad4f3e68a7389",
+      "semantic_id": "b3:575ad4f3e68a7389",
+      "identity_status": "computed",
+      "lint": "explicit_defaults",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-sync/src/derivation_bundle.rs",
+      "line": 77,
+      "column": 5,
+      "message": "implicit default on external type — construct with explicit values",
+      "crate_name": "mneme_sync"
     },
     {
       "stable_id": "b3:58f6185ba6f9aa72",
@@ -1690,6 +1794,19 @@
       "crate_name": "mneme_sync"
     },
     {
+      "stable_id": "b3:83bf23625e80cb40",
+      "semantic_id": "b3:83bf23625e80cb40",
+      "identity_status": "computed",
+      "lint": "allocation_in_loop",
+      "group": "tigerstyle::performance",
+      "severity": "warning",
+      "file": "crates/mneme-sync/src/derivation_bundle.rs",
+      "line": 513,
+      "column": 39,
+      "message": "String allocation constructor runs inside a loop",
+      "crate_name": "mneme_sync"
+    },
+    {
       "stable_id": "b3:83ea7264839a5387",
       "semantic_id": "b3:83ea7264839a5387",
       "identity_status": "computed",
@@ -1882,6 +1999,19 @@
       "line": 571,
       "column": 64,
       "message": "function `put_blob` is 91 lines (limit: 70)",
+      "crate_name": "mneme_sync"
+    },
+    {
+      "stable_id": "b3:8f645a9d0f456bf7",
+      "semantic_id": "b3:8f645a9d0f456bf7",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-sync/src/derivation_bundle.rs",
+      "line": 749,
+      "column": 5,
+      "message": "item name `tampered_derivation_id_or_broken_chain_fails_closed` repeats `derivation` from ancestor path segment `derivation_bundle`",
       "crate_name": "mneme_sync"
     },
     {
@@ -2093,6 +2223,19 @@
       "crate_name": "mneme_sync"
     },
     {
+      "stable_id": "b3:9c80d75d354ff32a",
+      "semantic_id": "b3:9c80d75d354ff32a",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-sync/src/derivation_bundle.rs",
+      "line": 67,
+      "column": 1,
+      "message": "item name `SyncDerivationRecordV1` repeats `sync` from ancestor path segment `mneme_sync`",
+      "crate_name": "mneme_sync"
+    },
+    {
       "stable_id": "b3:9ced66ba825d95e2",
       "semantic_id": "b3:9ced66ba825d95e2",
       "identity_status": "computed",
@@ -2129,6 +2272,19 @@
       "line": 178,
       "column": 13,
       "message": "foreign enum `iroh::TransportAddr` uses a `_` catch-all arm; handle new variants explicitly or document the fallback",
+      "crate_name": "mneme_sync"
+    },
+    {
+      "stable_id": "b3:9faff9808897694b",
+      "semantic_id": "b3:9faff9808897694b",
+      "identity_status": "computed",
+      "lint": "underscore_in_module_filename",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-sync/src/derivation_bundle.rs",
+      "line": 1,
+      "column": 1,
+      "message": "module filename `derivation_bundle.rs` contains an underscore; prefer `derivation/bundle.rs`",
       "crate_name": "mneme_sync"
     },
     {
@@ -2272,6 +2428,19 @@
       "line": 796,
       "column": 1,
       "message": "item name `BlindedStoreInner` repeats `blinded` from ancestor path segment `blinded`",
+      "crate_name": "mneme_sync"
+    },
+    {
+      "stable_id": "b3:a9206e6ef49e5251",
+      "semantic_id": "b3:a9206e6ef49e5251",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-sync/src/derivation_bundle.rs",
+      "line": 214,
+      "column": 1,
+      "message": "item name `compute_bundle_root_blake3` repeats `bundle` from ancestor path segment `derivation_bundle`",
       "crate_name": "mneme_sync"
     },
     {
@@ -2480,6 +2649,19 @@
       "line": 796,
       "column": 33,
       "message": "unprotected unsigned addition may overflow",
+      "crate_name": "mneme_sync"
+    },
+    {
+      "stable_id": "b3:b53027cd29d61171",
+      "semantic_id": "b3:b53027cd29d61171",
+      "identity_status": "computed",
+      "lint": "non_trait_imports",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-sync/src/derivation_bundle.rs",
+      "line": 8,
+      "column": 24,
+      "message": "non-trait import `BTreeMap` hides the owner path; prefer the qualified path at the use site",
       "crate_name": "mneme_sync"
     },
     {
@@ -2912,6 +3094,32 @@
       "crate_name": "mneme_sync"
     },
     {
+      "stable_id": "b3:d31096279d11f924",
+      "semantic_id": "b3:d31096279d11f924",
+      "identity_status": "computed",
+      "lint": "allocation_in_loop",
+      "group": "tigerstyle::performance",
+      "severity": "warning",
+      "file": "crates/mneme-sync/src/derivation_bundle.rs",
+      "line": 259,
+      "column": 54,
+      "message": "String allocation constructor runs inside a loop",
+      "crate_name": "mneme_sync"
+    },
+    {
+      "stable_id": "b3:d3eb2df48c4f4794",
+      "semantic_id": "b3:d3eb2df48c4f4794",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-sync/src/derivation_bundle.rs",
+      "line": 32,
+      "column": 1,
+      "message": "item name `SyncFodProvenanceV1` repeats `sync` from ancestor path segment `mneme_sync`",
+      "crate_name": "mneme_sync"
+    },
+    {
       "stable_id": "b3:d4313925891f472c",
       "semantic_id": "b3:d4313925891f472c",
       "identity_status": "computed",
@@ -2935,6 +3143,19 @@
       "line": 345,
       "column": 49,
       "message": "function `build_signed_request` is 75 lines (limit: 70)",
+      "crate_name": "mneme_sync"
+    },
+    {
+      "stable_id": "b3:d671cedb77533622",
+      "semantic_id": "b3:d671cedb77533622",
+      "identity_status": "computed",
+      "lint": "non_trait_imports",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-sync/src/derivation_bundle.rs",
+      "line": 8,
+      "column": 34,
+      "message": "non-trait import `BTreeSet` hides the owner path; prefer the qualified path at the use site",
       "crate_name": "mneme_sync"
     },
     {
@@ -3029,6 +3250,19 @@
       "crate_name": "mneme_sync"
     },
     {
+      "stable_id": "b3:de1ea15ae492933d",
+      "semantic_id": "b3:de1ea15ae492933d",
+      "identity_status": "computed",
+      "lint": "allocation_in_loop",
+      "group": "tigerstyle::performance",
+      "severity": "warning",
+      "file": "crates/mneme-sync/src/derivation_bundle.rs",
+      "line": 262,
+      "column": 54,
+      "message": "String allocation constructor runs inside a loop",
+      "crate_name": "mneme_sync"
+    },
+    {
       "stable_id": "b3:de836dd6024665f3",
       "semantic_id": "b3:de836dd6024665f3",
       "identity_status": "computed",
@@ -3055,6 +3289,19 @@
       "crate_name": "ca_remote"
     },
     {
+      "stable_id": "b3:e0fd7cc8d82b3641",
+      "semantic_id": "b3:e0fd7cc8d82b3641",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-sync/src/derivation_bundle.rs",
+      "line": 153,
+      "column": 1,
+      "message": "item name `SyncDerivationBundleV1` repeats `sync` from ancestor path segment `mneme_sync`",
+      "crate_name": "mneme_sync"
+    },
+    {
       "stable_id": "b3:e117d5136c662a41",
       "semantic_id": "b3:e117d5136c662a41",
       "identity_status": "computed",
@@ -3065,6 +3312,19 @@
       "line": 10,
       "column": 5,
       "message": "non-trait import `BoundedReplayGuard` hides the owner path; prefer the qualified path at the use site",
+      "crate_name": "mneme_sync"
+    },
+    {
+      "stable_id": "b3:e19558757b6ca759",
+      "semantic_id": "b3:e19558757b6ca759",
+      "identity_status": "computed",
+      "lint": "allocation_in_loop",
+      "group": "tigerstyle::performance",
+      "severity": "warning",
+      "file": "crates/mneme-sync/src/derivation_bundle.rs",
+      "line": 265,
+      "column": 32,
+      "message": "String allocation constructor runs inside a loop",
       "crate_name": "mneme_sync"
     },
     {
@@ -3250,6 +3510,19 @@
       "crate_name": "mneme_sync"
     },
     {
+      "stable_id": "b3:e95755afe1addf75",
+      "semantic_id": "b3:e95755afe1addf75",
+      "identity_status": "computed",
+      "lint": "module_file_count",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-sync/src/blobstore.rs",
+      "line": 1,
+      "column": 1,
+      "message": "module directory `crates/mneme-sync/src` contains 13 Rust source files (limit: 7)",
+      "crate_name": "mneme_sync"
+    },
+    {
       "stable_id": "b3:e9d7af03955f99e5",
       "semantic_id": "b3:e9d7af03955f99e5",
       "identity_status": "computed",
@@ -3377,19 +3650,6 @@
       "line": 704,
       "column": 96,
       "message": "function `decode_suppression_ledger_v2` is 74 lines (limit: 70)",
-      "crate_name": "mneme_sync"
-    },
-    {
-      "stable_id": "b3:f1bcc2ca060e8a4a",
-      "semantic_id": "b3:f1bcc2ca060e8a4a",
-      "identity_status": "computed",
-      "lint": "module_file_count",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "crates/mneme-sync/src/blobstore.rs",
-      "line": 1,
-      "column": 1,
-      "message": "module directory `crates/mneme-sync/src` contains 12 Rust source files (limit: 7)",
       "crate_name": "mneme_sync"
     },
     {

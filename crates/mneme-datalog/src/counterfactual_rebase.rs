@@ -822,6 +822,15 @@ fn eval_compare(op: crate::CompareOp, left: &mneme_core::Value, right: &mneme_co
     }
 }
 
+fn encode_len_le(value: usize) -> [u8; 8] {
+    const { assert!(usize::BITS <= u64::BITS) };
+    let mut bytes = [0u8; 8];
+    for (dst, src) in bytes.iter_mut().zip(value.to_le_bytes()) {
+        *dst = src;
+    }
+    bytes
+}
+
 fn hash_partition_facts(
     partition: &str,
     rows: &[(String, Vec<mneme_core::Value>, crate::EpistemicStatus)],
@@ -829,8 +838,8 @@ fn hash_partition_facts(
     let mut hasher = blake3::Hasher::new();
     hasher.update(PARTITION_FACTS_DOMAIN_V1.as_bytes());
     hash_part(&mut hasher, partition.as_bytes());
-    let count = u64::try_from(rows.len()).unwrap_or(u64::MAX);
-    hash_part(&mut hasher, &count.to_le_bytes());
+    let count = encode_len_le(rows.len());
+    hash_part(&mut hasher, &count);
     for (predicate, terms, epistemic) in rows {
         hash_part(&mut hasher, predicate.as_bytes());
         let encoded_terms = mneme_core::encode(&mneme_core::Value::sequence(terms.clone()));
@@ -848,8 +857,8 @@ fn hash_partition_facts(
 fn hash_vault_state(partition_digests: &BTreeMap<String, String>) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(VAULT_STATE_DOMAIN_V1.as_bytes());
-    let count = u64::try_from(partition_digests.len()).unwrap_or(u64::MAX);
-    hash_part(&mut hasher, &count.to_le_bytes());
+    let count = encode_len_le(partition_digests.len());
+    hash_part(&mut hasher, &count);
     for (partition, digest) in partition_digests {
         hash_part(&mut hasher, partition.as_bytes());
         hash_part(&mut hasher, digest.as_bytes());
@@ -858,8 +867,8 @@ fn hash_vault_state(partition_digests: &BTreeMap<String, String>) -> String {
 }
 
 fn hash_part(hasher: &mut blake3::Hasher, value: &[u8]) {
-    let len = u64::try_from(value.len()).unwrap_or(u64::MAX);
-    hasher.update(&len.to_le_bytes());
+    let len = encode_len_le(value.len());
+    hasher.update(&len);
     hasher.update(value);
 }
 

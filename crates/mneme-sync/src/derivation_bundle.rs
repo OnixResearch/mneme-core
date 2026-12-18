@@ -494,13 +494,13 @@ impl SyncDerivationBundleV1 {
         let envelopes = self.verify_metadata(trusted_tool_closures)?;
         if chunk_payloads.len() != self.chunks.len() {
             return Err(DerivationBundleError::ChunkCountMismatch {
-                expected: u64::try_from(self.chunks.len()).unwrap_or(u64::MAX),
-                received: u64::try_from(chunk_payloads.len()).unwrap_or(u64::MAX),
+                expected: usize_to_u64(self.chunks.len()),
+                received: usize_to_u64(chunk_payloads.len()),
             });
         }
         let mut full_hasher = blake3::Hasher::new();
         for (chunk_ref, payload) in self.chunks.iter().zip(chunk_payloads.iter()) {
-            let observed_len = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+            let observed_len = usize_to_u64(payload.len());
             if observed_len != chunk_ref.byte_length {
                 return Err(DerivationBundleError::ChunkTampered {
                     index: chunk_ref.index,
@@ -535,6 +535,15 @@ impl SyncDerivationBundleV1 {
     }
 }
 
+fn usize_to_u64(value: usize) -> u64 {
+    const { assert!(usize::BITS <= u64::BITS) };
+    let mut bytes = [0u8; 8];
+    for (dst, src) in bytes.iter_mut().zip(value.to_le_bytes()) {
+        *dst = src;
+    }
+    u64::from_le_bytes(bytes)
+}
+
 struct CanonicalFrame(blake3::Hasher);
 
 impl CanonicalFrame {
@@ -554,12 +563,12 @@ impl CanonicalFrame {
     }
 
     fn count(&mut self, label: &str, count: usize) {
-        let encoded = u64::try_from(count).unwrap_or(u64::MAX);
+        let encoded = usize_to_u64(count);
         self.bytes(label, &encoded.to_le_bytes());
     }
 
     fn part(&mut self, value: &[u8]) {
-        let length = u64::try_from(value.len()).unwrap_or(u64::MAX);
+        let length = usize_to_u64(value.len());
         self.0.update(&length.to_le_bytes());
         self.0.update(value);
     }

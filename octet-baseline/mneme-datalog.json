@@ -10,7 +10,7 @@
     "profile_hash": "b3:3626937a7bdf613d21682ea7d0c423f2a9387cd44f26e6984f3464ce8b2b4854",
     "config_hash": "b3:d1ceee4051a80362ca0827d08b581c0cc8796f9555a326407b9e22ecf3c7d654"
   },
-  "baseline_hash": "b3:0fd71d6ffafd5eddff9b46ff368127b8dcb964567b01545dae68b2e51529e163",
+  "baseline_hash": "b3:0df4d3e1442b184352496ea9245380a85c684235c655fa36ac2da7c879f170de",
   "findings": [
     {
       "stable_id": "b3:003422a6849a3c22",
@@ -62,6 +62,19 @@
       "line": 89,
       "column": 9,
       "message": "same-crate enum `relation::TupleStorage` is matched exhaustively without a fallback; adding a variant will force this site to change",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:00d3694bc65b59dc",
+      "semantic_id": "b3:00d3694bc65b59dc",
+      "identity_status": "computed",
+      "lint": "fragile_exhaustive_enum_match",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 780,
+      "column": 9,
+      "message": "same-crate enum `Term` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_datalog"
     },
     {
@@ -124,7 +137,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 900,
+      "line": 907,
       "column": 5,
       "message": "`#[allow(...)]` without justification comment",
       "crate_name": "mneme_datalog"
@@ -189,7 +202,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 2144,
+      "line": 2151,
       "column": 24,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -413,6 +426,19 @@
       "line": 117,
       "column": 56,
       "message": "function `classify_unit` is 117 lines (limit: 70)",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:07181f58dfe8fac9",
+      "semantic_id": "b3:07181f58dfe8fac9",
+      "identity_status": "computed",
+      "lint": "unbounded_collection_growth",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 665,
+      "column": 47,
+      "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "mneme_datalog"
     },
     {
@@ -819,6 +845,32 @@
       "crate_name": "mneme_datalog"
     },
     {
+      "stable_id": "b3:102bab5cadbb0f28",
+      "semantic_id": "b3:102bab5cadbb0f28",
+      "identity_status": "computed",
+      "lint": "unbounded_collection_growth",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 666,
+      "column": 60,
+      "message": "collection grows in loop without a prior reservation or explicit local bound",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:1040d9ba38644f95",
+      "semantic_id": "b3:1040d9ba38644f95",
+      "identity_status": "computed",
+      "lint": "unbounded_collection_growth",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 699,
+      "column": 21,
+      "message": "collection grows in loop without a prior reservation or explicit local bound",
+      "crate_name": "mneme_datalog"
+    },
+    {
       "stable_id": "b3:105304cc72589d32",
       "semantic_id": "b3:105304cc72589d32",
       "identity_status": "computed",
@@ -904,7 +956,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 2702,
+      "line": 2709,
       "column": 16,
       "message": "condition has 3 boolean operators",
       "crate_name": "mneme_datalog"
@@ -956,7 +1008,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1745,
+      "line": 1752,
       "column": 31,
       "message": "function `build_internal` is 91 lines (limit: 70)",
       "crate_name": "mneme_datalog"
@@ -1034,7 +1086,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 101,
+      "line": 102,
       "column": 1,
       "message": "module exposes 16 public items (limit: 12) — split unrelated public surface into focused modules",
       "crate_name": "mneme_datalog"
@@ -1076,6 +1128,19 @@
       "line": 1672,
       "column": 12,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:16a2d672e5c5be21",
+      "semantic_id": "b3:16a2d672e5c5be21",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 75,
+      "column": 1,
+      "message": "item name `CounterfactualRetraction` repeats `counterfactual` from ancestor path segment `counterfactual_rebase`",
       "crate_name": "mneme_datalog"
     },
     {
@@ -1632,7 +1697,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 2714,
+      "line": 2721,
       "column": 24,
       "message": "conditional nesting is 4 levels deep (limit: 3)",
       "crate_name": "mneme_datalog"
@@ -2184,6 +2249,19 @@
       "crate_name": "mneme_datalog"
     },
     {
+      "stable_id": "b3:29b56599fb987b3c",
+      "semantic_id": "b3:29b56599fb987b3c",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 86,
+      "column": 1,
+      "message": "item name `RebaseLimits` repeats `rebase` from ancestor path segment `counterfactual_rebase`",
+      "crate_name": "mneme_datalog"
+    },
+    {
       "stable_id": "b3:29c23d9a968d8251",
       "semantic_id": "b3:29c23d9a968d8251",
       "identity_status": "computed",
@@ -2431,19 +2509,6 @@
       "crate_name": "mneme_datalog"
     },
     {
-      "stable_id": "b3:2e075769acdc20aa",
-      "semantic_id": "b3:2e075769acdc20aa",
-      "identity_status": "computed",
-      "lint": "type_accumulation",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1,
-      "column": 1,
-      "message": "module exposes 288 public items (limit: 12) — split unrelated public surface into focused modules",
-      "crate_name": "mneme_datalog"
-    },
-    {
       "stable_id": "b3:2f43ce0669c3dd7e",
       "semantic_id": "b3:2f43ce0669c3dd7e",
       "identity_status": "computed",
@@ -2454,6 +2519,19 @@
       "line": 229,
       "column": 1,
       "message": "item name `entity_resolution_bundle` repeats `resolution` from ancestor path segment `resolution`",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:2f7658ca91235cc2",
+      "semantic_id": "b3:2f7658ca91235cc2",
+      "identity_status": "computed",
+      "lint": "unbounded_collection_growth",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 277,
+      "column": 13,
+      "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "mneme_datalog"
     },
     {
@@ -2581,7 +2659,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 3012,
+      "line": 3019,
       "column": 9,
       "message": "core scope constructs concrete type `mneme_store::WorkspaceConfig`; inject the dependency through a port or capability",
       "crate_name": "mneme_datalog"
@@ -3035,9 +3113,9 @@
       "lint": "concrete_construction_in_core",
       "group": "tigerstyle::structure",
       "severity": "warning",
-      "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1770,
-      "column": 30,
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 838,
+      "column": 22,
       "message": "core scope constructs concrete type `blake3::Hasher`; inject the dependency through a port or capability",
       "crate_name": "mneme_datalog"
     },
@@ -3556,7 +3634,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 99,
+      "line": 100,
       "column": 1,
       "message": "module exposes 20 public items (limit: 12) — split unrelated public surface into focused modules",
       "crate_name": "mneme_datalog"
@@ -3647,7 +3725,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 2320,
+      "line": 2327,
       "column": 27,
       "message": "function `build_in_view` is 86 lines (limit: 70)",
       "crate_name": "mneme_datalog"
@@ -3702,6 +3780,19 @@
       "line": 1534,
       "column": 37,
       "message": "narrowing cast from `usize` to `u32` without bounds check",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:44cd3f6d7dfded62",
+      "semantic_id": "b3:44cd3f6d7dfded62",
+      "identity_status": "computed",
+      "lint": "mutating_input_in_pure",
+      "group": "tigerstyle::purity",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 869,
+      "column": 22,
+      "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
     },
     {
@@ -4134,6 +4225,19 @@
       "crate_name": "mneme_datalog"
     },
     {
+      "stable_id": "b3:4ed7a7eb0f1b1e4d",
+      "semantic_id": "b3:4ed7a7eb0f1b1e4d",
+      "identity_status": "computed",
+      "lint": "function_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 195,
+      "column": 68,
+      "message": "function `rebase_counterfactual_retraction` is 111 lines (limit: 70)",
+      "crate_name": "mneme_datalog"
+    },
+    {
       "stable_id": "b3:4f1ca2b8dbc5053e",
       "semantic_id": "b3:4f1ca2b8dbc5053e",
       "identity_status": "computed",
@@ -4271,9 +4375,22 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 2133,
+      "line": 2140,
       "column": 18,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:516193bdef85d015",
+      "semantic_id": "b3:516193bdef85d015",
+      "identity_status": "computed",
+      "lint": "allocation_in_loop",
+      "group": "tigerstyle::performance",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 757,
+      "column": 30,
+      "message": "Vec allocation constructor runs inside a loop",
       "crate_name": "mneme_datalog"
     },
     {
@@ -4466,7 +4583,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 2072,
+      "line": 2079,
       "column": 16,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -4560,6 +4677,19 @@
       "line": 50,
       "column": 1,
       "message": "core scope owns interior mutability; prefer explicit state transitions or shell-owned synchronization",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:56bbf2668ee358b2",
+      "semantic_id": "b3:56bbf2668ee358b2",
+      "identity_status": "computed",
+      "lint": "fragile_exhaustive_enum_match",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 847,
+      "column": 30,
+      "message": "same-crate enum `provenance::EpistemicStatus` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_datalog"
     },
     {
@@ -5356,6 +5486,19 @@
       "crate_name": "mneme_datalog"
     },
     {
+      "stable_id": "b3:67be6ab4feb2cddd",
+      "semantic_id": "b3:67be6ab4feb2cddd",
+      "identity_status": "computed",
+      "lint": "unbounded_collection_growth",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 459,
+      "column": 9,
+      "message": "collection grows in loop without a prior reservation or explicit local bound",
+      "crate_name": "mneme_datalog"
+    },
+    {
       "stable_id": "b3:67d1b93cf0210579",
       "semantic_id": "b3:67d1b93cf0210579",
       "identity_status": "computed",
@@ -5389,7 +5532,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 707,
+      "line": 714,
       "column": 1,
       "message": "core scope owns interior mutability; prefer explicit state transitions or shell-owned synchronization",
       "crate_name": "mneme_datalog"
@@ -5467,7 +5610,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 2068,
+      "line": 2075,
       "column": 26,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -5519,7 +5662,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 93,
+      "line": 94,
       "column": 1,
       "message": "module exposes 25 public items (limit: 12) — split unrelated public surface into focused modules",
       "crate_name": "mneme_datalog"
@@ -5577,6 +5720,19 @@
       "crate_name": "mneme_datalog"
     },
     {
+      "stable_id": "b3:69d3713f6195ff39",
+      "semantic_id": "b3:69d3713f6195ff39",
+      "identity_status": "computed",
+      "lint": "module_file_count",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/abduction.rs",
+      "line": 1,
+      "column": 1,
+      "message": "module directory `crates/mneme-datalog/src` contains 29 Rust source files (limit: 7)",
+      "crate_name": "mneme_datalog"
+    },
+    {
       "stable_id": "b3:69d44e789cdc515c",
       "semantic_id": "b3:69d44e789cdc515c",
       "identity_status": "computed",
@@ -5588,6 +5744,19 @@
       "column": 32,
       "message": "`as usize` from `u32` is platform-dependent",
       "crate_name": "dual_graph"
+    },
+    {
+      "stable_id": "b3:69d951cba399fa61",
+      "semantic_id": "b3:69d951cba399fa61",
+      "identity_status": "computed",
+      "lint": "type_accumulation",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/lib.rs",
+      "line": 1,
+      "column": 1,
+      "message": "module exposes 302 public items (limit: 12) — split unrelated public surface into focused modules",
+      "crate_name": "mneme_datalog"
     },
     {
       "stable_id": "b3:6ae09b7b7ccb1d65",
@@ -5610,7 +5779,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1843,
+      "line": 1850,
       "column": 28,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -5714,7 +5883,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 2620,
+      "line": 2627,
       "column": 9,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "mneme_datalog"
@@ -5993,6 +6162,19 @@
       "crate_name": "mneme_datalog"
     },
     {
+      "stable_id": "b3:708e6b4a510613f9",
+      "semantic_id": "b3:708e6b4a510613f9",
+      "identity_status": "computed",
+      "lint": "fragile_exhaustive_enum_match",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 803,
+      "column": 5,
+      "message": "same-crate enum `Term` is matched exhaustively without a fallback; adding a variant will force this site to change",
+      "crate_name": "mneme_datalog"
+    },
+    {
       "stable_id": "b3:70dc7c281e1e501f",
       "semantic_id": "b3:70dc7c281e1e501f",
       "identity_status": "computed",
@@ -6030,6 +6212,19 @@
       "column": 1,
       "message": "function has 7 parameters (limit: 5) — consider an options struct",
       "crate_name": "epistemic_v2_causality"
+    },
+    {
+      "stable_id": "b3:71029de07e2b6487",
+      "semantic_id": "b3:71029de07e2b6487",
+      "identity_status": "computed",
+      "lint": "allocation_in_loop",
+      "group": "tigerstyle::performance",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 730,
+      "column": 36,
+      "message": "Vec allocation constructor runs inside a loop",
+      "crate_name": "mneme_datalog"
     },
     {
       "stable_id": "b3:711e700839f53aef",
@@ -6331,6 +6526,19 @@
       "crate_name": "mneme_datalog"
     },
     {
+      "stable_id": "b3:77c471b0e83c1d38",
+      "semantic_id": "b3:77c471b0e83c1d38",
+      "identity_status": "computed",
+      "lint": "function_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 940,
+      "column": 51,
+      "message": "function `sample_history` is 80 lines (limit: 70)",
+      "crate_name": "mneme_datalog"
+    },
+    {
       "stable_id": "b3:77d5726841cf0e92",
       "semantic_id": "b3:77d5726841cf0e92",
       "identity_status": "computed",
@@ -6445,6 +6653,19 @@
       "line": 941,
       "column": 5,
       "message": "same-crate enum `bounds::BoundOp` is matched exhaustively without a fallback; adding a variant will force this site to change",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:7b697ebb88fdce44",
+      "semantic_id": "b3:7b697ebb88fdce44",
+      "identity_status": "computed",
+      "lint": "unbounded_collection_growth",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 283,
+      "column": 9,
+      "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "mneme_datalog"
     },
     {
@@ -6563,6 +6784,19 @@
       "column": 5,
       "message": "non-trait import `Atom` hides the owner path; prefer the qualified path at the use site",
       "crate_name": "orchestra"
+    },
+    {
+      "stable_id": "b3:7de4979b73a3bd34",
+      "semantic_id": "b3:7de4979b73a3bd34",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 142,
+      "column": 1,
+      "message": "item name `CounterfactualRebaseError` repeats `counterfactual` from ancestor path segment `counterfactual_rebase`",
+      "crate_name": "mneme_datalog"
     },
     {
       "stable_id": "b3:7e08874b035575e4",
@@ -6692,6 +6926,19 @@
       "line": 78,
       "column": 1,
       "message": "item name `WatchSubscription` repeats `watch` from ancestor path segment `watch`",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:7f8569b522b9c1d2",
+      "semantic_id": "b3:7f8569b522b9c1d2",
+      "identity_status": "computed",
+      "lint": "fragile_exhaustive_enum_match",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 735,
+      "column": 17,
+      "message": "same-crate enum `NegationSemantics` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_datalog"
     },
     {
@@ -7046,6 +7293,19 @@
       "crate_name": "mneme_datalog"
     },
     {
+      "stable_id": "b3:85551c537a19d6ec",
+      "semantic_id": "b3:85551c537a19d6ec",
+      "identity_status": "computed",
+      "lint": "unbounded_collection_growth",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 761,
+      "column": 9,
+      "message": "collection grows in loop without a prior reservation or explicit local bound",
+      "crate_name": "mneme_datalog"
+    },
+    {
       "stable_id": "b3:855c902f2b6d1528",
       "semantic_id": "b3:855c902f2b6d1528",
       "identity_status": "computed",
@@ -7069,6 +7329,19 @@
       "line": 1,
       "column": 1,
       "message": "module filename `provenance_arena.rs` contains an underscore; prefer `provenance/arena.rs`",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:85b14a85b1acc278",
+      "semantic_id": "b3:85b14a85b1acc278",
+      "identity_status": "computed",
+      "lint": "fragile_exhaustive_enum_match",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 353,
+      "column": 9,
+      "message": "same-crate enum `counterfactual_rebase::VaultEventKind` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_datalog"
     },
     {
@@ -7176,6 +7449,19 @@
       "crate_name": "mneme_datalog"
     },
     {
+      "stable_id": "b3:87748c32ca37e444",
+      "semantic_id": "b3:87748c32ca37e444",
+      "identity_status": "computed",
+      "lint": "fragile_exhaustive_enum_match",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 815,
+      "column": 5,
+      "message": "same-crate enum `CompareOp` is matched exhaustively without a fallback; adding a variant will force this site to change",
+      "crate_name": "mneme_datalog"
+    },
+    {
       "stable_id": "b3:87bc84b6345e01ab",
       "semantic_id": "b3:87bc84b6345e01ab",
       "identity_status": "computed",
@@ -7199,6 +7485,19 @@
       "line": 1199,
       "column": 15,
       "message": "narrowing cast from `usize` to `u32` without bounds check",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:87c338482394fba9",
+      "semantic_id": "b3:87c338482394fba9",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 189,
+      "column": 1,
+      "message": "item name `rebase_counterfactual_retraction` repeats `rebase` from ancestor path segment `counterfactual_rebase`",
       "crate_name": "mneme_datalog"
     },
     {
@@ -7287,7 +7586,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 100,
+      "line": 101,
       "column": 1,
       "message": "module exposes 20 public items (limit: 12) — split unrelated public surface into focused modules",
       "crate_name": "mneme_datalog"
@@ -7553,6 +7852,19 @@
       "crate_name": "orchestra"
     },
     {
+      "stable_id": "b3:8d5bd031f76bb3f9",
+      "semantic_id": "b3:8d5bd031f76bb3f9",
+      "identity_status": "computed",
+      "lint": "unbounded_collection_growth",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 299,
+      "column": 21,
+      "message": "collection grows in loop without a prior reservation or explicit local bound",
+      "crate_name": "mneme_datalog"
+    },
+    {
       "stable_id": "b3:8d774cb69e3c46ac",
       "semantic_id": "b3:8d774cb69e3c46ac",
       "identity_status": "computed",
@@ -7755,7 +8067,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 459,
+      "line": 466,
       "column": 5,
       "message": "function has 6 parameters (limit: 5) — consider an options struct",
       "crate_name": "mneme_datalog"
@@ -7976,7 +8288,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1519,
+      "line": 1526,
       "column": 1,
       "message": "core scope owns interior mutability; prefer explicit state transitions or shell-owned synchronization",
       "crate_name": "mneme_datalog"
@@ -8145,7 +8457,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1564,
+      "line": 1571,
       "column": 18,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -8158,7 +8470,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 92,
+      "line": 93,
       "column": 1,
       "message": "module exposes 35 public items (limit: 12) — split unrelated public surface into focused modules",
       "crate_name": "mneme_datalog"
@@ -8561,7 +8873,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1513,
+      "line": 1520,
       "column": 50,
       "message": "core scope constructs an interior-mutability primitive; keep synchronization in the shell",
       "crate_name": "mneme_datalog"
@@ -9009,6 +9321,19 @@
       "crate_name": "mneme_datalog"
     },
     {
+      "stable_id": "b3:a761d4bc6a1fd25a",
+      "semantic_id": "b3:a761d4bc6a1fd25a",
+      "identity_status": "computed",
+      "lint": "function_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 335,
+      "column": 59,
+      "message": "function `materialize_vault` is 125 lines (limit: 70)",
+      "crate_name": "mneme_datalog"
+    },
+    {
       "stable_id": "b3:a7b0130c8641d2c1",
       "semantic_id": "b3:a7b0130c8641d2c1",
       "identity_status": "computed",
@@ -9019,6 +9344,19 @@
       "line": 255,
       "column": 13,
       "message": "unprotected unsigned subtraction may overflow",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:a7b24ee1e2490730",
+      "semantic_id": "b3:a7b24ee1e2490730",
+      "identity_status": "computed",
+      "lint": "unbounded_collection_growth",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 285,
+      "column": 21,
+      "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "mneme_datalog"
     },
     {
@@ -9123,6 +9461,19 @@
       "line": 1038,
       "column": 18,
       "message": "narrowing cast from `usize` to `u32` without bounds check",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:a9aba205f7a709c3",
+      "semantic_id": "b3:a9aba205f7a709c3",
+      "identity_status": "computed",
+      "lint": "bool_naming",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 287,
+      "column": 21,
+      "message": "boolean binding `touches_invalidated` should have a predicate prefix",
       "crate_name": "mneme_datalog"
     },
     {
@@ -9263,7 +9614,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 106,
+      "line": 107,
       "column": 1,
       "message": "module exposes 21 public items (limit: 12) — split unrelated public surface into focused modules",
       "crate_name": "mneme_datalog"
@@ -9305,6 +9656,19 @@
       "line": 298,
       "column": 26,
       "message": "String allocation constructor runs inside a loop",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:acf12dd15444d586",
+      "semantic_id": "b3:acf12dd15444d586",
+      "identity_status": "computed",
+      "lint": "unbounded_collection_growth",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 664,
+      "column": 47,
+      "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "mneme_datalog"
     },
     {
@@ -9383,6 +9747,19 @@
       "line": 274,
       "column": 26,
       "message": "`as usize` from `u32` is platform-dependent",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:add11cd27943cfae",
+      "semantic_id": "b3:add11cd27943cfae",
+      "identity_status": "computed",
+      "lint": "path_segment_repetition",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 114,
+      "column": 1,
+      "message": "item name `CounterfactualRebaseReport` repeats `counterfactual` from ancestor path segment `counterfactual_rebase`",
       "crate_name": "mneme_datalog"
     },
     {
@@ -9474,6 +9851,19 @@
       "line": 303,
       "column": 28,
       "message": "String allocation constructor runs inside a loop",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:af3b436c4d302dce",
+      "semantic_id": "b3:af3b436c4d302dce",
+      "identity_status": "computed",
+      "lint": "unbounded_collection_growth",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 301,
+      "column": 21,
+      "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "mneme_datalog"
     },
     {
@@ -9628,6 +10018,19 @@
       "severity": "warning",
       "file": "crates/mneme-datalog/src/abduction.rs",
       "line": 1189,
+      "column": 17,
+      "message": "collection grows in loop without a prior reservation or explicit local bound",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:b1d958e30cff3a48",
+      "semantic_id": "b3:b1d958e30cff3a48",
+      "identity_status": "computed",
+      "lint": "unbounded_collection_growth",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 442,
       "column": 17,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
       "crate_name": "mneme_datalog"
@@ -10043,7 +10446,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 2836,
+      "line": 2843,
       "column": 1,
       "message": "function has 6 parameters (limit: 5) — consider an options struct",
       "crate_name": "mneme_datalog"
@@ -10160,7 +10563,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 802,
+      "line": 809,
       "column": 1,
       "message": "core scope owns interior mutability; prefer explicit state transitions or shell-owned synchronization",
       "crate_name": "mneme_datalog"
@@ -10296,6 +10699,19 @@
       "crate_name": "mneme_datalog"
     },
     {
+      "stable_id": "b3:bba5c405d2df10e8",
+      "semantic_id": "b3:bba5c405d2df10e8",
+      "identity_status": "computed",
+      "lint": "underscore_in_module_filename",
+      "group": "tigerstyle::naming",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 1,
+      "column": 1,
+      "message": "module filename `counterfactual_rebase.rs` contains an underscore; prefer `counterfactual/rebase.rs`",
+      "crate_name": "mneme_datalog"
+    },
+    {
       "stable_id": "b3:bbda1e278488d693",
       "semantic_id": "b3:bbda1e278488d693",
       "identity_status": "computed",
@@ -10329,7 +10745,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1653,
+      "line": 1660,
       "column": 63,
       "message": "function `build_from_standing_base` is 71 lines (limit: 70)",
       "crate_name": "mneme_datalog"
@@ -10394,7 +10810,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1483,
+      "line": 1490,
       "column": 1,
       "message": "core scope owns interior mutability; prefer explicit state transitions or shell-owned synchronization",
       "crate_name": "mneme_datalog"
@@ -10556,19 +10972,6 @@
       "crate_name": "mneme_datalog"
     },
     {
-      "stable_id": "b3:bff00750b3dcb4eb",
-      "semantic_id": "b3:bff00750b3dcb4eb",
-      "identity_status": "computed",
-      "lint": "module_file_count",
-      "group": "tigerstyle::structure",
-      "severity": "warning",
-      "file": "crates/mneme-datalog/src/abduction.rs",
-      "line": 1,
-      "column": 1,
-      "message": "module directory `crates/mneme-datalog/src` contains 28 Rust source files (limit: 7)",
-      "crate_name": "mneme_datalog"
-    },
-    {
       "stable_id": "b3:bff5451a6ac66124",
       "semantic_id": "b3:bff5451a6ac66124",
       "identity_status": "computed",
@@ -10719,7 +11122,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 2690,
+      "line": 2697,
       "column": 29,
       "message": "function `matching_query_rows_bounded` is 117 lines (limit: 70)",
       "crate_name": "mneme_datalog"
@@ -11408,7 +11811,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1962,
+      "line": 1969,
       "column": 31,
       "message": "function `build_from_snapshot` is 87 lines (limit: 70)",
       "crate_name": "mneme_datalog"
@@ -11616,7 +12019,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 3343,
+      "line": 3350,
       "column": 5,
       "message": "item name `rule_bundle_calm_stratum_distinguishes_positive_and_non_monotonic` repeats `calm` from ancestor path segment `calm_tests`",
       "crate_name": "mneme_datalog"
@@ -11629,7 +12032,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 2648,
+      "line": 2655,
       "column": 25,
       "message": "conditional nesting is 4 levels deep (limit: 3)",
       "crate_name": "mneme_datalog"
@@ -11895,6 +12298,19 @@
       "crate_name": "mneme_datalog"
     },
     {
+      "stable_id": "b3:d65542304845f590",
+      "semantic_id": "b3:d65542304845f590",
+      "identity_status": "computed",
+      "lint": "unbounded_collection_growth",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 363,
+      "column": 17,
+      "message": "collection grows in loop without a prior reservation or explicit local bound",
+      "crate_name": "mneme_datalog"
+    },
+    {
       "stable_id": "b3:d65da37a3359fbff",
       "semantic_id": "b3:d65da37a3359fbff",
       "identity_status": "computed",
@@ -12142,6 +12558,19 @@
       "crate_name": "mneme_datalog"
     },
     {
+      "stable_id": "b3:d970c24bb1b973f4",
+      "semantic_id": "b3:d970c24bb1b973f4",
+      "identity_status": "computed",
+      "lint": "catch_all_on_enum",
+      "group": "tigerstyle::safety",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 225,
+      "column": 13,
+      "message": "catch-all `_` on enum match returns deny value — new variants will be silently handled",
+      "crate_name": "mneme_datalog"
+    },
+    {
       "stable_id": "b3:da092c5126a43f12",
       "semantic_id": "b3:da092c5126a43f12",
       "identity_status": "computed",
@@ -12152,6 +12581,19 @@
       "line": 745,
       "column": 9,
       "message": "collection grows in loop without a prior reservation or explicit local bound",
+      "crate_name": "mneme_datalog"
+    },
+    {
+      "stable_id": "b3:da87d1c57df7f07b",
+      "semantic_id": "b3:da87d1c57df7f07b",
+      "identity_status": "computed",
+      "lint": "function_length",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/counterfactual_rebase.rs",
+      "line": 657,
+      "column": 72,
+      "message": "function `fire_rule` is 107 lines (limit: 70)",
       "crate_name": "mneme_datalog"
     },
     {
@@ -12240,7 +12682,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1519,
+      "line": 1526,
       "column": 1,
       "message": "function has 6 parameters (limit: 5) — consider an options struct",
       "crate_name": "mneme_datalog"
@@ -12357,7 +12799,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 2550,
+      "line": 2557,
       "column": 17,
       "message": "same-crate enum `Literal` is matched exhaustively without a fallback; adding a variant will force this site to change",
       "crate_name": "mneme_datalog"
@@ -12825,7 +13267,7 @@
       "group": "tigerstyle::structure",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 94,
+      "line": 95,
       "column": 1,
       "message": "module exposes 15 public items (limit: 12) — split unrelated public surface into focused modules",
       "crate_name": "mneme_datalog"
@@ -12916,7 +13358,7 @@
       "group": "tigerstyle::safety",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 961,
+      "line": 968,
       "column": 43,
       "message": "narrowing cast from `usize` to `u32` without bounds check",
       "crate_name": "mneme_datalog"
@@ -13104,6 +13546,19 @@
       "crate_name": "mneme_datalog"
     },
     {
+      "stable_id": "b3:e91513f2345f5cce",
+      "semantic_id": "b3:e91513f2345f5cce",
+      "identity_status": "computed",
+      "lint": "type_accumulation",
+      "group": "tigerstyle::structure",
+      "severity": "warning",
+      "file": "crates/mneme-datalog/src/lib.rs",
+      "line": 92,
+      "column": 1,
+      "message": "module exposes 13 public items (limit: 12) — split unrelated public surface into focused modules",
+      "crate_name": "mneme_datalog"
+    },
+    {
       "stable_id": "b3:e92c16d6b8392485",
       "semantic_id": "b3:e92c16d6b8392485",
       "identity_status": "computed",
@@ -13228,7 +13683,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 2235,
+      "line": 2242,
       "column": 21,
       "message": "pure context accepts mutating input capability `&mut `; return an explicit state transition instead",
       "crate_name": "mneme_datalog"
@@ -13800,7 +14255,7 @@
       "group": "tigerstyle::naming",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 2754,
+      "line": 2761,
       "column": 21,
       "message": "boolean binding `ok` should have a predicate prefix",
       "crate_name": "mneme_datalog"
@@ -13917,7 +14372,7 @@
       "group": "tigerstyle::purity",
       "severity": "warning",
       "file": "crates/mneme-datalog/src/lib.rs",
-      "line": 1175,
+      "line": 1182,
       "column": 1,
       "message": "core scope owns interior mutability; prefer explicit state transitions or shell-owned synchronization",
       "crate_name": "mneme_datalog"
