@@ -1326,3 +1326,394 @@ fn retracting_playbook_succeeds_after_pinned_dependency_trigger_and_outcome_are_
         2
     );
 }
+
+#[test]
+fn fast_playbook_reads_preserve_all_eligibilities_cross_scope_denial_and_skip_full_snapshot() {
+    let mut harness = Harness::new();
+    let sa = scope_a();
+    let sb = scope_b();
+    let access_a = mneme_memory::Access::scopes([sa.clone()]);
+    let access_all = mneme_memory::Access::Operator;
+
+    // Seed 30 unrelated entities + episodes in scope A and 20 in scope B so a
+    // full snapshot would load >50 unrelated blobs.
+    let mut noise_a = Vec::new();
+    for i in 0u8..25 {
+        let id =
+            mneme_core::RecordId::from_bytes([0xe0, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let r =
+            mneme_core::RevisionId::from_bytes([0xe0, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        noise_a.push(entity_draft(
+            sa.clone(),
+            id,
+            r,
+            None,
+            &format!("noise-a-{i}"),
+        ));
+    }
+    for i in 0u8..5 {
+        let id =
+            mneme_core::RecordId::from_bytes([0xe1, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let r =
+            mneme_core::RevisionId::from_bytes([0xe1, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        noise_a.push(episode_draft(sa.clone(), id, r, &format!("noise-ep-a-{i}")));
+    }
+    harness
+        .commit_records(sa.clone(), access_all.clone(), noise_a)
+        .expect("seed noise a");
+
+    let mut noise_b = Vec::new();
+    for i in 0u8..20 {
+        let id =
+            mneme_core::RecordId::from_bytes([0xe2, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let r =
+            mneme_core::RevisionId::from_bytes([0xe2, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        noise_b.push(entity_draft(
+            sb.clone(),
+            id,
+            r,
+            None,
+            &format!("noise-b-{i}"),
+        ));
+    }
+    harness
+        .commit_records(sb.clone(), access_all.clone(), noise_b)
+        .expect("seed noise b");
+
+    // Dependencies and outcome evidence in scope A.
+    let dep_stable = rid(0xf1);
+    let dep_stale = rid(0xf2);
+    let outcome_ok = rid(0xf3);
+    harness
+        .commit_records(
+            sa.clone(),
+            access_a.clone(),
+            vec![
+                entity_draft(sa.clone(), dep_stable, rev(0xf1), None, "dep-stable"),
+                entity_draft(sa.clone(), dep_stale, rev(0xf2), None, "dep-stale-v1"),
+                episode_draft(sa.clone(), outcome_ok, rev(0xf3), "outcome-ok"),
+            ],
+        )
+        .expect("seed deps");
+
+    let pb_active = rid(0xf4);
+    let pb_stale = rid(0xf5);
+    let pb_superseded = rid(0xf6);
+    let pb_retracted = rid(0xf7);
+    let pb_withdrawn = rid(0xf8);
+    let pb_forgotten = rid(0xf9);
+    let pb_foreign = rid(0xfa);
+
+    let make_pb = |id, revision, title: &str, deps, outcomes, scope: mneme_core::ScopeId| {
+        mneme_memory::build_playbook(mneme_memory::PlaybookOptions {
+            playbook_id: id,
+            revision_id: revision,
+            predecessor: None,
+            scope,
+            version: 1,
+            title: title.to_owned(),
+            trigger_pattern: mneme_memory::TriggerPattern::default(),
+            preconditions: Vec::new(),
+            steps: vec![mneme_memory::PlaybookStep {
+                instruction: "Execute step".to_owned(),
+                verification: None,
+            }],
+            pinned_dependencies: deps,
+            outcome_evidence: outcomes,
+            lifecycle: mneme_memory::PlaybookLifecycle::Active,
+            superseded_by: None,
+        })
+        .expect("build playbook")
+    };
+
+    harness
+        .commit_records(
+            sa.clone(),
+            access_a.clone(),
+            vec![
+                make_pb(
+                    pb_active,
+                    rev(0xa1),
+                    "Active Playbook",
+                    vec![mneme_memory::PinnedDependency {
+                        record_id: dep_stable,
+                        expected_revision: Some(rev(0xf1)),
+                        expected_digest: None,
+                    }],
+                    vec![outcome_ok],
+                    sa.clone(),
+                ),
+                make_pb(
+                    pb_stale,
+                    rev(0xa2),
+                    "Stale Playbook",
+                    vec![mneme_memory::PinnedDependency {
+                        record_id: dep_stale,
+                        expected_revision: Some(rev(0xf2)),
+                        expected_digest: None,
+                    }],
+                    Vec::new(),
+                    sa.clone(),
+                ),
+                make_pb(
+                    pb_superseded,
+                    rev(0xa3),
+                    "Superseded Playbook",
+                    Vec::new(),
+                    Vec::new(),
+                    sa.clone(),
+                ),
+                make_pb(
+                    pb_retracted,
+                    rev(0xa4),
+                    "Retracted Playbook",
+                    Vec::new(),
+                    Vec::new(),
+                    sa.clone(),
+                ),
+                make_pb(
+                    pb_withdrawn,
+                    rev(0xa5),
+                    "Withdrawn Playbook",
+                    Vec::new(),
+                    Vec::new(),
+                    sa.clone(),
+                ),
+                make_pb(
+                    pb_forgotten,
+                    rev(0xa6),
+                    "Forgotten Playbook",
+                    Vec::new(),
+                    Vec::new(),
+                    sa.clone(),
+                ),
+            ],
+        )
+        .expect("commit scope a playbooks");
+
+    // Foreign-scope playbook in scope B.
+    harness
+        .commit_records(
+            sb.clone(),
+            access_all.clone(),
+            vec![make_pb(
+                pb_foreign,
+                rev(0xa7),
+                "Foreign Playbook",
+                Vec::new(),
+                Vec::new(),
+                sb.clone(),
+            )],
+        )
+        .expect("commit scope b playbook");
+
+    // Mutate dep_stale -> triggers NeedsReverification on pb_stale.
+    harness
+        .commit_records(
+            sa.clone(),
+            access_a.clone(),
+            vec![entity_draft(
+                sa.clone(),
+                dep_stale,
+                rev(0xb2),
+                Some(rev(0xf2)),
+                "dep-stale-v2",
+            )],
+        )
+        .expect("update stale dep");
+
+    // Supersede pb_superseded -> pb_active, and retract pb_retracted.
+    let prior_superseded = mneme_memory::Engine::new(&mut harness.workspace, access_a.clone())
+        .playbook(&sa, pb_superseded)
+        .expect("get prior superseded")
+        .expect("exists")
+        .playbook;
+    let prior_retracted = mneme_memory::Engine::new(&mut harness.workspace, access_a.clone())
+        .playbook(&sa, pb_retracted)
+        .expect("get prior retracted")
+        .expect("exists")
+        .playbook;
+    harness
+        .commit_records(
+            sa.clone(),
+            access_a.clone(),
+            vec![
+                mneme_memory::build_superseded_playbook(&prior_superseded, rev(0xb3), pb_active)
+                    .expect("superseded draft"),
+                mneme_memory::build_retracted_playbook(&prior_retracted, rev(0xb4))
+                    .expect("retracted draft"),
+            ],
+        )
+        .expect("commit superseded and retracted");
+
+    // Withdraw pb_withdrawn (stays visible as Retracted) and forget pb_forgotten (hidden).
+    harness.suppress_record(
+        sa.clone(),
+        pb_withdrawn,
+        "entity",
+        mneme_store::SuppressionMode::Withdrawn,
+    );
+    harness.suppress_record(
+        sa.clone(),
+        pb_forgotten,
+        "entity",
+        mneme_store::SuppressionMode::Forgotten,
+    );
+
+    // Open a cold workspace handle so ReadTrace measures exact I/O from scratch.
+    let mut cold = mneme_store::Workspace::open(
+        harness._temp.path(),
+        mneme_store::WorkspaceConfig {
+            clock: Box::new(mneme_store::FixedClock::new(
+                mneme_core::Timestamp::from_nanos(20_000),
+            )),
+            faults: Box::new(mneme_store::NoFaults),
+        },
+    )
+    .expect("reopen cold");
+
+    let fast_list = mneme_memory::Engine::new(&mut cold, access_a.clone())
+        .playbooks(&sa)
+        .expect("fast list");
+    let list_trace = cold.read_trace();
+    assert_eq!(list_trace.snapshot_builds, 0);
+    assert_eq!(list_trace.membership_builds, 0);
+    // Only the 5 visible playbooks + 3 referenced deps/outcomes should be read,
+    // never the 50 unrelated records in scopes A & B.
+    assert!(
+        list_trace.records_loaded <= 8,
+        "expected <= 8 records loaded, got {}",
+        list_trace.records_loaded
+    );
+
+    // Verify all 4 PlaybookEligibility states and exclusion of forgotten/foreign playbooks.
+    let by_id: std::collections::BTreeMap<_, _> = fast_list
+        .iter()
+        .map(|view| (view.playbook.playbook_id, &view.eligibility))
+        .collect();
+    assert_eq!(by_id.len(), 5);
+    assert_eq!(
+        by_id.get(&pb_active),
+        Some(&&mneme_memory::PlaybookEligibility::Active)
+    );
+    assert!(matches!(
+        by_id.get(&pb_stale),
+        Some(mneme_memory::PlaybookEligibility::NeedsReverification { reasons })
+            if reasons.len() == 1
+                && matches!(
+                    &reasons[0],
+                    mneme_memory::InvalidationReason::DependencyRevisionChanged { record_id, .. }
+                        if *record_id == dep_stale
+                )
+    ));
+    assert_eq!(
+        by_id.get(&pb_superseded),
+        Some(&&mneme_memory::PlaybookEligibility::Superseded)
+    );
+    assert_eq!(
+        by_id.get(&pb_retracted),
+        Some(&&mneme_memory::PlaybookEligibility::Retracted)
+    );
+    assert_eq!(
+        by_id.get(&pb_withdrawn),
+        Some(&&mneme_memory::PlaybookEligibility::Retracted)
+    );
+    assert!(!by_id.contains_key(&pb_forgotten));
+    assert!(!by_id.contains_key(&pb_foreign));
+
+    // Verify single-playbook inspection on a separate cold handle loads only the
+    // playbook and its direct dependencies (3 records for pb_active).
+    let mut cold_single = mneme_store::Workspace::open(
+        harness._temp.path(),
+        mneme_store::WorkspaceConfig {
+            clock: Box::new(mneme_store::FixedClock::new(
+                mneme_core::Timestamp::from_nanos(20_000),
+            )),
+            faults: Box::new(mneme_store::NoFaults),
+        },
+    )
+    .expect("reopen cold single");
+    let single_active = mneme_memory::Engine::new(&mut cold_single, access_a.clone())
+        .playbook(&sa, pb_active)
+        .expect("single active")
+        .expect("present");
+    assert_eq!(
+        single_active.eligibility,
+        mneme_memory::PlaybookEligibility::Active
+    );
+    let single_trace = cold_single.read_trace();
+    assert_eq!(single_trace.snapshot_builds, 0);
+    assert_eq!(single_trace.membership_builds, 0);
+    assert_eq!(single_trace.records_loaded, 3);
+
+    // Forgotten, non-playbook entity, and foreign-scope playbook return Ok(None) in scope A.
+    let engine_single = mneme_memory::Engine::new(&mut cold_single, access_a.clone());
+    assert!(
+        engine_single
+            .playbook(&sa, pb_forgotten)
+            .expect("forgotten")
+            .is_none()
+    );
+    assert!(
+        engine_single
+            .playbook(&sa, dep_stable)
+            .expect("non-playbook")
+            .is_none()
+    );
+    assert!(
+        engine_single
+            .playbook(&sa, pb_foreign)
+            .expect("foreign id")
+            .is_none()
+    );
+
+    // Cross-scope authorization denial on both playbooks() and playbook().
+    assert!(matches!(
+        engine_single.playbooks(&sb),
+        Err(mneme_memory::EvidenceError::Policy(_))
+    ));
+    assert!(matches!(
+        engine_single.playbook(&sb, pb_foreign),
+        Err(mneme_memory::EvidenceError::Policy(_))
+    ));
+
+    // Exact parity against full snapshot View::playbooks / View::playbook!
+    let full_view = mneme_memory::Engine::new(&mut cold, access_a.clone())
+        .view()
+        .expect("full view");
+    assert_eq!(fast_list, full_view.playbooks(&sa).expect("view playbooks"));
+    for id in [
+        pb_active,
+        pb_stale,
+        pb_superseded,
+        pb_retracted,
+        pb_withdrawn,
+        pb_forgotten,
+        pb_foreign,
+    ] {
+        assert_eq!(
+            mneme_memory::Engine::new(&mut cold, access_a.clone())
+                .playbook(&sa, id)
+                .expect("fast single"),
+            full_view.playbook(&sa, id).expect("view single"),
+            "mismatch for playbook {id}"
+        );
+    }
+
+    // Read-only handle also works identically with zero snapshot builds.
+    let mut ro = mneme_store::Workspace::open_read_only(
+        harness._temp.path(),
+        mneme_store::WorkspaceConfig {
+            clock: Box::new(mneme_store::FixedClock::new(
+                mneme_core::Timestamp::from_nanos(20_000),
+            )),
+            faults: Box::new(mneme_store::NoFaults),
+        },
+    )
+    .expect("open ro");
+    let ro_list = mneme_memory::Engine::new(&mut ro, access_a)
+        .playbooks(&sa)
+        .expect("ro playbooks");
+    assert_eq!(ro_list, fast_list);
+    assert_eq!(ro.read_trace().snapshot_builds, 0);
+}

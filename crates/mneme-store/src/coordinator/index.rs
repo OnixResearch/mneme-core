@@ -154,6 +154,15 @@ pub struct MetadataPage<T> {
 
 type ActiveMetadataRow = (Vec<u8>, Vec<u8>, String, Vec<u8>, Vec<u8>, Vec<u8>);
 type CurrentRecordRow = (Vec<u8>, String, Vec<u8>, Vec<u8>, Vec<u8>, Option<String>);
+type ScopedKindRecordRow = (
+    Vec<u8>,
+    Vec<u8>,
+    String,
+    Vec<u8>,
+    Vec<u8>,
+    Vec<u8>,
+    Option<String>,
+);
 
 fn check_projection_marker(marker: &[u8]) -> crate::error::Result<()> {
     if marker == b"1".as_slice() {
@@ -549,6 +558,58 @@ impl super::Workspace {
         Ok(ids)
     }
 
+    /// Count active, non-forgotten records per scope directly from the ledger
+    /// without reading or verifying any record blobs from disk.
+    pub fn active_scope_counts(
+        &self,
+    ) -> crate::error::Result<std::collections::BTreeMap<mneme_core::ScopeId, usize>> {
+        let _fence = self.begin_read()?;
+        let context = self.current_revision()?;
+        let generation = self.eligibility_generation()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
+        match active_scope_counts_in(&transaction, context) {
+            Ok(counts) => {
+                transaction.commit()?;
+                drop(db);
+                self.require_unchanged_generation(generation)?;
+                Ok(counts)
+            }
+            Err(error) => {
+                drop(transaction);
+                drop(db);
+                Err(self.explain_barrier(error, generation))
+            }
+        }
+    }
+
+    /// Load and verify all active, non-forgotten record envelopes in `scope`
+    /// with the requested `kind` without reading unrelated workspace blobs.
+    pub fn current_records_by_kind(
+        &self,
+        scope: &mneme_core::ScopeId,
+        kind: mneme_core::RecordKind,
+    ) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
+        let _fence = self.begin_read()?;
+        let context = self.current_revision()?;
+        let generation = self.eligibility_generation()?;
+        let db = self.ledger()?;
+        let transaction = db.unchecked_transaction()?;
+        match self.current_records_by_kind_in(&transaction, scope, kind, context, generation) {
+            Ok(records) => {
+                transaction.commit()?;
+                drop(db);
+                self.require_unchanged_generation(generation)?;
+                Ok(records)
+            }
+            Err(error) => {
+                drop(transaction);
+                drop(db);
+                Err(self.explain_barrier(error, generation))
+            }
+        }
+    }
+
     /// Load and verify the current non-forgotten revision of one record by its
     /// `RecordId` without scanning unrelated workspace blobs.
     pub fn current_record(
@@ -586,6 +647,53 @@ impl super::Workspace {
         Ok(())
     }
 
+    fn current_records_by_kind_in(
+        &self,
+        connection: &rusqlite::Connection,
+        scope: &mneme_core::ScopeId,
+        kind: mneme_core::RecordKind,
+        context: mneme_core::WorkspaceRevisionId,
+        generation: u64,
+    ) -> crate::error::Result<Vec<mneme_core::RecordEnvelope>> {
+        self.align_facts_in(connection, generation)?;
+        let rows = load_open_membership_rows_by_kind(connection, scope, kind)?;
+        let mut records = Vec::with_capacity(rows.len());
+        for (
+            record_bytes,
+            rev_bytes,
+            kind_str,
+            envelope_digest,
+            payload_digest,
+            full_digest,
+            blob_algorithm,
+        ) in rows
+        {
+            let record_id = super::record_id_from_blob(&record_bytes, context)?;
+            let revision_id = super::revision_id_from_blob(&rev_bytes, context)?;
+            let row = (
+                rev_bytes,
+                kind_str,
+                envelope_digest,
+                payload_digest,
+                full_digest,
+                blob_algorithm,
+            );
+            let envelope =
+                self.load_verified_open_row(row, record_id, revision_id, context, generation)?;
+            if envelope.scope != *scope {
+                return Err(crate::error::Failure::Integrity {
+                    revision: context,
+                    reason: format!(
+                        "record {} envelope scope {} does not match ledger scope {scope}",
+                        envelope.record_id, envelope.scope
+                    ),
+                });
+            }
+            records.push(envelope);
+        }
+        Ok(records)
+    }
+
     fn current_record_in(
         &self,
         connection: &rusqlite::Connection,
@@ -603,25 +711,26 @@ impl super::Workspace {
         let Some(row) = load_open_membership_row(connection, record_id)? else {
             return Ok(None);
         };
-        self.load_non_forgotten_open_row(row, record_id, context, generation, &forgotten)
-    }
-
-    fn load_non_forgotten_open_row(
-        &self,
-        row: CurrentRecordRow,
-        record_id: mneme_core::RecordId,
-        context: mneme_core::WorkspaceRevisionId,
-        generation: u64,
-        forgotten: &super::sweep::ForgottenSuppressions,
-    ) -> crate::error::Result<Option<mneme_core::RecordEnvelope>> {
-        let (rev_bytes, kind_str, envelope_digest, payload_digest, full_digest, blob_algorithm) =
-            row;
-        let revision_id = super::revision_id_from_blob(&rev_bytes, context)?;
+        let revision_id = super::revision_id_from_blob(&row.0, context)?;
         if forgotten.revisions.contains(&(record_id, revision_id)) {
             return Err(crate::error::Failure::RetentionSuppressed {
                 target: record_id.to_string(),
             });
         }
+        self.load_verified_open_row(row, record_id, revision_id, context, generation)
+            .map(Some)
+    }
+
+    fn load_verified_open_row(
+        &self,
+        row: CurrentRecordRow,
+        record_id: mneme_core::RecordId,
+        revision_id: mneme_core::RevisionId,
+        context: mneme_core::WorkspaceRevisionId,
+        generation: u64,
+    ) -> crate::error::Result<mneme_core::RecordEnvelope> {
+        let (_rev_bytes, kind_str, envelope_digest, payload_digest, full_digest, blob_algorithm) =
+            row;
         let kind = mneme_core::RecordKind::parse(&kind_str).ok_or_else(|| {
             crate::error::Failure::Integrity {
                 revision: context,
@@ -662,8 +771,42 @@ impl super::Workspace {
         let envelope = self.load_verified_record_envelope(input, super::PayloadCheck::Cached)?;
         debug_assert_eq!(envelope.record_id, record_id);
         debug_assert_eq!(envelope.revision_id, revision_id);
-        Ok(Some(envelope))
+        Ok(envelope)
     }
+}
+
+fn active_scope_counts_in(
+    connection: &rusqlite::Connection,
+    context: mneme_core::WorkspaceRevisionId,
+) -> crate::error::Result<std::collections::BTreeMap<mneme_core::ScopeId, usize>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT r.scope, COUNT(*)
+         FROM record_membership m
+         JOIN records r ON r.record_id = m.record_id AND r.revision_id = m.revision_id
+         WHERE m.last_sequence IS NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM retention_suppressions s
+               WHERE s.mode = ?1
+                 AND s.target_id = m.record_id
+                 AND (length(s.target_revision) = 0 OR s.target_revision = m.revision_id)
+           )
+         GROUP BY r.scope
+         ORDER BY r.scope",
+    )?;
+    let rows = statement
+        .query_map(
+            rusqlite::params![crate::lifecycle::SuppressionMode::Forgotten.as_str()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut counts = std::collections::BTreeMap::new();
+    for (scope_text, count) in rows {
+        let scope = parse_scope(&scope_text, context)?;
+        let count = usize::try_from(count)
+            .map_err(|_| crate::error::Failure::ValueOutOfRange("active_scope_count"))?;
+        counts.insert(scope, count);
+    }
+    Ok(counts)
 }
 
 fn map_current_record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CurrentRecordRow> {
@@ -675,6 +818,54 @@ fn map_current_record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CurrentRe
         row.get(4)?,
         row.get(5)?,
     ))
+}
+
+fn map_scoped_kind_record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScopedKindRecordRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+    ))
+}
+
+fn load_open_membership_rows_by_kind(
+    connection: &rusqlite::Connection,
+    scope: &mneme_core::ScopeId,
+    kind: mneme_core::RecordKind,
+) -> crate::error::Result<Vec<ScopedKindRecordRow>> {
+    let scope_text = scope.to_string();
+    let mut statement = connection.prepare_cached(
+        "SELECT r.record_id, r.revision_id, r.kind, r.envelope_digest, r.payload_digest,
+                r.full_digest, b.algorithm
+         FROM record_membership m
+         JOIN records r ON r.record_id = m.record_id AND r.revision_id = m.revision_id
+         LEFT JOIN blobs b ON b.digest = r.full_digest
+         WHERE m.last_sequence IS NULL
+           AND r.scope = ?1
+           AND r.kind = ?2
+           AND NOT EXISTS (
+               SELECT 1 FROM retention_suppressions s
+               WHERE s.mode = ?3
+                 AND s.target_id = m.record_id
+                 AND (length(s.target_revision) = 0 OR s.target_revision = m.revision_id)
+           )
+         ORDER BY r.record_id ASC, r.revision_id ASC",
+    )?;
+    statement
+        .query_map(
+            rusqlite::params![
+                scope_text,
+                kind.symbol(),
+                crate::lifecycle::SuppressionMode::Forgotten.as_str(),
+            ],
+            map_scoped_kind_record_row,
+        )?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
 }
 
 fn load_open_membership_row(
@@ -1975,5 +2166,460 @@ mod tests {
                 retention: None,
             })
             .expect("commit allowed when guard is disabled");
+    }
+
+    #[test]
+    fn active_scope_counts_matches_snapshot_and_excludes_forgotten_without_blob_reads() {
+        let temp = tempfile::tempdir().expect("temp");
+        let mut workspace =
+            super::super::Workspace::create(temp.path(), config(1_000)).expect("create");
+        assert!(workspace.active_scope_counts().expect("empty").is_empty());
+
+        let scope_a = mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "alpha")
+            .expect("scope alpha");
+        let scope_b = mneme_core::ScopeId::new(mneme_core::ScopeClass::Workspace, "beta")
+            .expect("scope beta");
+        let scope_c =
+            mneme_core::ScopeId::new(mneme_core::ScopeClass::Agent, "gamma").expect("scope gamma");
+
+        let make_entity = |id_byte: u8, rev_byte: u8, pred: Option<u8>, s: &mneme_core::ScopeId| {
+            crate::RecordDraft {
+                schema_version: 3,
+                kind: mneme_core::RecordKind::Entity,
+                record_id: mneme_core::RecordId::from_bytes([id_byte; 16]),
+                revision_id: mneme_core::RevisionId::from_bytes([rev_byte; 16]),
+                predecessor: pred.map(|b| mneme_core::RevisionId::from_bytes([b; 16])),
+                scope: s.clone(),
+                payload: mneme_core::Payload::new([
+                    (
+                        mneme_core::Symbol::from("entity-type"),
+                        mneme_core::Value::symbol("topic"),
+                    ),
+                    (
+                        mneme_core::Symbol::from("label"),
+                        mneme_core::Value::string(format!("Entity-{id_byte}-{rev_byte}")),
+                    ),
+                    (
+                        mneme_core::Symbol::from("properties"),
+                        mneme_core::Value::symbol_dictionary([]),
+                    ),
+                ]),
+            }
+        };
+        let make_episode =
+            |id_byte: u8, rev_byte: u8, s: &mneme_core::ScopeId| crate::RecordDraft {
+                schema_version: 3,
+                kind: mneme_core::RecordKind::Episode,
+                record_id: mneme_core::RecordId::from_bytes([id_byte; 16]),
+                revision_id: mneme_core::RevisionId::from_bytes([rev_byte; 16]),
+                predecessor: None,
+                scope: s.clone(),
+                payload: mneme_core::Payload::new([
+                    (
+                        mneme_core::Symbol::from("actor"),
+                        mneme_core::Value::string("tester"),
+                    ),
+                    (
+                        mneme_core::Symbol::from("episode-type"),
+                        mneme_core::Value::symbol("note"),
+                    ),
+                    (
+                        mneme_core::Symbol::from("occurred"),
+                        mneme_core::ValidTime::instant(mneme_core::Timestamp::from_nanos(1_000))
+                            .to_value(),
+                    ),
+                    (
+                        mneme_core::Symbol::from("summary"),
+                        mneme_core::Value::string(format!("Episode-{id_byte}")),
+                    ),
+                ]),
+            };
+
+        // Commit records across 3 scopes.
+        let base = workspace.current_revision().expect("base");
+        workspace
+            .commit(crate::CommitCommand {
+                base,
+                actor: "tester".to_owned(),
+                scope: scope_a.clone(),
+                idempotency_key: "seed-a".to_owned(),
+                records: vec![
+                    make_entity(0x10, 0x11, None, &scope_a), // will be superseded
+                    make_entity(0x12, 0x13, None, &scope_a), // will be forgotten by identity
+                    make_entity(0x14, 0x15, None, &scope_a), // will be forgotten by revision
+                    make_entity(0x16, 0x17, None, &scope_a), // will be withdrawn (stays visible)
+                    make_episode(0x18, 0x19, &scope_a),
+                ],
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+                import_candidates: Vec::new(),
+                retention: None,
+            })
+            .expect("commit a");
+
+        // Supersede entity 0x10 with rev 0x1a (should still count as 1 active record).
+        let base = workspace.current_revision().expect("base");
+        workspace
+            .commit(crate::CommitCommand {
+                base,
+                actor: "tester".to_owned(),
+                scope: scope_a.clone(),
+                idempotency_key: "supersede-a".to_owned(),
+                records: vec![make_entity(0x10, 0x1a, Some(0x11), &scope_a)],
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+                import_candidates: Vec::new(),
+                retention: None,
+            })
+            .expect("supersede");
+
+        // Seed scope_b and scope_c.
+        let base = workspace.current_revision().expect("base");
+        workspace
+            .commit(crate::CommitCommand {
+                base,
+                actor: "tester".to_owned(),
+                scope: scope_b.clone(),
+                idempotency_key: "seed-b".to_owned(),
+                records: vec![
+                    make_entity(0x20, 0x21, None, &scope_b),
+                    make_episode(0x22, 0x23, &scope_b),
+                ],
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+                import_candidates: Vec::new(),
+                retention: None,
+            })
+            .expect("commit b");
+
+        let base = workspace.current_revision().expect("base");
+        workspace
+            .commit(crate::CommitCommand {
+                base,
+                actor: "tester".to_owned(),
+                scope: scope_c.clone(),
+                idempotency_key: "seed-c".to_owned(),
+                records: vec![make_entity(0x30, 0x31, None, &scope_c)], // will be forgotten -> scope_c vanishes
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+                import_candidates: Vec::new(),
+                retention: None,
+            })
+            .expect("commit c");
+
+        // Apply identity-wide forget, revision-specific forget, withdrawn, and scope_c forget.
+        let base = workspace.current_revision().expect("base");
+        let generation = workspace.eligibility_generation().expect("gen") + 1;
+        workspace
+            .commit(crate::CommitCommand {
+                base,
+                actor: "tester".to_owned(),
+                scope: scope_a.clone(),
+                idempotency_key: "suppress".to_owned(),
+                records: Vec::new(),
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+                import_candidates: Vec::new(),
+                retention: Some(crate::RetentionCommit {
+                    operation_id: "op-suppress".to_owned(),
+                    operation_kind: "forget".to_owned(),
+                    policy_version: "1".to_owned(),
+                    selectors: Vec::new(),
+                    suppressions: vec![
+                        crate::RetentionSuppression {
+                            operation_id: "op-suppress".to_owned(),
+                            target: mneme_core::RecordId::from_bytes([0x12; 16]),
+                            revision: None,
+                            target_kind: "entity".to_owned(),
+                            mode: crate::SuppressionMode::Forgotten,
+                            content_digest: None,
+                            generation,
+                        },
+                        crate::RetentionSuppression {
+                            operation_id: "op-suppress".to_owned(),
+                            target: mneme_core::RecordId::from_bytes([0x14; 16]),
+                            revision: Some(mneme_core::RevisionId::from_bytes([0x15; 16])),
+                            target_kind: "entity".to_owned(),
+                            mode: crate::SuppressionMode::Forgotten,
+                            content_digest: None,
+                            generation,
+                        },
+                        crate::RetentionSuppression {
+                            operation_id: "op-suppress".to_owned(),
+                            target: mneme_core::RecordId::from_bytes([0x16; 16]),
+                            revision: None,
+                            target_kind: "entity".to_owned(),
+                            mode: crate::SuppressionMode::Withdrawn,
+                            content_digest: None,
+                            generation,
+                        },
+                        crate::RetentionSuppression {
+                            operation_id: "op-suppress".to_owned(),
+                            target: mneme_core::RecordId::from_bytes([0x30; 16]),
+                            revision: None,
+                            target_kind: "entity".to_owned(),
+                            mode: crate::SuppressionMode::Forgotten,
+                            content_digest: None,
+                            generation,
+                        },
+                    ],
+                    locations: Vec::new(),
+                    retained_metadata: Vec::new(),
+                }),
+            })
+            .expect("commit suppressions");
+
+        let mut expected = std::collections::BTreeMap::new();
+        for record in workspace.snapshot().expect("snapshot").records {
+            *expected.entry(record.scope).or_insert(0usize) += 1;
+        }
+        assert_eq!(expected.get(&scope_a), Some(&3));
+        assert_eq!(expected.get(&scope_b), Some(&2));
+        assert_eq!(expected.get(&scope_c), None);
+
+        // Fresh writable handle reads zero blobs.
+        let reopened = super::super::Workspace::open(temp.path(), config(2_000)).expect("open");
+        let counts = reopened.active_scope_counts().expect("counts");
+        assert_eq!(counts, expected);
+        let trace = reopened.read_trace();
+        assert_eq!(trace.records_loaded, 0);
+        assert_eq!(trace.payloads_read, 0);
+        assert_eq!(trace.snapshot_builds, 0);
+        assert_eq!(trace.membership_builds, 0);
+
+        // Read-only handle returns identical counts and reads zero blobs.
+        let ro =
+            super::super::Workspace::open_read_only(temp.path(), config(2_000)).expect("open ro");
+        let ro_counts = ro.active_scope_counts().expect("ro counts");
+        assert_eq!(ro_counts, expected);
+        let ro_trace = ro.read_trace();
+        assert_eq!(ro_trace.records_loaded, 0);
+        assert_eq!(ro_trace.payloads_read, 0);
+        assert_eq!(ro_trace.snapshot_builds, 0);
+        assert_eq!(ro_trace.membership_builds, 0);
+    }
+
+    #[test]
+    fn current_records_by_kind_filters_scope_kind_superseded_and_forgotten() {
+        let temp = tempfile::tempdir().expect("temp");
+        let mut workspace =
+            super::super::Workspace::create(temp.path(), config(1_000)).expect("create");
+        let scope_a =
+            mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "kind-a").expect("scope a");
+        let scope_b =
+            mneme_core::ScopeId::new(mneme_core::ScopeClass::Project, "kind-b").expect("scope b");
+
+        let make_entity = |id_byte: u8, rev_byte: u8, pred: Option<u8>, s: &mneme_core::ScopeId| {
+            crate::RecordDraft {
+                schema_version: 3,
+                kind: mneme_core::RecordKind::Entity,
+                record_id: mneme_core::RecordId::from_bytes([id_byte; 16]),
+                revision_id: mneme_core::RevisionId::from_bytes([rev_byte; 16]),
+                predecessor: pred.map(|b| mneme_core::RevisionId::from_bytes([b; 16])),
+                scope: s.clone(),
+                payload: mneme_core::Payload::new([
+                    (
+                        mneme_core::Symbol::from("entity-type"),
+                        mneme_core::Value::symbol("topic"),
+                    ),
+                    (
+                        mneme_core::Symbol::from("label"),
+                        mneme_core::Value::string(format!("Entity-{id_byte}-{rev_byte}")),
+                    ),
+                    (
+                        mneme_core::Symbol::from("properties"),
+                        mneme_core::Value::symbol_dictionary([]),
+                    ),
+                ]),
+            }
+        };
+        let make_episode =
+            |id_byte: u8, rev_byte: u8, s: &mneme_core::ScopeId| crate::RecordDraft {
+                schema_version: 3,
+                kind: mneme_core::RecordKind::Episode,
+                record_id: mneme_core::RecordId::from_bytes([id_byte; 16]),
+                revision_id: mneme_core::RevisionId::from_bytes([rev_byte; 16]),
+                predecessor: None,
+                scope: s.clone(),
+                payload: mneme_core::Payload::new([
+                    (
+                        mneme_core::Symbol::from("actor"),
+                        mneme_core::Value::string("tester"),
+                    ),
+                    (
+                        mneme_core::Symbol::from("episode-type"),
+                        mneme_core::Value::symbol("note"),
+                    ),
+                    (
+                        mneme_core::Symbol::from("occurred"),
+                        mneme_core::ValidTime::instant(mneme_core::Timestamp::from_nanos(1_000))
+                            .to_value(),
+                    ),
+                    (
+                        mneme_core::Symbol::from("summary"),
+                        mneme_core::Value::string(format!("Episode-{id_byte}")),
+                    ),
+                ]),
+            };
+
+        let base = workspace.current_revision().expect("base");
+        workspace
+            .commit(crate::CommitCommand {
+                base,
+                actor: "tester".to_owned(),
+                scope: scope_a.clone(),
+                idempotency_key: "seed-a".to_owned(),
+                records: vec![
+                    make_entity(0x41, 0x51, None, &scope_a), // superseded later
+                    make_entity(0x42, 0x52, None, &scope_a), // active
+                    make_entity(0x43, 0x53, None, &scope_a), // forgotten by identity
+                    make_entity(0x44, 0x54, None, &scope_a), // forgotten by revision
+                    make_entity(0x45, 0x55, None, &scope_a), // withdrawn (still returned)
+                    make_episode(0x46, 0x56, &scope_a),      // different kind
+                    make_episode(0x47, 0x57, &scope_a),      // different kind
+                ],
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+                import_candidates: Vec::new(),
+                retention: None,
+            })
+            .expect("commit a");
+
+        // Supersede 0x41 -> rev 0x61.
+        let base = workspace.current_revision().expect("base");
+        workspace
+            .commit(crate::CommitCommand {
+                base,
+                actor: "tester".to_owned(),
+                scope: scope_a.clone(),
+                idempotency_key: "supersede-41".to_owned(),
+                records: vec![make_entity(0x41, 0x61, Some(0x51), &scope_a)],
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+                import_candidates: Vec::new(),
+                retention: None,
+            })
+            .expect("supersede");
+
+        // Seed scope_b with entities + episodes (must be ignored for scope_a).
+        let base = workspace.current_revision().expect("base");
+        workspace
+            .commit(crate::CommitCommand {
+                base,
+                actor: "tester".to_owned(),
+                scope: scope_b.clone(),
+                idempotency_key: "seed-b".to_owned(),
+                records: vec![
+                    make_entity(0x71, 0x81, None, &scope_b),
+                    make_entity(0x72, 0x82, None, &scope_b),
+                    make_episode(0x73, 0x83, &scope_b),
+                ],
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+                import_candidates: Vec::new(),
+                retention: None,
+            })
+            .expect("commit b");
+
+        // Suppress 0x43 (forgotten id), 0x44@0x54 (forgotten rev), 0x45 (withdrawn).
+        let base = workspace.current_revision().expect("base");
+        let generation = workspace.eligibility_generation().expect("gen") + 1;
+        workspace
+            .commit(crate::CommitCommand {
+                base,
+                actor: "tester".to_owned(),
+                scope: scope_a.clone(),
+                idempotency_key: "suppress-kind".to_owned(),
+                records: Vec::new(),
+                source_blobs: Vec::new(),
+                publications: Vec::new(),
+                import_candidates: Vec::new(),
+                retention: Some(crate::RetentionCommit {
+                    operation_id: "op-kind".to_owned(),
+                    operation_kind: "forget".to_owned(),
+                    policy_version: "1".to_owned(),
+                    selectors: Vec::new(),
+                    suppressions: vec![
+                        crate::RetentionSuppression {
+                            operation_id: "op-kind".to_owned(),
+                            target: mneme_core::RecordId::from_bytes([0x43; 16]),
+                            revision: None,
+                            target_kind: "entity".to_owned(),
+                            mode: crate::SuppressionMode::Forgotten,
+                            content_digest: None,
+                            generation,
+                        },
+                        crate::RetentionSuppression {
+                            operation_id: "op-kind".to_owned(),
+                            target: mneme_core::RecordId::from_bytes([0x44; 16]),
+                            revision: Some(mneme_core::RevisionId::from_bytes([0x54; 16])),
+                            target_kind: "entity".to_owned(),
+                            mode: crate::SuppressionMode::Forgotten,
+                            content_digest: None,
+                            generation,
+                        },
+                        crate::RetentionSuppression {
+                            operation_id: "op-kind".to_owned(),
+                            target: mneme_core::RecordId::from_bytes([0x45; 16]),
+                            revision: None,
+                            target_kind: "entity".to_owned(),
+                            mode: crate::SuppressionMode::Withdrawn,
+                            content_digest: None,
+                            generation,
+                        },
+                    ],
+                    locations: Vec::new(),
+                    retained_metadata: Vec::new(),
+                }),
+            })
+            .expect("suppress");
+
+        let expected: Vec<_> = workspace
+            .snapshot()
+            .expect("snapshot")
+            .records
+            .into_iter()
+            .filter(|r| r.scope == scope_a && r.kind == mneme_core::RecordKind::Entity)
+            .collect();
+        assert_eq!(expected.len(), 3);
+        assert_eq!(
+            expected
+                .iter()
+                .map(|r| (r.record_id, r.revision_id))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    mneme_core::RecordId::from_bytes([0x41; 16]),
+                    mneme_core::RevisionId::from_bytes([0x61; 16]),
+                ),
+                (
+                    mneme_core::RecordId::from_bytes([0x42; 16]),
+                    mneme_core::RevisionId::from_bytes([0x52; 16]),
+                ),
+                (
+                    mneme_core::RecordId::from_bytes([0x45; 16]),
+                    mneme_core::RevisionId::from_bytes([0x55; 16]),
+                ),
+            ]
+        );
+
+        // Fresh read-only handle loads ONLY the 3 matching blobs and zero unrelated blobs.
+        let ro =
+            super::super::Workspace::open_read_only(temp.path(), config(2_000)).expect("open ro");
+        let loaded = ro
+            .current_records_by_kind(&scope_a, mneme_core::RecordKind::Entity)
+            .expect("by kind");
+        assert_eq!(loaded, expected);
+        let trace = ro.read_trace();
+        assert_eq!(trace.snapshot_builds, 0);
+        assert_eq!(trace.membership_builds, 0);
+        assert_eq!(trace.records_loaded, 3);
+
+        // Absent kind loads zero additional records.
+        let empty = ro
+            .current_records_by_kind(&scope_a, mneme_core::RecordKind::Document)
+            .expect("empty kind");
+        assert!(empty.is_empty());
+        assert_eq!(ro.read_trace().records_loaded, 3);
     }
 }

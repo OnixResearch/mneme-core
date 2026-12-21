@@ -170,20 +170,97 @@ impl<'w> Engine<'w> {
     }
 
     /// List all visible procedural playbooks in `scope` with live eligibility.
+    ///
+    /// Resolves playbook candidates through the SQLite entity projection (falling
+    /// back to [`mneme_store::Workspace::current_records_by_kind`] on
+    /// pre-projection read-only ledgers) and demand-loads only those playbooks
+    /// and their referenced dependencies without materializing a full workspace
+    /// snapshot.
     pub fn playbooks(
         &self,
         scope: &mneme_core::ScopeId,
     ) -> crate::failure::Result<Vec<crate::playbook::PlaybookView>> {
-        self.view()?.playbooks(scope)
+        if !self.access.allows(scope) {
+            return Err(crate::failure::EvidenceError::policy(
+                "caller is not authorized for the requested playbook scope",
+            ));
+        }
+        let generation = self.workspace.eligibility_generation()?;
+        let suppressions = self.workspace.active_suppressions()?;
+        let envelopes = load_playbook_envelopes_for_scope(self.workspace, scope, &suppressions)?;
+        let mut cache: std::collections::BTreeMap<
+            mneme_core::RecordId,
+            Option<mneme_core::RecordEnvelope>,
+        > = envelopes
+            .iter()
+            .map(|envelope| (envelope.record_id, Some(envelope.clone())))
+            .collect();
+        let mut results = Vec::with_capacity(envelopes.len());
+        for envelope in envelopes {
+            let playbook = crate::playbook::ProceduralPlaybook::parse(envelope)?;
+            let eligibility = evaluate_loaded_playbook(
+                self.workspace,
+                scope,
+                &playbook,
+                &suppressions,
+                &self.access,
+                &mut cache,
+            )?;
+            results.push(crate::playbook::PlaybookView {
+                playbook,
+                eligibility,
+            });
+        }
+        require_unchanged_eligibility_generation(self.workspace, generation)?;
+        Ok(results)
     }
 
     /// Inspect one procedural playbook in `scope` with live eligibility.
+    ///
+    /// Demand-loads only `playbook_id` and its referenced dependencies without
+    /// materializing a full workspace snapshot.
     pub fn playbook(
         &self,
         scope: &mneme_core::ScopeId,
         playbook_id: mneme_core::RecordId,
     ) -> crate::failure::Result<Option<crate::playbook::PlaybookView>> {
-        self.view()?.playbook(scope, playbook_id)
+        if !self.access.allows(scope) {
+            return Err(crate::failure::EvidenceError::policy(
+                "caller is not authorized for the requested playbook scope",
+            ));
+        }
+        let generation = self.workspace.eligibility_generation()?;
+        let suppressions = self.workspace.active_suppressions()?;
+        let Some(record) = load_same_scope_current_record(self.workspace, scope, playbook_id)?
+        else {
+            require_unchanged_eligibility_generation(self.workspace, generation)?;
+            return Ok(None);
+        };
+        if !crate::playbook::is_playbook_record(&record)
+            || crate::playbook::is_record_forgotten(
+                &suppressions,
+                record.record_id,
+                record.revision_id,
+            )
+        {
+            require_unchanged_eligibility_generation(self.workspace, generation)?;
+            return Ok(None);
+        }
+        let playbook = crate::playbook::ProceduralPlaybook::parse(record)?;
+        let mut cache = std::collections::BTreeMap::new();
+        let eligibility = evaluate_loaded_playbook(
+            self.workspace,
+            scope,
+            &playbook,
+            &suppressions,
+            &self.access,
+            &mut cache,
+        )?;
+        require_unchanged_eligibility_generation(self.workspace, generation)?;
+        Ok(Some(crate::playbook::PlaybookView {
+            playbook,
+            eligibility,
+        }))
     }
 
     /// Return the preserved historical audit trail of retained versions for one playbook.
@@ -4281,6 +4358,152 @@ pub fn build_explicit_defeat(
         mneme_core::Value::Boolean(true),
     );
     draft
+}
+
+fn require_unchanged_eligibility_generation(
+    workspace: &mneme_store::Workspace,
+    pinned: u64,
+) -> crate::failure::Result<()> {
+    let current = workspace.eligibility_generation()?;
+    if current != pinned {
+        return Err(mneme_store::Failure::BarrierAdvanced { pinned, current }.into());
+    }
+    Ok(())
+}
+
+fn load_same_scope_current_record(
+    workspace: &mneme_store::Workspace,
+    scope: &mneme_core::ScopeId,
+    record_id: mneme_core::RecordId,
+) -> crate::failure::Result<Option<mneme_core::RecordEnvelope>> {
+    let envelope = match workspace.current_record(record_id) {
+        Ok(Some(envelope)) => envelope,
+        Ok(None)
+        | Err(
+            mneme_store::Failure::RetentionSuppressed { .. }
+            | mneme_store::Failure::CryptographicallyErased { .. },
+        ) => return Ok(None),
+        Err(mneme_store::Failure::Integrity { ref reason, .. })
+            if reason.contains("was cryptographically erased") =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if envelope.scope != *scope {
+        return Ok(None);
+    }
+    Ok(Some(envelope))
+}
+
+fn query_playbook_entity_ids(
+    workspace: &mneme_store::Workspace,
+    scope: &mneme_core::ScopeId,
+) -> mneme_store::Result<Vec<mneme_core::RecordId>> {
+    let mut record_ids = Vec::new();
+    let mut after = None;
+    loop {
+        let page = workspace.query_entities(&mneme_store::EntityQuery {
+            scope: Some(scope.clone()),
+            entity_type: Some(crate::playbook::PLAYBOOK_ENTITY_TYPE.to_owned()),
+            external_id: None,
+            after,
+            limit: Some(mneme_store::MAX_METADATA_PAGE_SIZE),
+        })?;
+        record_ids.extend(page.items.into_iter().map(|item| item.record_id));
+        if !page.has_more {
+            break;
+        }
+        after = page.next_after;
+    }
+    Ok(record_ids)
+}
+
+fn load_playbook_envelopes_for_scope(
+    workspace: &mneme_store::Workspace,
+    scope: &mneme_core::ScopeId,
+    suppressions: &[mneme_store::RetentionSuppression],
+) -> crate::failure::Result<Vec<mneme_core::RecordEnvelope>> {
+    match query_playbook_entity_ids(workspace, scope) {
+        Ok(record_ids) => {
+            let mut envelopes = Vec::with_capacity(record_ids.len());
+            for record_id in record_ids {
+                let Some(envelope) = load_same_scope_current_record(workspace, scope, record_id)?
+                else {
+                    continue;
+                };
+                if crate::playbook::is_playbook_record(&envelope)
+                    && !crate::playbook::is_record_forgotten(
+                        suppressions,
+                        envelope.record_id,
+                        envelope.revision_id,
+                    )
+                {
+                    envelopes.push(envelope);
+                }
+            }
+            Ok(envelopes)
+        }
+        Err(mneme_store::Failure::Sqlite(ref error))
+            if error.to_string().contains("no such table") =>
+        {
+            let entities =
+                workspace.current_records_by_kind(scope, mneme_core::RecordKind::Entity)?;
+            Ok(entities
+                .into_iter()
+                .filter(|envelope| {
+                    crate::playbook::is_playbook_record(envelope)
+                        && !crate::playbook::is_record_forgotten(
+                            suppressions,
+                            envelope.record_id,
+                            envelope.revision_id,
+                        )
+                })
+                .collect())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn evaluate_loaded_playbook(
+    workspace: &mneme_store::Workspace,
+    scope: &mneme_core::ScopeId,
+    playbook: &crate::playbook::ProceduralPlaybook,
+    suppressions: &[mneme_store::RetentionSuppression],
+    access: &crate::authorization::Access,
+    cache: &mut std::collections::BTreeMap<
+        mneme_core::RecordId,
+        Option<mneme_core::RecordEnvelope>,
+    >,
+) -> crate::failure::Result<crate::playbook::PlaybookEligibility> {
+    let mut needed = std::collections::BTreeSet::new();
+    for dep in &playbook.pinned_dependencies {
+        needed.insert(dep.record_id);
+    }
+    for outcome_id in &playbook.outcome_evidence {
+        needed.insert(*outcome_id);
+    }
+    for record_id in &needed {
+        if !cache.contains_key(record_id) {
+            let loaded = load_same_scope_current_record(workspace, scope, *record_id)?;
+            cache.insert(*record_id, loaded);
+        }
+    }
+    let mut same_scope_records = std::collections::BTreeMap::new();
+    same_scope_records.insert(playbook.playbook_id, &playbook.record);
+    for record_id in &needed {
+        if let Some(Some(envelope)) = cache.get(record_id) {
+            same_scope_records.insert(*record_id, envelope);
+        }
+    }
+    crate::playbook::evaluate_playbook_against_map(
+        playbook,
+        scope,
+        &same_scope_records,
+        suppressions,
+        access,
+        None,
+    )
 }
 
 #[cfg(test)]

@@ -1116,6 +1116,8 @@ CREATE INDEX IF NOT EXISTS record_membership_closed
 const SCALE_INDEX_DDL: &str = r#"
 CREATE INDEX IF NOT EXISTS records_revision_id
     ON records(revision_id);
+CREATE INDEX IF NOT EXISTS records_scope_kind
+    ON records(scope, kind, record_id, revision_id);
 CREATE INDEX IF NOT EXISTS revisions_hlc
     ON revisions(COALESCE(hlc_physical_ns, committed_at_ns), COALESCE(hlc_logical, 0));
 "#;
