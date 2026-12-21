@@ -1,0 +1,52 @@
+# OnixResearch/mneme-core architectural contracts, crate layers, and invariants.
+# Checked zero-write via `mneme check docs/architecture.mneme --strict --json`.
+
+scope project:mneme-core-architecture
+
+declare functional crate_layer
+declare functional workspace_edition
+declare inertial unsafe_policy
+
+propose c_mneme_kernel: mneme-kernel crate_layer formal-kernel source "Cargo.toml"
+ratify c_mneme_kernel by architecture-owner because "Verified formal epistemic kernel and invariant proofs"
+
+propose c_mneme_core: mneme-core crate_layer pure-core source "Cargo.toml"
+ratify c_mneme_core by architecture-owner because "Pure epistemic domain model, assertions, scopes, and semantics"
+
+propose c_mneme_store: mneme-store crate_layer storage-engine source "Cargo.toml"
+ratify c_mneme_store by architecture-owner because "SQLite-backed content-addressed workspace storage and indexes"
+
+propose c_mneme_memory: mneme-memory crate_layer pure-core source "Cargo.toml"
+ratify c_mneme_memory by architecture-owner because "Episodic, semantic, and playbook memory projections"
+
+propose c_mneme_consolidation: mneme-consolidation crate_layer pure-core source "Cargo.toml"
+ratify c_mneme_consolidation by architecture-owner because "Deterministic consolidation and abstraction rules"
+
+propose c_mneme_prolog: mneme-prolog crate_layer reasoning-engine source "Cargo.toml"
+ratify c_mneme_prolog by architecture-owner because "Logic programming and query evaluation crate"
+
+propose c_mneme_retention: mneme-retention crate_layer pure-core source "Cargo.toml"
+ratify c_mneme_retention by architecture-owner because "Retention, decay, and compaction policies"
+
+propose c_mneme_doc: mneme-doc crate_layer parser-dsl source "Cargo.toml"
+ratify c_mneme_doc by architecture-owner because "Mneme DSL parser and document check compiler"
+
+propose c_mneme_datalog: mneme-datalog crate_layer reasoning-engine source "Cargo.toml"
+ratify c_mneme_datalog by architecture-owner because "Stratified Datalog standing-rule evaluator"
+
+propose c_mneme_recall: mneme-recall crate_layer reasoning-engine source "Cargo.toml"
+ratify c_mneme_recall by architecture-owner because "Hybrid lexical and structural recall engine"
+
+propose c_mneme_api: mneme-api crate_layer engine-facade source "Cargo.toml"
+ratify c_mneme_api by architecture-owner because "Unified headless engine facade consumed by OnixResearch/mneme"
+
+propose c_mneme_sync: mneme-sync crate_layer sync-transport source "Cargo.toml"
+ratify c_mneme_sync by architecture-owner because "Iroh peer-to-peer content-addressed sync transport"
+
+propose c_edition: repo workspace_edition rust-2024 source "Cargo.toml"
+ratify c_edition by architecture-owner because "Workspace uses Rust 2024 edition"
+
+event e_unsafe_forbid at 2026-12-21T00:00:00Z accepted { sets repo unsafe_policy forbidden; }
+
+rule pure_or_kernel_crate(C) :- assertion(C, crate_layer, "formal-kernel", A).
+rule pure_or_kernel_crate(C) :- assertion(C, crate_layer, "pure-core", A).
