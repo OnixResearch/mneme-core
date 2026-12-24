@@ -18,6 +18,7 @@ pub mod inference;
 pub mod lexical_disk;
 pub mod lookup;
 pub mod model;
+pub mod noble;
 pub mod ppr;
 pub mod rerank;
 pub mod semantic;
@@ -56,6 +57,14 @@ pub use model::{
     InvocationObservation, LexicalField, LexicalVersion, MediaCitation, Mode, ModeReport,
     ModeStatus, Omission, PlannedResponse, RecallDiagnostics, RecallOptions, Request, Response,
     SemanticObservation, StructuredRequest, TemporalMode,
+};
+pub use noble::{
+    NOBLE_ADAPTER_ID, NOBLE_MIN_CASTORE_ENVELOPES, NOBLE_MIN_FN_CHAINS, NOBLE_MIN_FN_FUSIONS,
+    NOBLE_MIN_FN_NODES, NobleCompletionProof, NobleDescriptorInputs, NobleHealthAttestation,
+    canonical_sha256, derive_noble_model_descriptor, noble_artifact_sha256, noble_worker_command,
+    normalize_noble_endpoint, parse_and_verify_noble_health, parse_http_response,
+    parse_noble_completion_proof, prepare_deterministic_chat_request,
+    verify_completion_matches_health, verify_noble_health,
 };
 pub use rerank::{
     BELOW_RERANKER_MIN_SCORE, RERANKER_CONTRACT_VERSION, RERANKER_UNSCORED_TAIL_OMISSION,
